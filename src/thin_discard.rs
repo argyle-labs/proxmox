@@ -740,6 +740,142 @@ async fn proxmox_thin_enable_discard(
     enable_discard(&cfg, &args.endpoint, &args.node, kind, vmid, &args.volumes).await
 }
 
+/// Findings for one audit report: a thin volume with discard missing
+/// (`Warn`), staged until restart (`Info`), or allocation diverged from
+/// in-guest usage (`Warn`).
+pub fn audit_findings(
+    report: &ThinAuditReport,
+) -> Vec<plugin_toolkit::contract::diagnostics::Finding> {
+    use plugin_toolkit::contract::diagnostics::{Finding, Severity};
+    let mut out = Vec::new();
+    for g in &report.guests {
+        let who = match &g.name {
+            Some(n) => format!("{} {} ({n})", g.kind, g.vmid),
+            None => format!("{} {}", g.kind, g.vmid),
+        };
+        for v in &g.volumes {
+            let base = format!("{}::{}::{}", g.node, g.vmid, v.key);
+            let finding = |kind: &str, severity, title: String, detail: String| Finding {
+                id: format!("thin-{kind}::{base}"),
+                provider: "proxmox".to_string(),
+                severity,
+                title,
+                detail,
+                repair: None,
+            };
+            match v.discard {
+                DiscardState::Missing => out.push(finding(
+                    "discard-missing",
+                    Severity::Warn,
+                    format!(
+                        "{who} {} on thin pool '{}' has no discard",
+                        v.key, v.storage
+                    ),
+                    format!(
+                        "Deletes inside the guest never reach the thin pool, so allocation \
+                         only grows. `proxmox.thin.enable_discard` would set: {}",
+                        v.proposed.as_deref().unwrap_or("(no proposal)")
+                    ),
+                )),
+                DiscardState::PendingRestart => out.push(finding(
+                    "discard-pending",
+                    Severity::Info,
+                    format!("{who} {}: discard staged until next start", v.key),
+                    "Discard is in the pending config and takes effect when the guest \
+                     next starts."
+                        .to_string(),
+                )),
+                DiscardState::Enabled => {}
+            }
+            if v.diverged {
+                out.push(finding(
+                    "divergence",
+                    Severity::Warn,
+                    format!(
+                        "{who} {}: thin allocation {:.0} points above in-guest usage",
+                        v.key,
+                        v.divergence_pct.unwrap_or_default()
+                    ),
+                    format!(
+                        "The pool holds {} bytes for this volume while the guest uses {}. \
+                         Freed blocks are not being returned; run fstrim in the guest once \
+                         discard is active.",
+                        v.allocated_bytes.unwrap_or_default(),
+                        v.fs_used_bytes.unwrap_or_default()
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Thin discard findings across every enabled endpoint, deduplicated across
+/// endpoints of one cluster.
+pub async fn diagnose_thin_discard() -> Vec<plugin_toolkit::contract::diagnostics::Finding> {
+    let mut findings =
+        crate::tools::for_each_enabled_endpoint("diagnostics.thin_discard", |cfg, ep| async move {
+            let report = audit_endpoint(&cfg, &ep.name, None).await?;
+            Ok(audit_findings(&report))
+        })
+        .await;
+    let mut seen = HashSet::new();
+    findings.retain(|f| seen.insert(f.id.clone()));
+    findings
+}
+
+#[cfg(test)]
+mod finding_tests {
+    use super::*;
+    use plugin_toolkit::contract::diagnostics::Severity;
+
+    fn vol(key: &str, discard: DiscardState, diverged: bool) -> ThinVolumeAudit {
+        ThinVolumeAudit {
+            key: key.into(),
+            volid: format!("local-lvm:vm-1-{key}"),
+            storage: "local-lvm".into(),
+            discard,
+            proposed: (discard == DiscardState::Missing).then(|| "x,discard=on".into()),
+            size_bytes: Some(100),
+            allocated_bytes: Some(80),
+            fs_used_bytes: Some(20),
+            divergence_pct: Some(60.0),
+            diverged,
+        }
+    }
+
+    #[test]
+    fn maps_each_state_to_one_finding() {
+        let report = ThinAuditReport {
+            guests: vec![ThinGuestAudit {
+                endpoint: "e".into(),
+                node: "frigg".into(),
+                vmid: 1,
+                kind: "lxc".into(),
+                name: Some("web".into()),
+                running: true,
+                volumes: vec![
+                    vol("rootfs", DiscardState::Missing, true),
+                    vol("mp0", DiscardState::PendingRestart, false),
+                    vol("mp1", DiscardState::Enabled, false),
+                ],
+            }],
+            errors: vec![],
+        };
+        let f = audit_findings(&report);
+        let ids: Vec<_> = f.iter().map(|f| (f.id.as_str(), f.severity)).collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("thin-discard-missing::frigg::1::rootfs", Severity::Warn),
+                ("thin-divergence::frigg::1::rootfs", Severity::Warn),
+                ("thin-discard-pending::frigg::1::mp0", Severity::Info),
+            ]
+        );
+        assert!(f[0].detail.contains("x,discard=on"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

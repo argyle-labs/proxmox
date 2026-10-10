@@ -163,6 +163,8 @@ pub async fn diagnose(args: DiagnoseArgs) -> Vec<Finding> {
     findings.extend(crate::bind_mounts::diagnose_bind_mounts());
     // Cluster-wide: thin pools whose volumes add up to more than the pool holds.
     findings.extend(crate::thin_pool::diagnose_thin_pools().await);
+    // Cluster-wide: thin volumes without discard, or whose allocation outgrew the guest.
+    findings.extend(crate::thin_discard::diagnose_thin_discard().await);
     findings
 }
 
