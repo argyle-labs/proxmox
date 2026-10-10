@@ -278,6 +278,52 @@ fn render_creds_file(username: &str, password: &str, domain: Option<&str>) -> St
     out
 }
 
+// ── VM guests: /etc/fstab ───────────────────────────────────────────────────
+
+/// Options every VM network mount gets: wait for the network, never block
+/// boot on an unreachable share, and remount on first access after an outage.
+const VM_FSTAB_DEFAULTS: &[&str] = &["_netdev", "nofail", "x-systemd.automount"];
+
+/// fstab escapes whitespace in its fields as octal.
+fn fstab_escape(field: &str) -> String {
+    field.replace(' ', "\\040").replace('\t', "\\011")
+}
+
+/// The `/etc/fstab` line a VM guest mounts `source` at `target` with. Inline
+/// credentials are dropped in favour of `credentials=<cred_path>`, as for LXC.
+pub fn render_vm_fstab_line(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    options: &str,
+    cred_path: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for opt in parse_option_string(options) {
+        if CREDENTIAL_KEYS.contains(&opt.key) || opt.key == "create" {
+            continue;
+        }
+        match opt.value {
+            Some(v) => parts.push(format!("{}={}", opt.key, v)),
+            None => parts.push(opt.key.to_string()),
+        }
+    }
+    if let Some(p) = cred_path.filter(|_| is_cifs(fstype)) {
+        parts.push(format!("credentials={p}"));
+    }
+    for d in VM_FSTAB_DEFAULTS {
+        if !parts.iter().any(|p| p == d) {
+            parts.push((*d).to_string());
+        }
+    }
+    format!(
+        "{} {} {fstype} {} 0 0",
+        fstab_escape(source),
+        fstab_escape(target),
+        parts.join(",")
+    )
+}
+
 // ── Pure entry rendering ────────────────────────────────────────────────────
 
 /// Strip the leading `/` from an absolute guest mountpoint — an
@@ -397,6 +443,27 @@ mod tests {
         assert_eq!(entry_mountpoint(line), Some("mnt/backups"));
         assert_eq!(entry_mountpoint("memory: 512"), None);
         assert_eq!(entry_mountpoint("arch: amd64"), None);
+    }
+
+    #[test]
+    fn vm_fstab_line_moves_creds_out_and_adds_network_defaults() {
+        let line = render_vm_fstab_line(
+            "//nas/My Media",
+            "/mnt/media",
+            "cifs",
+            "username=u,password=p,vers=3.0,create=dir",
+            Some("/etc/orca/secrets/x.secret"),
+        );
+        assert_eq!(
+            line,
+            "//nas/My\\040Media /mnt/media cifs vers=3.0,credentials=/etc/orca/secrets/x.secret,\
+             _netdev,nofail,x-systemd.automount 0 0"
+        );
+        let nfs = render_vm_fstab_line("nas:/v", "/data", "nfs", "nofail,ro", Some("/ignored"));
+        assert_eq!(
+            nfs,
+            "nas:/v /data nfs nofail,ro,_netdev,x-systemd.automount 0 0"
+        );
     }
 
     #[test]
