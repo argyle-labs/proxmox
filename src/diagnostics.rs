@@ -127,7 +127,7 @@ fn classify(enabled_in_config: bool, ping_ok: bool) -> AgentState {
 /// Is the QEMU guest agent enabled in a VM config's `agent` field? PVE returns
 /// it either as a bare `1`/`0` or a property string like
 /// `enabled=1,fstrim_cloned_disks=1`.
-fn config_agent_enabled(cfg: &GuestConfigData) -> bool {
+pub(crate) fn config_agent_enabled(cfg: &GuestConfigData) -> bool {
     if cfg.get_int("agent") == Some(1) {
         return true;
     }
