@@ -163,6 +163,8 @@ pub async fn diagnose(args: DiagnoseArgs) -> Vec<Finding> {
     findings.extend(crate::bind_mounts::diagnose_bind_mounts());
     // Cluster-wide: thin pools whose volumes add up to more than the pool holds.
     findings.extend(crate::thin_pool::diagnose_thin_pools().await);
+    // Cluster-wide: node clocks off, or nodes split across timezones.
+    findings.extend(crate::node_time::diagnose_node_time().await);
     findings
 }
 
