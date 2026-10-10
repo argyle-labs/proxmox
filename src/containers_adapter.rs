@@ -357,6 +357,10 @@ impl LxcProxmoxApiAdapter {
         })
     }
 
+    // No caller check: `containers::RuntimeAdapter::{start,stop,restart}`
+    // carry no `CallerIdentity`, so admin is enforced only by orca's central
+    // gate. Closing this needs core to add a `caller: Option<&CallerIdentity>`
+    // arg to those trait methods (no orca issue tracks it yet).
     async fn lifecycle(&self, id: &str, action: ProxmoxAction) -> Result<(), AdapterError> {
         let vmid: u64 = id
             .parse()
