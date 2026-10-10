@@ -1189,7 +1189,9 @@ pub fn longest_vzdump_min(tasks: &Value) -> Option<u32> {
         .max()
 }
 
-fn guest_rows(items: Vec<gtypes::GetResourcesClusterResourcesResponseItem>) -> Vec<GuestRow> {
+pub(crate) fn guest_rows(
+    items: Vec<gtypes::GetResourcesClusterResourcesResponseItem>,
+) -> Vec<GuestRow> {
     use gtypes::GetResourcesClusterResourcesResponseItemType as Kind;
     items
         .into_iter()

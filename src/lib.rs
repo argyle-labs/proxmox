@@ -16,6 +16,7 @@
 
 pub mod access;
 pub mod backup;
+pub mod backup_freshness;
 pub mod backup_jobs;
 pub mod bind_mounts;
 pub mod cluster;
