@@ -31,6 +31,7 @@ pub mod host_workloads;
 pub mod lxc_guest;
 pub mod mount_scan;
 pub mod overallocation;
+pub mod passthrough;
 pub mod responses;
 pub mod shm_trap;
 pub mod thin_discard;
