@@ -80,6 +80,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio       = { version = "1", features = ["full"] }
 # Parses an endpoint URL to decide whether it names this host.
 url         = "2"
+# Already linked through the toolkit; `backup` adds SQLite's online backup API
+# for a consistent copy of the live pmxcfs `config.db`.
+rusqlite    = { version = "0.39", features = ["backup"] }
 
 [dev-dependencies]
 tokio    = { version = "1", features = ["macros", "rt-multi-thread"] }
