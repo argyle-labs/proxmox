@@ -34,7 +34,7 @@ jobs:
         username: ${{ secrets.CI_REGISTRY_USER }}
         password: ${{ secrets.CI_REGISTRY_TOKEN }}
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-plugin-release-ui-build@main
+      - uses: argyle-labs/.github/.github/actions/job-plugin-release-ui-build@v1
 
   build-x86_64-linux-gnu:
     needs: ui-build
@@ -45,7 +45,7 @@ jobs:
         username: ${{ secrets.CI_REGISTRY_USER }}
         password: ${{ secrets.CI_REGISTRY_TOKEN }}
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@main
+      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@v1
         with:
           target: x86_64-unknown-linux-gnu
           bins: '["proxmox"]'
@@ -59,7 +59,7 @@ jobs:
         username: ${{ secrets.CI_REGISTRY_USER }}
         password: ${{ secrets.CI_REGISTRY_TOKEN }}
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@main
+      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@v1
         with:
           target: x86_64-unknown-linux-musl
           bins: '["proxmox"]'
@@ -68,7 +68,7 @@ jobs:
     needs: ui-build
     runs-on: macos
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@main
+      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@v1
         with:
           target: aarch64-apple-darwin
           bins: '["proxmox"]'
@@ -79,7 +79,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-plugin-release-publish@main
+      - uses: argyle-labs/.github/.github/actions/job-plugin-release-publish@v1
         with:
           signing-key: ${{ secrets.PLUGIN_SIGNING_KEY }}
           release-token: ${{ secrets.ORCA_RELEASE_TOKEN }}
@@ -96,7 +96,7 @@ jobs:
       group: ${{ github.repository }}-stable
       cancel-in-progress: true
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-release-stable-draft@main
+      - uses: argyle-labs/.github/.github/actions/job-release-stable-draft@v1
         with:
           tag: ${{ env.TAG }}
           release-token: ${{ secrets.ORCA_RELEASE_TOKEN }}
