@@ -22,33 +22,13 @@ pub enum Change<T> {
 /// Fail closed: applying changes needs an identified admin caller. A call with
 /// no caller identity is refused, never assumed trusted.
 pub fn authorize_execute(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> {
-    match caller {
-        Some(c) if c.role == "admin" => Ok(()),
-        Some(c) => bail!(
-            "{tool}: execute requires role 'admin'; caller '{}' has '{}'",
-            c.username,
-            c.role
-        ),
-        None => bail!(
-            "{tool}: execute refused: the call carries no caller identity, so admin cannot be verified"
-        ),
-    }
+    plugin_toolkit::authz::require_caller_admin(&format!("{tool}: execute"), caller)
 }
 
 /// Admin is required to plan a mutating verb as well as to apply it: a dry run
 /// reads the same state and reveals what would change. Checked before any read.
 pub fn require_admin(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> {
-    match caller {
-        Some(c) if c.role == "admin" => Ok(()),
-        Some(c) => bail!(
-            "{tool}: requires role 'admin' (dry run included); caller '{}' has '{}'",
-            c.username,
-            c.role
-        ),
-        None => bail!(
-            "{tool}: refused: the call carries no caller identity, so admin cannot be verified"
-        ),
-    }
+    plugin_toolkit::authz::require_caller_admin(tool, caller)
 }
 
 /// The detailed dry-run plan for `args`. An empty `changes` list is stated in
@@ -71,41 +51,6 @@ pub fn plan<A: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn admin() -> CallerIdentity {
-        CallerIdentity {
-            user_id: "u1".into(),
-            username: "op".into(),
-            role: "admin".into(),
-            can_mutate: true,
-        }
-    }
-
-    #[test]
-    fn dry_run_needs_an_admin_caller_too() {
-        assert!(require_admin("t", Some(&admin())).is_ok());
-        let none = require_admin("t", None).unwrap_err().to_string();
-        assert!(none.contains("no caller identity"), "{none}");
-        let viewer = CallerIdentity {
-            role: "read".into(),
-            ..admin()
-        };
-        let e = require_admin("t", Some(&viewer)).unwrap_err().to_string();
-        assert!(e.contains("dry run included"), "{e}");
-    }
-
-    #[test]
-    fn execute_needs_an_admin_caller() {
-        assert!(authorize_execute("t", Some(&admin())).is_ok());
-        let none = authorize_execute("t", None).unwrap_err().to_string();
-        assert!(none.contains("no caller identity"), "{none}");
-        let mut reader = admin();
-        reader.role = "read".into();
-        let err = authorize_execute("t", Some(&reader))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("requires role 'admin'"), "{err}");
-    }
 
     #[test]
     fn empty_plan_says_nothing_to_change() {
