@@ -1974,7 +1974,11 @@ mod tests {
             "endpoint": "pve", "id": "backup-71860b8f", "execute": true,
         }));
         let (res, seen) = run_against(routes, async || upsert(&args, None).await);
-        assert!(res.unwrap_err().to_string().contains("no caller identity"));
+        assert!(
+            res.unwrap_err()
+                .to_string()
+                .contains("permission denied (ref ")
+        );
         assert!(seen.iter().all(|r| r["method"] == "GET"));
     }
 

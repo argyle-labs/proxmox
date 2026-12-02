@@ -715,8 +715,8 @@ mod tests {
     #[test]
     fn config_raw_refuses_a_non_admin_and_a_missing_caller() {
         for (who, want) in [
-            (None, "no caller identity"),
-            (Some(caller("read")), "requires role 'admin'"),
+            (None, "permission denied (ref "),
+            (Some(caller("read")), "permission denied (ref "),
         ] {
             let (out, calls) =
                 record_api_calls(routes, || guest_config_raw("pve", 200, who.as_ref()));

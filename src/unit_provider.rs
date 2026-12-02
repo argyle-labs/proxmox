@@ -1753,7 +1753,7 @@ mod tests {
         let err = guest_update(json!({"updater": "apt"}), None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("no caller identity"), "{err}");
+        assert!(err.contains("permission denied (ref "), "{err}");
         let reader = CallerIdentity {
             user_id: "u".into(),
             username: "op".into(),
@@ -1763,7 +1763,7 @@ mod tests {
         let err = guest_update(json!({"updater": "apt"}), Some(reader))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("requires role 'admin'"), "{err}");
+        assert!(err.contains("permission denied (ref "), "{err}");
     }
 
     #[test]
@@ -1771,7 +1771,7 @@ mod tests {
         let err = guest_update(json!({"execute": true}), None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("no caller identity"), "{err}");
+        assert!(err.contains("permission denied (ref "), "{err}");
         let reader = CallerIdentity {
             user_id: "u".into(),
             username: "op".into(),
@@ -1781,7 +1781,7 @@ mod tests {
         let err = guest_update(json!({"execute": true}), Some(reader))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("requires role 'admin'"), "{err}");
+        assert!(err.contains("permission denied (ref "), "{err}");
     }
 
     fn refused<F: std::future::Future<Output = Result<VerbOutcome>>>(fut: F) -> String {
@@ -1816,8 +1816,8 @@ mod tests {
             can_mutate: false,
         };
         [
-            (None, "no caller identity"),
-            (Some(reader), "requires role 'admin'"),
+            (None, "permission denied (ref "),
+            (Some(reader), "permission denied (ref "),
         ]
     }
 
