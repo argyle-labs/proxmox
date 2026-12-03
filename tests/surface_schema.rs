@@ -301,7 +301,7 @@ fn self_gated_execute_without_a_caller_is_refused_before_anything_runs() {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("no caller identity"), "{name}: {err}");
+        assert!(err.contains("permission denied (ref "), "{name}: {err}");
     }
 }
 
@@ -398,9 +398,9 @@ fn every_admin_handler_refuses_a_non_admin_caller_itself() {
     ];
     for (run, args) in cases {
         let err = run(args.clone(), None);
-        assert!(err.contains("no caller identity"), "{err}");
+        assert!(err.contains("permission denied (ref "), "{err}");
         let err = run(args.clone(), Some(reader.clone()));
-        assert!(err.contains("requires role 'admin'"), "{err}");
+        assert!(err.contains("permission denied (ref "), "{err}");
     }
 }
 
