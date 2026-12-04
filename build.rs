@@ -1,5 +1,7 @@
-use openapi::surface::{Auth, AuthScheme, EndpointBinding, ResponseRules};
 use plugin_toolkit_build::surface_table;
+use plugin_toolkit_build::surface_table::openapi::{
+    AuthScheme, EndpointBinding, ResponseRules, SurfaceAuth,
+};
 
 fn main() {
     let specs_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("specs");
@@ -10,7 +12,7 @@ fn main() {
         "proxmox",
         &surface_table::openapi::Options {
             api_root: "/api2/json".to_string(),
-            auth: Some(Auth {
+            auth: Some(SurfaceAuth {
                 scheme: AuthScheme::Header,
                 header: "Authorization".to_string(),
                 template: "PVEAPIToken={endpoint.token_id}={secret}".to_string(),
