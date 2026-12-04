@@ -1,4 +1,4 @@
-use openapi::surface::ApiSurface;
+use plugin_toolkit::openapi::surface::ApiSurface;
 
 #[test]
 fn embedded_table_parses_with_declared_auth_columns() {

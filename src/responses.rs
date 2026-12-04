@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn cluster_resources_decodes_a_pve_enveloped_reply() {
-        let surface: openapi::surface::ApiSurface =
+        let surface: plugin_toolkit::openapi::surface::ApiSurface =
             serde_json::from_slice(crate::API_SURFACE).unwrap();
         let op = surface
             .find("proxmox.get_resources_cluster_resources")
