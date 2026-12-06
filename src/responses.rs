@@ -269,10 +269,11 @@ pub struct GuestConfigData {
 pub enum ConfigField {
     /// Numeric scalar (`onboot: 1`, `memory: 4096`, …).
     Num(i64),
-    /// Floating-point scalar — Proxmox occasionally returns these.
-    Float(f64),
-    /// String form of every other shape (`netN`, `mp0`, `hostname`, …).
+    /// String form of most fields (`netN`, `mp0`, `hostname`, …).
     Str(String),
+    /// Any other JSON value (float, u64 above `i64::MAX`, bool, null, array,
+    /// object), kept verbatim so an unmodelled field never fails the parse.
+    Raw(serde_json::Value),
 }
 
 impl GuestConfigData {
@@ -286,8 +287,8 @@ impl GuestConfigData {
     pub fn get_int(&self, key: &str) -> Option<i64> {
         match self.fields.get(key)? {
             ConfigField::Num(n) => Some(*n),
-            ConfigField::Float(f) => Some(*f as i64),
             ConfigField::Str(s) => s.parse().ok(),
+            ConfigField::Raw(v) => v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)),
         }
     }
 
@@ -509,6 +510,31 @@ mod tests {
         assert_eq!(resp.data.get_int("memory"), Some(2048));
         assert_eq!(resp.data.get_int("cores"), Some(4));
         assert!(!resp.data.onboot());
+    }
+
+    #[test]
+    fn guest_config_keeps_every_json_value_shape() {
+        let raw = r#"{"data":{
+            "hostname":"ct",
+            "digest":"abc123",
+            "cpulimit":1.5,
+            "big":18446744073709551615,
+            "unprivileged":true,
+            "description":null,
+            "features":["nesting=1","keyctl=1"],
+            "lxc":[["lxc.cgroup2.devices.allow","c 226:* rwm"]],
+            "meta":{"k":"v"}
+        }}"#;
+        let resp: GuestConfigResponse = serde_json::from_str(raw).unwrap();
+        let fields = &resp.data.fields;
+        assert_eq!(resp.data.get_str("digest"), Some("abc123"));
+        assert_eq!(resp.data.get_int("cpulimit"), Some(1));
+        assert_eq!(
+            serde_json::to_value(&resp.data).unwrap(),
+            serde_json::from_str::<serde_json::Value>(raw).unwrap()["data"]
+        );
+        assert!(matches!(fields.get("unprivileged"), Some(ConfigField::Raw(v)) if v == true));
+        assert!(matches!(fields.get("description"), Some(ConfigField::Raw(v)) if v.is_null()));
     }
 
     #[test]
