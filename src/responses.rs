@@ -16,7 +16,6 @@
 
 use plugin_toolkit::prelude::{JsonSchema, Serialize};
 use serde::Deserialize;
-use std::collections::BTreeMap;
 
 // ── /nodes ──────────────────────────────────────────────────────────────────
 
@@ -250,72 +249,6 @@ pub struct GuestStatus {
     pub lock: Option<String>,
 }
 
-// ── /nodes/{node}/{kind}/{vmid}/config ──────────────────────────────────────
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
-pub struct GuestConfigResponse {
-    #[serde(default)]
-    pub data: GuestConfigData,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
-pub struct GuestConfigData {
-    #[serde(flatten, default)]
-    pub fields: BTreeMap<String, ConfigField>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(untagged)]
-pub enum ConfigField {
-    /// Numeric scalar (`onboot: 1`, `memory: 4096`, …).
-    Num(i64),
-    /// String form of most fields (`netN`, `mp0`, `hostname`, …).
-    Str(String),
-    /// Any other JSON value (float, u64 above `i64::MAX`, bool, null, array,
-    /// object), kept verbatim so an unmodelled field never fails the parse.
-    Raw(serde_json::Value),
-}
-
-impl GuestConfigData {
-    pub fn get_str(&self, key: &str) -> Option<&str> {
-        match self.fields.get(key)? {
-            ConfigField::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    pub fn get_int(&self, key: &str) -> Option<i64> {
-        match self.fields.get(key)? {
-            ConfigField::Num(n) => Some(*n),
-            ConfigField::Str(s) => s.parse().ok(),
-            ConfigField::Raw(v) => v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)),
-        }
-    }
-
-    /// `onboot=1` → restart policy `Always`. Absent / non-numeric → false.
-    pub fn onboot(&self) -> bool {
-        self.get_int("onboot").unwrap_or(0) != 0
-    }
-
-    /// Extract every `netN` MAC into a lowercased vector. Used by both
-    /// the topology collector and any code pinning parent-of via NIC MAC.
-    pub fn macs(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for (k, v) in &self.fields {
-            if !k.starts_with("net") {
-                continue;
-            }
-            let ConfigField::Str(s) = v else {
-                continue;
-            };
-            if let Some(mac) = extract_mac(s) {
-                out.push(mac);
-            }
-        }
-        out
-    }
-}
-
 // ── /nodes/{node}/{kind}/{vmid}/snapshot ────────────────────────────────────
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
@@ -418,45 +351,6 @@ pub struct UpidResponse {
     pub data: Option<String>,
 }
 
-// ── MAC extraction (shared) ────────────────────────────────────────────────
-
-/// Find the first `aa:bb:cc:dd:ee:ff`-shaped MAC anywhere in `line`.
-/// Bounded scan — Proxmox `netN` strings are short.
-pub fn extract_mac(line: &str) -> Option<String> {
-    let lower = line.to_lowercase();
-    let bytes = lower.as_bytes();
-    if bytes.len() < 17 {
-        return None;
-    }
-    for start in 0..=bytes.len() - 17 {
-        let win = &lower[start..start + 17];
-        if is_mac(win) {
-            if start > 0 && lower.as_bytes()[start - 1].is_ascii_hexdigit() {
-                continue;
-            }
-            return Some(win.to_string());
-        }
-    }
-    None
-}
-
-fn is_mac(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() != 17 {
-        return false;
-    }
-    for (i, b) in bytes.iter().enumerate() {
-        if (i + 1) % 3 == 0 {
-            if *b != b':' {
-                return false;
-            }
-        } else if !b.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,80 +375,10 @@ mod tests {
     }
 
     #[test]
-    fn guest_config_extracts_macs_and_onboot() {
-        let raw = r#"{"data":{
-            "hostname":"x",
-            "onboot":1,
-            "net0":"name=eth0,bridge=vmbr0,hwaddr=BC:24:11:F8:0F:AC,ip=dhcp",
-            "net1":"virtio=AA:BB:CC:DD:EE:02,bridge=vmbr1",
-            "memory":4096
-        }}"#;
-        let resp: GuestConfigResponse = serde_json::from_str(raw).unwrap();
-        assert!(resp.data.onboot());
-        assert_eq!(
-            resp.data.macs(),
-            vec!["bc:24:11:f8:0f:ac", "aa:bb:cc:dd:ee:02"]
-        );
-    }
-
-    #[test]
-    fn guest_config_get_str_and_int_work_for_mixed_shapes() {
-        let raw = r#"{"data":{
-            "hostname":"x",
-            "onboot":0,
-            "memory":"2048",
-            "cores":4
-        }}"#;
-        let resp: GuestConfigResponse = serde_json::from_str(raw).unwrap();
-        assert_eq!(resp.data.get_str("hostname"), Some("x"));
-        assert_eq!(resp.data.get_int("memory"), Some(2048));
-        assert_eq!(resp.data.get_int("cores"), Some(4));
-        assert!(!resp.data.onboot());
-    }
-
-    #[test]
-    fn guest_config_keeps_every_json_value_shape() {
-        let raw = r#"{"data":{
-            "hostname":"ct",
-            "digest":"abc123",
-            "cpulimit":1.5,
-            "big":18446744073709551615,
-            "unprivileged":true,
-            "description":null,
-            "features":["nesting=1","keyctl=1"],
-            "lxc":[["lxc.cgroup2.devices.allow","c 226:* rwm"]],
-            "meta":{"k":"v"}
-        }}"#;
-        let resp: GuestConfigResponse = serde_json::from_str(raw).unwrap();
-        let fields = &resp.data.fields;
-        assert_eq!(resp.data.get_str("digest"), Some("abc123"));
-        assert_eq!(resp.data.get_int("cpulimit"), Some(1));
-        assert_eq!(
-            serde_json::to_value(&resp.data).unwrap(),
-            serde_json::from_str::<serde_json::Value>(raw).unwrap()["data"]
-        );
-        assert!(matches!(fields.get("unprivileged"), Some(ConfigField::Raw(v)) if v == true));
-        assert!(matches!(fields.get("description"), Some(ConfigField::Raw(v)) if v.is_null()));
-    }
-
-    #[test]
     fn journal_lines_round_trip() {
         let raw = r#"{"data": ["line a", "line b", "line c"]}"#;
         let resp: JournalResponse = serde_json::from_str(raw).unwrap();
         assert_eq!(resp.data, vec!["line a", "line b", "line c"]);
-    }
-
-    #[test]
-    fn extract_mac_finds_embedded_mac() {
-        assert_eq!(
-            extract_mac("name=eth0,bridge=vmbr0,hwaddr=BC:24:11:F8:0F:AC,ip=dhcp"),
-            Some("bc:24:11:f8:0f:ac".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_mac_returns_none_for_no_mac() {
-        assert!(extract_mac("memory=4096,cores=4").is_none());
     }
 
     #[test]

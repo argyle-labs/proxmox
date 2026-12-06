@@ -22,6 +22,7 @@ pub mod memory;
 pub mod mount_scan;
 pub mod node_state;
 pub mod overallocation;
+pub mod pve_config;
 pub mod responses;
 pub mod shm_trap;
 pub mod stale_snapshots;
@@ -171,7 +172,7 @@ pub async fn fetch_guest_config(
     node: &str,
     kind: GuestKind,
     vmid: u64,
-) -> Result<responses::GuestConfigResponse, ProxmoxError> {
+) -> Result<pve_config::GuestConfig, ProxmoxError> {
     if node.is_empty() {
         return Err(ProxmoxError::Missing("node"));
     }
@@ -191,7 +192,13 @@ pub async fn fetch_guest_config(
         .text()
         .await
         .map_err(|e| ProxmoxError::Transport(e.to_string()))?;
-    serde_json::from_str::<responses::GuestConfigResponse>(&body)
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        #[serde(default)]
+        data: serde_json::Map<String, serde_json::Value>,
+    }
+    serde_json::from_str::<Envelope>(&body)
+        .map(|e| pve_config::GuestConfig::from_map(kind, &e.data))
         .map_err(|e| ProxmoxError::Malformed(format!("guest_config: typed parse: {e}")))
 }
 

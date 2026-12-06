@@ -9,8 +9,8 @@ use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::Value;
 
 use crate::backup::{enc, put_form, raw_get_data};
-use crate::responses::{ConfigField, GuestConfigData};
-use crate::thin_discard::{parse_thin_storages, volume_of};
+use crate::pve_config::{DiskKey, GuestConfig};
+use crate::thin_discard::parse_thin_storages;
 use crate::thin_pool::{
     MetadataUsage, PoolCommit, check_data_usage, check_grow, check_metadata_usage, metadata_usage,
     provisioned_bytes,
@@ -72,17 +72,20 @@ pub struct DiskGrowOutcome {
 
 /// `(volid, storage)` of `disk` in a guest config, refusing keys that are not a
 /// storage-backed disk.
-pub fn disk_volume(
-    kind: GuestKind,
-    config: &GuestConfigData,
-    disk: &str,
-) -> Result<(String, String)> {
-    let value = config
-        .get_str(disk)
-        .ok_or_else(|| anyhow!("{} has no disk '{disk}'", kind.as_str()))?;
-    volume_of(kind, value).ok_or_else(|| {
-        anyhow!("'{disk}' is not a storage-backed disk (bind mount, CD-ROM or empty drive)")
-    })
+pub fn disk_volume(config: &GuestConfig, disk: &str) -> Result<(DiskKey, String, String)> {
+    let kind = config.kind().as_str();
+    let key = DiskKey::parse(config.kind(), disk)
+        .ok_or_else(|| anyhow!("'{disk}' is not a {kind} disk key"))?;
+    if let Some(why) = config.rejection(disk) {
+        bail!("{kind} disk '{key}' failed validation: {why}");
+    }
+    let found = config
+        .disk(key)
+        .ok_or_else(|| anyhow!("{kind} has no disk '{key}'"))?;
+    let vol = found.volume().ok_or_else(|| {
+        anyhow!("'{key}' is not a storage-backed disk (bind mount, CD-ROM or empty drive)")
+    })?;
+    Ok((key, vol.to_string(), vol.storage().to_string()))
 }
 
 /// `(size, used)` of a storage from `/nodes/{node}/storage/{storage}/status`.
@@ -193,7 +196,7 @@ pub async fn grow_disk(
     let grow = grow_bytes(grow_gib)?;
     let http = cfg.build_reqwest_client()?;
     let config = fetch_guest_config(&http, &cfg.base_url, node, kind, vmid).await?;
-    let (volume, storage) = disk_volume(kind, &config.data, disk)?;
+    let (disk_key, volume, storage) = disk_volume(&config, disk)?;
 
     let storages = raw_get_data(
         &http,
@@ -213,7 +216,7 @@ pub async fn grow_disk(
 
     // The digest makes PVE reject the resize if the config changed since the
     // read the guard was computed from.
-    let Some(ConfigField::Str(digest)) = config.data.fields.get("digest") else {
+    let Some(digest) = config.digest() else {
         bail!(
             "{} {vmid} config read returned no digest; refusing an unguarded resize",
             kind.as_str()
@@ -227,9 +230,9 @@ pub async fn grow_disk(
         vmid
     );
     let pairs = vec![
-        ("disk".to_string(), disk.to_string()),
+        ("disk".to_string(), disk_key.to_string()),
         ("size".to_string(), format!("+{grow_gib}G")),
-        ("digest".to_string(), digest.clone()),
+        ("digest".to_string(), digest.to_string()),
     ];
     put_form(&http, &url, &pairs).await?;
 
@@ -251,7 +254,7 @@ pub async fn grow_disk(
         node: node.clone(),
         vmid,
         kind: kind.as_str().to_string(),
-        disk: disk.clone(),
+        disk: disk_key.to_string(),
         volume,
         storage,
         grow_gib,
@@ -315,29 +318,32 @@ mod tests {
     use super::*;
     use plugin_toolkit::serde_json::json;
 
-    fn config(v: Value) -> GuestConfigData {
-        serde_json::from_value(v).unwrap()
+    fn config(kind: GuestKind, v: Value) -> GuestConfig {
+        GuestConfig::from_map(kind, v.as_object().unwrap())
     }
 
     #[test]
     fn resolves_the_volume_of_a_disk_key() {
         let c = config(
+            GuestKind::Qemu,
             json!({"scsi0": "local-lvm:vm-102-disk-0,size=380G", "ide2": "none,media=cdrom"}),
         );
         assert_eq!(
-            disk_volume(GuestKind::Qemu, &c, "scsi0").unwrap(),
-            ("local-lvm:vm-102-disk-0".into(), "local-lvm".into())
+            disk_volume(&c, "scsi0").unwrap(),
+            (
+                DiskKey::Scsi(0),
+                "local-lvm:vm-102-disk-0".into(),
+                "local-lvm".into()
+            )
         );
-        assert!(disk_volume(GuestKind::Qemu, &c, "ide2").is_err());
-        assert!(disk_volume(GuestKind::Qemu, &c, "scsi1").is_err());
+        assert!(disk_volume(&c, "ide2").is_err());
+        assert!(disk_volume(&c, "scsi1").is_err());
     }
 
     #[test]
     fn lxc_bind_mount_is_not_growable() {
-        let c = config(json!({"mp0": "/mnt/media,mp=/media"}));
-        let e = disk_volume(GuestKind::Lxc, &c, "mp0")
-            .unwrap_err()
-            .to_string();
+        let c = config(GuestKind::Lxc, json!({"mp0": "/mnt/media,mp=/media"}));
+        let e = disk_volume(&c, "mp0").unwrap_err().to_string();
         assert!(e.contains("not a storage-backed disk"), "{e}");
     }
 

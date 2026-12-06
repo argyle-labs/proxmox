@@ -1,6 +1,6 @@
 use crate::responses::{ResourceType, cluster_resources};
 use crate::tools::for_each_enabled_endpoint;
-use crate::{GuestKind, responses::GuestConfigData};
+use crate::{GuestKind, pve_config::QemuConfig};
 use plugin_toolkit::abi::BackendDef;
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::diagnostics::{
@@ -87,15 +87,8 @@ fn classify(enabled_in_config: bool, ping_ok: bool) -> AgentState {
     }
 }
 
-fn config_agent_enabled(cfg: &GuestConfigData) -> bool {
-    if cfg.get_int("agent") == Some(1) {
-        return true;
-    }
-    if let Some(s) = cfg.get_str("agent") {
-        let first = s.split(',').next().unwrap_or("").trim();
-        return first == "1" || first == "enabled=1";
-    }
-    false
+fn config_agent_enabled(cfg: &QemuConfig) -> bool {
+    cfg.agent.as_ref().is_some_and(|a| a.enabled)
 }
 
 pub async fn diagnose(args: DiagnoseArgs) -> Vec<Finding> {
@@ -234,7 +227,7 @@ async fn diagnose_qemu_agents(_args: DiagnoseArgs) -> Vec<Finding> {
             };
             let name = e.name.unwrap_or_else(|| format!("vmid-{vmid}"));
 
-            let config = match plugin_toolkit::api::call::<GuestConfigData>(
+            let config = match plugin_toolkit::api::call::<QemuConfig>(
                 crate::backup::config_op(GuestKind::Qemu, "get"),
                 &ep.name,
                 serde_json::json!({ "node": node, "vmid": vmid }),
@@ -626,12 +619,9 @@ async fn enable_agent(endpoint: &str, node: &str, vmid: u64) -> anyhow::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::responses::GuestConfigResponse;
-
-    fn cfg_from(json: &str) -> GuestConfigData {
-        serde_json::from_str::<GuestConfigResponse>(json)
-            .unwrap()
-            .data
+    fn cfg_from(json: &str) -> QemuConfig {
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        serde_json::from_value(v["data"].clone()).unwrap()
     }
 
     #[test]

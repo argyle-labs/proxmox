@@ -79,7 +79,7 @@ async fn collect_for_endpoint(
                 return None;
             }
         };
-        let macs = cfg.data.macs();
+        let macs = cfg.macs();
         if macs.is_empty() {
             return None;
         }
