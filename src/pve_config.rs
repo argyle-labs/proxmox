@@ -721,11 +721,10 @@ const MOUNT_KEYS: &[&str] = &[
     "shared",
 ];
 
-impl PveStr for MountPoint {
-    fn parse_str(s: &str) -> Result<Self, Invalid> {
-        let mut volume = None;
-        let mut m = Self {
-            volume: MountSource::Path(AbsPath("/".into())),
+impl MountPoint {
+    pub fn new(volume: MountSource) -> Self {
+        Self {
+            volume,
             mp: None,
             size: None,
             mountoptions: None,
@@ -735,7 +734,14 @@ impl PveStr for MountPoint {
             replicate: None,
             ro: None,
             shared: None,
-        };
+        }
+    }
+}
+
+impl PveStr for MountPoint {
+    fn parse_str(s: &str) -> Result<Self, Invalid> {
+        let mut volume = None;
+        let mut m = Self::new(MountSource::Path(AbsPath("/".into())));
         for (k, v) in split_props(s, Some("volume"), MOUNT_KEYS)? {
             match k {
                 "volume" => volume = Some(MountSource::parse_str(v)?),
@@ -1822,6 +1828,133 @@ impl GuestConfig {
             .filter_map(|k| Some((k, self.disk(k)?)))
             .collect()
     }
+
+    /// Keys whose value failed validation, in key order.
+    pub fn rejected_keys(&self) -> Vec<&str> {
+        match self {
+            Self::Lxc(c) => c.rejected.keys(),
+            Self::Qemu(c) => c.rejected.keys(),
+        }
+        .map(String::as_str)
+        .collect()
+    }
+
+    /// The PVE wire shape of every validated key.
+    pub fn to_map(&self) -> Map<String, Value> {
+        match self {
+            Self::Lxc(c) => c.to_map(),
+            Self::Qemu(c) => c.to_map(),
+        }
+    }
+
+    /// `hostname` (LXC) or `name` (QEMU).
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Lxc(c) => c.hostname.as_ref(),
+            Self::Qemu(c) => c.name.as_ref(),
+        }
+        .map(DnsName::as_str)
+    }
+
+    pub fn tags(&self) -> Option<&str> {
+        match self {
+            Self::Lxc(c) => c.tags.as_ref(),
+            Self::Qemu(c) => c.tags.as_ref(),
+        }
+        .map(Text::as_str)
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            Self::Lxc(c) => c.description.as_ref(),
+            Self::Qemu(c) => c.description.as_ref(),
+        }
+        .map(Description::as_str)
+    }
+}
+
+/// `tags` as PVE stores them: `;`-joined, each `^[A-Za-z0-9_][A-Za-z0-9_+.-]{0,63}$`.
+pub fn tag_list(tags: &[String]) -> Result<String, Invalid> {
+    for t in tags {
+        let ok = (1..=64).contains(&t.len())
+            && (t.as_bytes()[0].is_ascii_alphanumeric() || t.starts_with('_'))
+            && all_bytes(t, |b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'.' | b'-')
+            });
+        if !ok {
+            return Err("tag must match [A-Za-z0-9_][A-Za-z0-9_+.-]{0,63}");
+        }
+    }
+    Ok(tags.join(";"))
+}
+
+/// A `net[n]` value (LXC or QEMU) re-rendered without its MAC so PVE assigns
+/// a new one; `None` when it is neither NIC shape.
+pub fn without_mac(value: &str) -> Option<String> {
+    if let Ok(mut n) = LxcNet::parse_str(value) {
+        n.hwaddr = None;
+        return Some(n.render());
+    }
+    let mut n = QemuNet::parse_str(value).ok()?;
+    n.macaddr = None;
+    Some(n.render())
+}
+
+/// A flat PVE PUT body from a captured object of options (cluster options and
+/// the like) whose schema this plugin does not model. Keys must be property
+/// keys; strings must be [`Text`]; a nested object of scalars is rendered as a
+/// property string of [`Token`] values; arrays and deeper nesting are refused.
+pub fn validated_body(
+    obj: &Map<String, Value>,
+    skip: &[&str],
+) -> Result<Map<String, Value>, String> {
+    let scalar = |v: &Value| -> Result<Option<String>, Invalid> {
+        Ok(match v {
+            Value::Null => None,
+            Value::Bool(b) => Some(render_bool(*b)),
+            Value::Number(n) => Some(n.to_string()),
+            Value::String(s) => Some(Token::parse_str(s)?.render()),
+            _ => return Err("nested value"),
+        })
+    };
+    let mut out = Map::new();
+    for (k, v) in obj {
+        if skip.contains(&k.as_str()) || v.is_null() {
+            continue;
+        }
+        if !is_prop_key(k) {
+            return Err(format!("refusing key {k:?}: not a property key"));
+        }
+        let value = match v {
+            Value::Bool(b) => Value::from(u8::from(*b)),
+            Value::Number(_) => v.clone(),
+            Value::String(s) => Value::String(
+                Text::parse_str(s)
+                    .map_err(|why| format!("refusing '{k}': {why}"))?
+                    .render(),
+            ),
+            Value::Object(inner) => {
+                let mut parts = Vec::new();
+                for (ik, iv) in inner {
+                    if !is_prop_key(ik) {
+                        return Err(format!(
+                            "refusing '{k}': inner key {ik:?} is not a property key"
+                        ));
+                    }
+                    if let Some(s) =
+                        scalar(iv).map_err(|why| format!("refusing '{k}.{ik}': {why}"))?
+                    {
+                        parts.push(format!("{ik}={s}"));
+                    }
+                }
+                parts.sort();
+                Value::String(parts.join(","))
+            }
+            _ => return Err(format!("refusing '{k}': arrays are not a PUT value")),
+        };
+        out.insert(k.clone(), value);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2054,6 +2187,31 @@ mod tests {
             vm.with_discard().render(),
             "local-lvm:vm-106-disk-0,discard=on,size=32G"
         );
+    }
+
+    #[test]
+    fn tag_list_refuses_separator_and_value_smuggling() {
+        assert_eq!(
+            tag_list(&["lxc".into(), "media".into()]).unwrap(),
+            "lxc;media"
+        );
+        for bad in ["a;b", "a,delete=rootfs", "a\nb", "a b", "", "-x"] {
+            assert!(tag_list(&[bad.to_string()]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn without_mac_drops_only_the_mac_and_refuses_bad_values() {
+        assert_eq!(
+            without_mac("name=eth0,bridge=vmbr0,hwaddr=BC:24:11:AA:BB:CC,ip=dhcp").unwrap(),
+            "name=eth0,bridge=vmbr0,ip=dhcp"
+        );
+        assert_eq!(
+            without_mac("virtio=BC:24:11:00:00:01,bridge=vmbr0").unwrap(),
+            "model=virtio,bridge=vmbr0"
+        );
+        assert!(without_mac("name=eth0,bridge=vmbr0;rm").is_none());
+        assert!(without_mac("name=eth0,bridge=vmbr0,bridge=vmbr1").is_none());
     }
 
     #[test]

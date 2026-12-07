@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use plugin_toolkit::abi::BackendDef;
 use plugin_toolkit::backend_def::backup_kind_backend_def;
 use plugin_toolkit::reqwest;
@@ -259,8 +259,7 @@ async fn guest_restore(kind: GuestKind, instance: &str, dir: &str) -> Result<Str
         .as_object()
         .ok_or_else(|| anyhow!("restore: config.json is not an object"))?;
 
-    const SKIP: &[&str] = &["digest", "meta", "lock"];
-    let args = json!({ "node": node, "vmid": vmid, "body": body_args(obj, SKIP) });
+    let args = json!({ "node": node, "vmid": vmid, "body": restore_body(kind, obj)? });
 
     let endpoint = resolve_endpoint_for_node(&node).await?;
     plugin_toolkit::api::call::<Value>(config_op(kind, "put"), &endpoint, args)
@@ -300,11 +299,11 @@ async fn pveconfig_backup(dir: &str) -> Result<String> {
 
 async fn pveconfig_restore(dir: &str) -> Result<String> {
     let datacenter = read_json(dir, "datacenter.json").ok();
-    let args = datacenter
-        .as_ref()
-        .and_then(Value::as_object)
-        .map(|obj| body_args(obj, &["digest"]))
-        .unwrap_or_default();
+    let args = match datacenter.as_ref().and_then(Value::as_object) {
+        Some(obj) => crate::pve_config::validated_body(obj, &["digest"])
+            .map_err(|e| anyhow!("pve-config restore: datacenter.json: {e}"))?,
+        None => serde_json::Map::new(),
+    };
     if !args.is_empty() {
         let endpoint = first_enabled_endpoint()
             .await
@@ -451,14 +450,24 @@ pub(crate) fn config_op(kind: GuestKind, method: &str) -> &'static str {
     }
 }
 
-pub(crate) fn body_args(
+/// The config PUT body for a restore: the captured config re-parsed through the
+/// typed guest config and re-rendered, refusing any key that fails validation.
+fn restore_body(
+    kind: GuestKind,
     obj: &serde_json::Map<String, Value>,
-    skip: &[&str],
-) -> serde_json::Map<String, Value> {
-    obj.iter()
-        .filter(|(k, v)| !skip.contains(&k.as_str()) && !v.is_null())
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
+) -> Result<serde_json::Map<String, Value>> {
+    const SKIP: &[&str] = &["digest", "meta", "lock"];
+    let cfg = crate::pve_config::GuestConfig::from_map(kind, obj);
+    let rejected = cfg.rejected_keys();
+    if !rejected.is_empty() {
+        bail!(
+            "restore: config.json keys failed validation: {}",
+            rejected.join(", ")
+        );
+    }
+    let mut body = cfg.to_map();
+    body.retain(|k, _| !SKIP.contains(&k.as_str()));
+    Ok(body)
 }
 
 pub(crate) async fn raw_get_data(
@@ -505,6 +514,45 @@ fn read_json(dir: &str, file: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_body_re_renders_typed_keys_and_refuses_injected_ones() {
+        let captured = json!({
+            "digest": "0123456789abcdef0123456789abcdef01234567",
+            "lock": "backup",
+            "cores": 2,
+            "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+        });
+        let body = restore_body(GuestKind::Lxc, captured.as_object().unwrap()).unwrap();
+        assert_eq!(
+            Value::Object(body),
+            json!({"cores": 2, "net0": "name=eth0,bridge=vmbr0,ip=dhcp"})
+        );
+
+        let injected = json!({"cores": 2, "net0": "name=eth0,bridge=vmbr0,hwaddr=x;rm -rf /"});
+        let e = restore_body(GuestKind::Lxc, injected.as_object().unwrap()).unwrap_err();
+        assert!(e.to_string().contains("net0"), "{e}");
+    }
+
+    #[test]
+    fn cluster_options_body_refuses_injection() {
+        let ok = json!({"keyboard": "en-us", "migration": {"type": "secure", "network": "10.0.0.0/24"}, "digest": "x"});
+        let body = crate::pve_config::validated_body(ok.as_object().unwrap(), &["digest"]).unwrap();
+        assert_eq!(body["migration"], "network=10.0.0.0/24,type=secure");
+        assert!(!body.contains_key("digest"));
+        for bad in [
+            json!({"keyboard": "en-us\nx"}),
+            json!({"migration": {"type": "secure,network=evil"}}),
+            json!({"migration": {"type": "a;rm"}}),
+            json!({"bad key": 1}),
+            json!({"list": [1]}),
+        ] {
+            assert!(
+                crate::pve_config::validated_body(bad.as_object().unwrap(), &[]).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn lxc_bind_prefix_is_not_taken_by_the_lxc_kind() {

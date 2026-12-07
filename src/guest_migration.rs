@@ -10,11 +10,11 @@ use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::Value;
 
 use crate::GuestKind;
-use crate::backup::config_op;
 use crate::backup_jobs::{BackupJob, GuestRow, Selection, fetch_jobs, selects};
 use crate::guest_label::{
     BLOCK_BEGIN, BLOCK_END, Located, guests, kind_tag, merge_tags, parse_tags, unit_id,
 };
+use crate::pve_config::{GuestConfig, without_mac};
 
 /// Keys never copied: identity, per-instance values, and storage the new guest
 /// gets its own copy of.
@@ -58,22 +58,6 @@ fn keep_own(key: &str) -> bool {
         })
 }
 
-/// `net*` values with the MAC removed (LXC `hwaddr=`, QEMU `model=MAC`), so
-/// PVE generates a new one.
-fn without_mac(value: &str) -> String {
-    value
-        .split(',')
-        .filter_map(|p| match p.split_once('=') {
-            Some(("hwaddr", _)) => None,
-            Some((model, mac)) if mac.len() == 17 && mac.matches(':').count() == 5 => {
-                Some(model.to_string())
-            }
-            _ => Some(p.to_string()),
-        })
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 pub fn carry_over(old: &BTreeMap<String, String>) -> CarryPlan {
     let mut plan = CarryPlan {
         copy: BTreeMap::new(),
@@ -85,8 +69,13 @@ pub fn carry_over(old: &BTreeMap<String, String>) -> CarryPlan {
             plan.skipped.push(k.clone());
         } else if k.starts_with("mp") && !v.starts_with('/') {
             plan.volumes_to_move.push(k.clone());
-        } else if k.starts_with("net") {
-            plan.copy.insert(k.clone(), without_mac(v));
+        } else if indexed(k, "net") {
+            match without_mac(v) {
+                Some(net) => {
+                    plan.copy.insert(k.clone(), net);
+                }
+                None => plan.skipped.push(k.clone()),
+            }
         } else {
             plan.copy.insert(k.clone(), v.clone());
         }
@@ -221,11 +210,11 @@ fn indexed(key: &str, prefix: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn string_map(config: &Value) -> BTreeMap<String, String> {
+/// Scalar keys of a validated config as strings; raw `lxc` pairs and extra
+/// pair lists have no single-value form and are left out.
+fn string_map(config: &serde_json::Map<String, Value>) -> BTreeMap<String, String> {
     config
-        .as_object()
-        .into_iter()
-        .flatten()
+        .iter()
         .filter_map(|(k, v)| {
             let s = match v {
                 Value::String(s) => s.clone(),
@@ -351,13 +340,17 @@ fn read(endpoint: &str, cluster: Option<&str>, located: &[Located], vmid: u64) -
         .find(|(_, _, id, _)| *id == vmid)
         .ok_or_else(|| anyhow!("guest {vmid} not found on {endpoint}"))?
         .clone();
-    let raw: Value = plugin_toolkit::api::call(
-        config_op(kind, "get"),
-        endpoint,
-        json!({ "node": node, "vmid": vmid }),
-    )
-    .map_err(|e| e.context(format!("{} {vmid} config", kind.as_str())))?;
-    let cfg = string_map(&raw);
+    let typed = GuestConfig::fetch(kind, endpoint, &node, vmid)
+        .map_err(|e| e.context(format!("{} {vmid} config", kind.as_str())))?;
+    let rejected = typed.rejected_keys();
+    if !rejected.is_empty() {
+        bail!(
+            "{} {vmid} config keys failed validation: {}; refusing to plan a carry-over from them",
+            kind.as_str(),
+            rejected.join(", ")
+        );
+    }
+    let cfg = string_map(&typed.to_map());
     let guest = MigrationGuest {
         node: node.clone(),
         kind: kind_tag(kind).into(),
@@ -576,9 +569,35 @@ mod tests {
     fn qemu_disks_stay_and_netmodel_mac_is_dropped() {
         assert!(keep_own("scsi0") && keep_own("efidisk0") && !keep_own("scsihw"));
         assert_eq!(
-            without_mac("virtio=BC:24:11:00:00:01,bridge=vmbr0"),
-            "virtio,bridge=vmbr0"
+            without_mac("virtio=BC:24:11:00:00:01,bridge=vmbr0").unwrap(),
+            "model=virtio,bridge=vmbr0"
         );
+    }
+
+    #[test]
+    fn carry_over_never_copies_an_unparseable_nic() {
+        let old: BTreeMap<String, String> = [("net0", "name=eth0,bridge=vmbr0;rm -rf /")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let p = carry_over(&old);
+        assert!(p.copy.is_empty());
+        assert_eq!(p.skipped, vec!["net0"]);
+    }
+
+    #[test]
+    fn a_source_with_an_injected_value_is_refused() {
+        let (out, _) = record_api_calls(
+            |method, path| match (method, path) {
+                ("GET", "/nodes/node-a/lxc/9002/config") => {
+                    r#"{"hostname":"guest-b","mp0":"/mnt/old,mp=/old\nlxc.hook=/x"}"#.into()
+                }
+                _ => routes(method, path),
+            },
+            || plan("pve", 9002, 9001),
+        );
+        let e = out.unwrap_err().to_string();
+        assert!(e.contains("mp0") && e.contains("failed validation"), "{e}");
     }
 
     use crate::test_support::record_api_calls;
@@ -602,7 +621,7 @@ mod tests {
                 "net0":"virtio=BC:24:11:AA:BB:CC,bridge=vmbr0",
                 "ipconfig0":"ip=10.0.0.5/24,gw=10.0.0.1",
                 "scsi0":"local-lvm:vm-9001-disk-0,size=64G",
-                "smbios1":"uuid=1234","digest":"d1"}}"#
+                "smbios1":"uuid=1234","digest":"0123456789abcdef0123456789abcdef01234567"}}"#
             ),
             ("GET", "/nodes/node-a/lxc/9002/config") => r#"{"hostname":"guest-b","cores":2,
                 "tags":"lxc","rootfs":"local-lvm:vm-9002-disk-0,size=8G",

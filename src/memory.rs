@@ -22,6 +22,7 @@ use plugin_toolkit::serde_json::Value;
 use crate::Config;
 use crate::GuestKind;
 use crate::backup::{enc, raw_get_data};
+use crate::pve_config::GuestConfig;
 use crate::tools::{for_each_enabled_endpoint, resolve_config};
 
 const PROVIDER: &str = "proxmox";
@@ -414,19 +415,6 @@ fn finding_pressure(scope: &str, p: &PressureReport) -> Finding {
 
 // ── fetch ──────────────────────────────────────────────────────────────────
 
-/// PVE accepts `memory` as `4096` or `current=4096`.
-fn parse_memory_mib(v: &Value) -> Option<u64> {
-    if let Some(n) = v.as_u64() {
-        return Some(n);
-    }
-    let s = v.as_str()?;
-    s.split(',').find_map(|p| match p.split_once('=') {
-        Some(("current", n)) => n.parse().ok(),
-        None => p.parse().ok(),
-        _ => None,
-    })
-}
-
 fn as_flag(v: Option<&Value>) -> bool {
     match v {
         Some(Value::Bool(b)) => *b,
@@ -462,7 +450,12 @@ async fn node_guests(
                 continue;
             }
             let path = format!("nodes/{}/{}/{vmid}/config", enc(node), kind.as_str());
-            let cfg = raw_get_data(http, base, &path).await?;
+            let raw = raw_get_data(http, base, &path).await?;
+            let cfg = GuestConfig::from_map(kind, raw.as_object().unwrap_or(&Default::default()));
+            let (memory_mib, balloon_mib, onboot) = match &cfg {
+                GuestConfig::Lxc(c) => (c.memory, None, c.onboot),
+                GuestConfig::Qemu(c) => (c.memory.map(|m| m.current), c.balloon, c.onboot),
+            };
             guests.push(GuestMem {
                 vmid,
                 name: item
@@ -470,13 +463,10 @@ async fn node_guests(
                     .and_then(Value::as_str)
                     .map_or_else(|| format!("{}-{vmid}", kind.as_str()), str::to_string),
                 kind,
-                memory_mib: cfg
-                    .get("memory")
-                    .and_then(parse_memory_mib)
-                    .unwrap_or(PVE_DEFAULT_MEMORY_MIB),
-                balloon_mib: cfg.get("balloon").and_then(parse_memory_mib),
+                memory_mib: memory_mib.unwrap_or(PVE_DEFAULT_MEMORY_MIB),
+                balloon_mib,
                 running: item.get("status").and_then(Value::as_str) == Some("running"),
-                onboot: as_flag(cfg.get("onboot")),
+                onboot: onboot.unwrap_or(false),
             });
         }
     }
@@ -772,10 +762,18 @@ mod tests {
 
     #[test]
     fn parses_memory_forms() {
-        assert_eq!(parse_memory_mib(&json!(4096)), Some(4096));
-        assert_eq!(parse_memory_mib(&json!("4096")), Some(4096));
-        assert_eq!(parse_memory_mib(&json!("current=2048")), Some(2048));
-        assert_eq!(parse_memory_mib(&json!("x")), None);
+        let mem = |v: Value| match GuestConfig::from_map(
+            GuestKind::Qemu,
+            json!({ "memory": v }).as_object().unwrap(),
+        ) {
+            GuestConfig::Qemu(c) => c.memory.map(|m| m.current),
+            GuestConfig::Lxc(_) => unreachable!(),
+        };
+        assert_eq!(mem(json!(4096)), Some(4096));
+        assert_eq!(mem(json!("4096")), Some(4096));
+        assert_eq!(mem(json!("current=2048")), Some(2048));
+        assert_eq!(mem(json!("x")), None);
+        assert_eq!(mem(json!("2048,current=1;rm")), None);
     }
 
     fn flat(n: usize, mib: f64) -> Vec<(i64, f64)> {
