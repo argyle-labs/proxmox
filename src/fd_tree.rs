@@ -61,6 +61,11 @@ fn names(path: &Path) -> io::Result<Vec<&OsStr>> {
     Ok(out)
 }
 
+/// Copied files never carry setuid, setgid or sticky.
+const FILE_MODE_MASK: u32 = 0o777;
+/// Copied directories keep sticky but never setuid or setgid.
+const DIR_MODE_MASK: u32 = 0o1777;
+
 /// Deepest directory nesting a copy descends before refusing.
 const MAX_DEPTH: usize = 256;
 
@@ -276,8 +281,21 @@ impl Dir {
         }
     }
 
+    /// `name` opened for reading, refused unless it is a regular file.
     pub fn open_file(&self, name: &OsStr) -> io::Result<File> {
-        self.file(name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+        let file = self.file(name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+        if fstat(file.as_raw_fd())?.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file",
+                name.to_string_lossy()
+            )));
+        }
+        Ok(file)
+    }
+
+    fn set_mode(&self, mode: u32) -> io::Result<()> {
+        // SAFETY: the fd is live.
+        check(unsafe { libc::fchmod(self.0.as_raw_fd(), mode as libc::mode_t) }).map(drop)
     }
 
     /// A new regular file at `name`, replacing any non-directory there, so a
@@ -357,7 +375,8 @@ impl Dir {
             Ok(_) => {
                 check(unsafe { libc::unlinkat(self.0.as_raw_fd(), c.as_ptr(), 0) }).map(drop)?
             }
-            Err(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let t = cstr(target)?;
         // SAFETY: both strings are NUL-terminated and the fd is live.
@@ -438,9 +457,11 @@ fn copy_at(
             for entry in src.entries()? {
                 n += copy_at(&src, &entry, &dest, &entry, depth + 1, max_depth)?;
             }
+            dest.set_mode(mode & DIR_MODE_MASK)?;
             Ok(n)
         }
         Kind::File => {
+            let mode = mode & FILE_MODE_MASK;
             let mut src = from.open_file(name)?;
             let mut dest = into.create_file(as_name, mode)?;
             io::copy(&mut src, &mut dest)?;
@@ -503,6 +524,49 @@ mod tests {
         copy(&src, OsStr::new("f"), &dest, OsStr::new("f")).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("outside")).unwrap(), "keep");
         assert_eq!(std::fs::read_to_string(d.join("dest/f")).unwrap(), "new");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn copied_modes_drop_setuid_setgid_and_keep_directory_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("modes");
+        std::fs::create_dir_all(d.join("src/dir")).unwrap();
+        std::fs::create_dir_all(d.join("dest")).unwrap();
+        std::fs::write(d.join("src/dir/suid"), "x").unwrap();
+        std::fs::set_permissions(
+            d.join("src/dir/suid"),
+            std::fs::Permissions::from_mode(0o4755),
+        )
+        .unwrap();
+        std::fs::set_permissions(d.join("src/dir"), std::fs::Permissions::from_mode(0o2750))
+            .unwrap();
+        let (src, dest) = (
+            Dir::open(&d.join("src")).unwrap(),
+            Dir::open(&d.join("dest")).unwrap(),
+        );
+        copy(&src, OsStr::new("dir"), &dest, OsStr::new("dir")).unwrap();
+        let mode = |p: &str| {
+            std::fs::symlink_metadata(d.join(p))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("dest/dir/suid"), 0o755);
+        assert_eq!(mode("dest/dir"), 0o750);
+        std::fs::set_permissions(d.join("src/dir"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_fifo_source_is_never_read_as_a_file() {
+        let d = scratch("fifo-src");
+        let fifo = CString::new(d.join("p").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(Dir::open(&d).unwrap().open_file(OsStr::new("p")).is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

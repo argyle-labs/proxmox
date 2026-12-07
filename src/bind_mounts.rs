@@ -401,11 +401,20 @@ fn copy_between(host: &Path, payload: &Path, rel: &Path, to_host: bool) -> Resul
 }
 
 impl HostTree for UnprivilegedTree {
+    /// Probed the way a capture opens it: by fd, following no symlink.
     fn readable(&self, path: &Path) -> bool {
-        match std::fs::metadata(path) {
-            Ok(m) if m.is_dir() => std::fs::read_dir(path).is_ok(),
-            Ok(_) => std::fs::File::open(path).is_ok(),
-            Err(_) => false,
+        let Ok((dir, name)) = crate::fd_tree::split(path) else {
+            return false;
+        };
+        let Ok(parent) = crate::fd_tree::Dir::open(dir) else {
+            return false;
+        };
+        match parent.lstat(name) {
+            Ok((crate::fd_tree::Kind::Dir, _)) => {
+                parent.open_dir(name).and_then(|d| d.entries()).is_ok()
+            }
+            Ok((crate::fd_tree::Kind::File, _)) => parent.open_file(name).is_ok(),
+            _ => false,
         }
     }
 
