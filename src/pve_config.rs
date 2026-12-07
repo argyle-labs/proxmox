@@ -2590,13 +2590,13 @@ pub fn check_bind_source(bind: &ResolvedBind, roots: &BindRoots) -> Result<BindS
         .iter()
         .filter(|r| at_or_below(bind.real.as_str(), r.as_str()))
     {
-        if let Some((vmid, src)) = bind
-            .privileged_binds
-            .iter()
-            .find(|(_, src)| at_or_below(root.as_str(), src))
-        {
+        if let Some((vmid, src)) = bind.privileged_binds.iter().find(|(_, src)| {
+            [root.as_str(), bind.real.as_str()]
+                .iter()
+                .any(|p| at_or_below(p, src) || at_or_below(src, p))
+        }) {
             return Err(format!(
-                "bind root {root} is refused: privileged CT {vmid} binds {src}, at or above it"
+                "bind root {root} is refused: privileged CT {vmid} binds {src}, which overlaps it"
             ));
         }
     }
@@ -2882,12 +2882,17 @@ mod tests {
                 &roots,
             )
         };
-        for src in ["/srv", "/srv/media"] {
+        for src in [
+            "/srv",
+            "/srv/media",
+            "/srv/media/movies",
+            "/srv/media/tv/sub",
+        ] {
             let e = bind(101, src).unwrap_err();
             assert!(e.contains("privileged CT 101"), "{src}: {e}");
         }
-        assert!(bind(101, "/srv/media/tv/sub").is_ok());
         assert!(bind(101, "/srv/other").is_ok());
+        assert!(bind(101, "/srv/mediaextra").is_ok());
     }
 
     #[test]

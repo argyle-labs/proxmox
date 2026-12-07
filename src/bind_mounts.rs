@@ -446,6 +446,24 @@ pub fn capture(tree: &dyn HostTree, plan: &GuestPlan, dir: &Path) -> Result<u64>
     Ok(n)
 }
 
+/// Whether `rel` exists below payload `dir`, probed by fd without following
+/// a symlink.
+fn payload_has(dir: &Path, rel: &Path) -> bool {
+    let Ok((parent, name)) = crate::fd_tree::split(rel) else {
+        return false;
+    };
+    let Ok(mut d) = crate::fd_tree::Dir::open_trusted(dir) else {
+        return false;
+    };
+    for part in parent.iter() {
+        match d.open_dir(part) {
+            Ok(next) => d = next,
+            Err(_) => return false,
+        }
+    }
+    d.lstat(name).is_ok()
+}
+
 /// Copy captured paths back to the host paths the current plan resolves them
 /// to. A path whose mount moved since the backup is restored to its new host
 /// location, since the plan is recomputed from the live config. `clear` turns
@@ -459,7 +477,7 @@ pub fn restore(
     let mut n = 0;
     for (key, path, host) in plan.host_captures() {
         let rel = payload_path(key, path);
-        if std::fs::symlink_metadata(dir.join(&rel)).is_err() {
+        if !payload_has(dir, &rel) {
             continue;
         }
         let dest = clear(host).map_err(|e| anyhow!("CT {} {key} {path}: {e}", plan.vmid))?;

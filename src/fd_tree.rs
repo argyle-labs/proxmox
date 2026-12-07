@@ -61,6 +61,30 @@ fn names(path: &Path) -> io::Result<Vec<&OsStr>> {
     Ok(out)
 }
 
+/// Deepest directory nesting a copy descends before refusing.
+const MAX_DEPTH: usize = 256;
+
+fn errno_location() -> *mut libc::c_int {
+    #[cfg(target_os = "linux")]
+    // SAFETY: returns this thread's errno slot.
+    unsafe {
+        libc::__errno_location()
+    }
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: returns this thread's errno slot.
+    unsafe {
+        libc::__error()
+    }
+}
+
+fn fstat(fd: libc::c_int) -> io::Result<libc::stat> {
+    // SAFETY: zeroed `stat` is a valid out-parameter.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is live and `st` is writable.
+    check(unsafe { libc::fstat(fd, &mut st) })?;
+    Ok(st)
+}
+
 /// What [`Dir::lstat`] saw, without following a symlink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -108,6 +132,64 @@ impl Dir {
         Self::open_raw(self.0.as_raw_fd(), name)
     }
 
+    fn dev(&self) -> io::Result<u64> {
+        // `dev_t` is i32 on macOS and u64 on Linux.
+        #[allow(clippy::unnecessary_cast)]
+        Ok(fstat(self.0.as_raw_fd())?.st_dev as u64)
+    }
+
+    /// `name` below this directory, refused if it is a symlink or another
+    /// filesystem is mounted there.
+    fn open_dir_same_fs(&self, name: &OsStr) -> io::Result<Self> {
+        plain(name)?;
+        #[cfg(target_os = "linux")]
+        if let Some(r) = self.openat2_dir(name) {
+            return r;
+        }
+        let child = self.open_dir(name)?;
+        if child.dev()? != self.dev()? {
+            return Err(io::Error::other(format!(
+                "{} is a mount point; a copy never crosses into another filesystem",
+                name.to_string_lossy()
+            )));
+        }
+        Ok(child)
+    }
+
+    /// `openat2` with symlinks, `..` and mount crossings refused by the
+    /// kernel; `None` where the kernel or a sandbox lacks it.
+    #[cfg(target_os = "linux")]
+    fn openat2_dir(&self, name: &OsStr) -> Option<io::Result<Self>> {
+        let c = match cstr(name) {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)),
+        };
+        // SAFETY: zeroed `open_how` is valid; unset fields mean "none".
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags =
+            (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+        // SAFETY: `c` is NUL-terminated, the fd is live, `how` outlives the call.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.0.as_raw_fd(),
+                c.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::ENOSYS) | Some(libc::EPERM) => None,
+                _ => Some(Err(e)),
+            };
+        }
+        // SAFETY: `fd` was just returned by openat2 and nothing else owns it.
+        Some(Ok(Self(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })))
+    }
+
     /// `name` as a directory, made with mode 0700 if absent.
     pub fn create_dir(&self, name: &OsStr) -> io::Result<Self> {
         plain(name)?;
@@ -121,6 +203,12 @@ impl Dir {
             }
         }
         self.open_dir(name)
+    }
+
+    /// [`Dir::create_dir`], refused across a mount point.
+    fn create_dir_same_fs(&self, name: &OsStr) -> io::Result<Self> {
+        drop(self.create_dir(name)?);
+        self.open_dir_same_fs(name)
     }
 
     pub fn lstat(&self, name: &OsStr) -> io::Result<(Kind, u32)> {
@@ -164,29 +252,62 @@ impl Dir {
         // SAFETY: `dirp` is a live DIR*; the dup shares the offset, so rewind.
         unsafe { libc::rewinddir(dirp) };
         let mut out = Vec::new();
-        loop {
+        let failed = loop {
+            // SAFETY: this thread's errno slot; readdir reports errors only there.
+            unsafe { *errno_location() = 0 };
             // SAFETY: `dirp` is live until closedir below.
             let ent = unsafe { libc::readdir(dirp) };
             if ent.is_null() {
-                break;
+                // SAFETY: as above.
+                let errno = unsafe { *errno_location() };
+                break (errno != 0).then(|| io::Error::from_raw_os_error(errno));
             }
             // SAFETY: readdir returned a valid dirent with a NUL-terminated name.
             let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
             if name != b"." && name != b".." {
                 out.push(OsString::from_vec(name.to_vec()));
             }
-        }
+        };
         // SAFETY: `dirp` is live and closed exactly once.
         unsafe { libc::closedir(dirp) };
-        Ok(out)
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
     }
 
     pub fn open_file(&self, name: &OsStr) -> io::Result<File> {
         self.file(name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
     }
 
+    /// A new regular file at `name`, replacing any non-directory there, so a
+    /// FIFO, device or hardlink left at the destination is never written into.
     pub fn create_file(&self, name: &OsStr, mode: u32) -> io::Result<File> {
-        self.file(name, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, mode)
+        plain(name)?;
+        let c = cstr(name)?;
+        match self.lstat(name) {
+            Ok((Kind::Dir, _)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("refusing to replace directory {}", name.to_string_lossy()),
+                ));
+            }
+            // SAFETY: `c` is NUL-terminated and the fd is live.
+            Ok(_) => {
+                check(unsafe { libc::unlinkat(self.0.as_raw_fd(), c.as_ptr(), 0) }).map(drop)?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let file = self.file(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, mode)?;
+        let st = fstat(file.as_raw_fd())?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_nlink != 1 {
+            return Err(io::Error::other(format!(
+                "{} is not a fresh regular file",
+                name.to_string_lossy()
+            )));
+        }
+        Ok(file)
     }
 
     fn file(&self, name: &OsStr, flags: libc::c_int, mode: u32) -> io::Result<File> {
@@ -276,9 +397,21 @@ fn before_open(_name: &OsStr) {
 }
 
 /// Copy entry `name` of `from` to entry `as_name` of `into`, never following
-/// a symlink on either side. Symlinks are recreated as symlinks; sockets,
-/// fifos and devices are skipped. Returns files copied.
+/// a symlink on either side or crossing into another filesystem below the
+/// top. Symlinks are recreated as symlinks; sockets, fifos and devices are
+/// skipped. Returns files copied.
 pub fn copy(from: &Dir, name: &OsStr, into: &Dir, as_name: &OsStr) -> io::Result<u64> {
+    copy_at(from, name, into, as_name, 0, MAX_DEPTH)
+}
+
+fn copy_at(
+    from: &Dir,
+    name: &OsStr,
+    into: &Dir,
+    as_name: &OsStr,
+    depth: usize,
+    max_depth: usize,
+) -> io::Result<u64> {
     let (kind, mode) = from.lstat(name)?;
     match kind {
         Kind::Symlink => {
@@ -286,12 +419,24 @@ pub fn copy(from: &Dir, name: &OsStr, into: &Dir, as_name: &OsStr) -> io::Result
             Ok(1)
         }
         Kind::Dir => {
+            if depth >= max_depth {
+                return Err(io::Error::other(format!(
+                    "{} is nested more than {max_depth} directories deep",
+                    name.to_string_lossy()
+                )));
+            }
             before_open(name);
-            let src = from.open_dir(name)?;
-            let dest = into.create_dir(as_name)?;
+            let (src, dest) = if depth == 0 {
+                (from.open_dir(name)?, into.create_dir(as_name)?)
+            } else {
+                (
+                    from.open_dir_same_fs(name)?,
+                    into.create_dir_same_fs(as_name)?,
+                )
+            };
             let mut n = 0;
             for entry in src.entries()? {
-                n += copy(&src, &entry, &dest, &entry)?;
+                n += copy_at(&src, &entry, &dest, &entry, depth + 1, max_depth)?;
             }
             Ok(n)
         }
@@ -304,5 +449,100 @@ pub fn copy(from: &Dir, name: &OsStr, into: &Dir, as_name: &OsStr) -> io::Result
             Ok(1)
         }
         Kind::Other => Ok(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("fd-tree-{name}-{}", std::process::id()));
+        if d.exists() {
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_fifo_at_the_destination_is_replaced_not_written_into() {
+        let d = scratch("fifo");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("dest")).unwrap();
+        std::fs::write(d.join("src/f"), "new").unwrap();
+        let fifo = CString::new(d.join("dest/f").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (src, dest) = (
+            Dir::open(&d.join("src")).unwrap(),
+            Dir::open(&d.join("dest")).unwrap(),
+        );
+        copy(&src, OsStr::new("f"), &dest, OsStr::new("f")).unwrap();
+        let meta = std::fs::symlink_metadata(d.join("dest/f")).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(std::fs::read_to_string(d.join("dest/f")).unwrap(), "new");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_hardlink_at_the_destination_never_changes_its_other_name() {
+        let d = scratch("hardlink");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("dest")).unwrap();
+        std::fs::write(d.join("src/f"), "new").unwrap();
+        std::fs::write(d.join("outside"), "keep").unwrap();
+        std::fs::hard_link(d.join("outside"), d.join("dest/f")).unwrap();
+        let (src, dest) = (
+            Dir::open(&d.join("src")).unwrap(),
+            Dir::open(&d.join("dest")).unwrap(),
+        );
+        copy(&src, OsStr::new("f"), &dest, OsStr::new("f")).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("outside")).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(d.join("dest/f")).unwrap(), "new");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn nesting_past_the_depth_cap_is_refused() {
+        let d = scratch("depth");
+        std::fs::create_dir_all(d.join("src/a/b/c")).unwrap();
+        std::fs::create_dir_all(d.join("dest")).unwrap();
+        let (src, dest) = (
+            Dir::open(&d.join("src")).unwrap(),
+            Dir::open(&d.join("dest")).unwrap(),
+        );
+        let e = copy_at(&src, OsStr::new("a"), &dest, OsStr::new("a"), 0, 2).unwrap_err();
+        assert!(e.to_string().contains("more than 2"), "{e}");
+        assert!(copy_at(&src, OsStr::new("a"), &dest, OsStr::new("a"), 0, 3).is_ok());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn entries_lists_every_name_but_dot_entries() {
+        let d = scratch("entries");
+        for n in ["a", "b", "c"] {
+            std::fs::write(d.join(n), "").unwrap();
+        }
+        let mut names = Dir::open(&d).unwrap().entries().unwrap();
+        names.sort();
+        assert_eq!(names, ["a", "b", "c"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_same_filesystem_is_not_a_mount_crossing() {
+        let d = scratch("samefs");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        assert!(
+            Dir::open(&d)
+                .unwrap()
+                .open_dir_same_fs(OsStr::new("sub"))
+                .is_ok()
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
