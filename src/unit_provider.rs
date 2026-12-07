@@ -18,7 +18,7 @@
 //! `endpoint_db` the tool surface owns, so registering a host once lights up
 //! both the tool surface and the unit surface.
 
-use plugin_toolkit::anyhow::{Context, Result, anyhow};
+use plugin_toolkit::anyhow::{Context, Result, anyhow, bail};
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::unit::{
     ACTION_BACKUP, ACTION_RESTORE, ActionDecl, ActionOutcome, CreateArgs, DeleteArgs, DetailArgs,
@@ -32,8 +32,11 @@ use plugin_toolkit::schemars::{JsonSchema, schema_for};
 use plugin_toolkit::serde::{Deserialize, Serialize};
 use plugin_toolkit::serde_json::{self, json};
 
+use std::net::IpAddr;
+
 use crate::GuestKind;
 use crate::execute::Change;
+use crate::pve_config::{self as pve, PveStr};
 use crate::responses::{ResourceType, cluster_resources};
 use plugin_toolkit::api;
 
@@ -283,68 +286,111 @@ fn flag(b: bool) -> u8 {
     u8::from(b)
 }
 
-fn property_string(parts: Vec<(&str, Option<String>)>) -> String {
-    parts
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|v| format!("{k}={v}")))
-        .collect::<Vec<_>>()
-        .join(",")
+/// `field` failed its `pve_config` validator.
+fn invalid(field: impl std::fmt::Display) -> impl FnOnce(pve::Invalid) -> anyhow::Error {
+    move |why| anyhow!("provision: '{field}' {why}")
+}
+
+fn parsed<T: PveStr>(field: impl std::fmt::Display, v: &str) -> Result<T> {
+    T::parse_str(v).map_err(invalid(field))
+}
+
+fn small<T: TryFrom<u64>>(field: &str, v: u64) -> Result<T> {
+    T::try_from(v).map_err(|_| anyhow!("provision: '{field}' {v} is out of range"))
 }
 
 impl LxcFeatures {
-    fn render(&self) -> String {
-        property_string(vec![
-            ("nesting", self.nesting.map(|b| flag(b).to_string())),
-            ("keyctl", self.keyctl.map(|b| flag(b).to_string())),
-            ("fuse", self.fuse.map(|b| flag(b).to_string())),
-            ("mknod", self.mknod.map(|b| flag(b).to_string())),
-            ("mount", self.mount.clone()),
-        ])
+    fn typed(&self) -> Result<pve::Features> {
+        Ok(pve::Features {
+            nesting: self.nesting,
+            keyctl: self.keyctl,
+            fuse: self.fuse,
+            mknod: self.mknod,
+            mount: self
+                .mount
+                .as_deref()
+                .map(|m| parsed("features.mount", m))
+                .transpose()?,
+            force_rw_sys: None,
+        })
     }
 }
 
 impl LxcNet {
-    fn render(&self, index: usize) -> String {
-        property_string(vec![
-            (
-                "name",
-                Some(self.name.clone().unwrap_or_else(|| format!("eth{index}"))),
-            ),
-            ("bridge", Some(self.bridge.clone())),
-            ("ip", self.ip.clone()),
-            ("gw", self.gw.clone()),
-            ("ip6", self.ip6.clone()),
-            ("gw6", self.gw6.clone()),
-            ("hwaddr", self.hwaddr.clone()),
-            ("tag", self.tag.map(|t| t.to_string())),
-            ("firewall", self.firewall.map(|b| flag(b).to_string())),
-            ("mtu", self.mtu.map(|m| m.to_string())),
-        ])
+    fn typed(&self, index: usize) -> Result<pve::LxcNet> {
+        let f = |name: &str| format!("net{index}.{name}");
+        let name = self.name.clone().unwrap_or_else(|| format!("eth{index}"));
+        let opt = |name: &str, v: &Option<String>| -> Result<Option<pve::IpConfig>> {
+            v.as_deref().map(|v| parsed(f(name), v)).transpose()
+        };
+        let addr = |name: &str, v: &Option<String>| -> Result<Option<IpAddr>> {
+            v.as_deref().map(|v| parsed(f(name), v)).transpose()
+        };
+        Ok(pve::LxcNet {
+            name: Some(parsed(f("name"), &name)?),
+            bridge: Some(parsed(f("bridge"), &self.bridge)?),
+            ip: opt("ip", &self.ip)?,
+            gw: addr("gw", &self.gw)?,
+            ip6: opt("ip6", &self.ip6)?,
+            gw6: addr("gw6", &self.gw6)?,
+            hwaddr: self
+                .hwaddr
+                .as_deref()
+                .map(|v| parsed(f("hwaddr"), v))
+                .transpose()?,
+            tag: self.tag.map(|t| small(&f("tag"), t)).transpose()?,
+            firewall: self.firewall,
+            mtu: self.mtu.map(|m| small(&f("mtu"), m)).transpose()?,
+            ..Default::default()
+        })
     }
 }
 
 impl LxcMount {
-    fn render(&self) -> String {
-        let mut s = self.volume.clone();
-        let rest = property_string(vec![
-            ("mp", Some(self.mp.clone())),
-            ("ro", self.ro.map(|b| flag(b).to_string())),
-            ("backup", self.backup.map(|b| flag(b).to_string())),
-        ]);
-        s.push(',');
-        s.push_str(&rest);
-        s
+    fn typed(&self, index: usize, bind: &BindCheck) -> Result<pve::MountPoint> {
+        let mut volume: pve::MountSource = parsed(format!("mp{index}.volume"), &self.volume)?;
+        if let pve::MountSource::Path(p) = &volume {
+            let source = bind(p).map_err(|e| anyhow!("provision: mp{index}: {e}"))?;
+            volume = pve::MountSource::Path(source.path().clone());
+        }
+        let mut m = pve::MountPoint::new(volume);
+        m.mp = Some(parsed(format!("mp{index}.mp"), &self.mp)?);
+        m.ro = self.ro;
+        m.backup = self.backup;
+        Ok(m)
     }
 }
 
 impl StartupOrder {
-    fn render(&self) -> String {
-        property_string(vec![
-            ("order", self.order.map(|n| n.to_string())),
-            ("up", self.up.map(|n| n.to_string())),
-            ("down", self.down.map(|n| n.to_string())),
-        ])
+    fn typed(&self) -> Result<pve::PropText> {
+        let parts: Vec<String> = [("order", self.order), ("up", self.up), ("down", self.down)]
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| format!("{k}={v}")))
+            .collect();
+        parsed("startup", &parts.join(","))
     }
+}
+
+/// Whitespace-separated values, each through `T`'s validator, re-joined.
+fn word_list<T: PveStr>(field: &str, raw: &str) -> Result<String> {
+    let words = raw
+        .split_whitespace()
+        .map(|w| parsed::<T>(field, w).map(|v| v.render()))
+        .collect::<Result<Vec<_>>>()?;
+    if words.is_empty() {
+        bail!("provision: '{field}' is empty");
+    }
+    Ok(words.join(" "))
+}
+
+/// Newline-separated authorized keys, each a single printable line.
+fn ssh_keys(raw: &str) -> Result<String> {
+    let keys = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| parsed::<pve::Text>("ssh_public_keys", l.trim()).map(|t| t.render()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(keys.join("\n"))
 }
 
 /// Typed response for a successful `provision` / `destroy`.
@@ -1220,21 +1266,50 @@ fn destroy(endpoint: &str, node: &str, kind: GuestKind, vmid: u64) -> Result<()>
 /// running VM, and without it the guest can't be exec'd into or fstrim its disks.
 const QEMU_AGENT_DEFAULT: &str = "enabled=1";
 
+/// Clears a host-path mount source through [`pve::check_bind_source`].
+type BindCheck<'a> = dyn Fn(&pve::AbsPath) -> Result<pve::BindSource, String> + 'a;
+
+/// The endpoint's bind roots and this host's view of `src`, which is the target
+/// node's only with `on_node`'s proof.
+fn bind_on_target_node(
+    p: &ProvisionPayload,
+    on_node: &Result<(), String>,
+    src: &pve::AbsPath,
+) -> Result<pve::BindSource, String> {
+    on_node.clone()?;
+    let row = crate::tools::endpoint_db::require(&p.endpoint)
+        .map_err(|e| format!("read endpoint '{}' config: {e:#}", p.endpoint))?;
+    let roots = crate::guest_mount::endpoint_bind_roots(&row)?;
+    pve::check_bind_source(&pve::ResolvedBind::on_this_host(src)?, &roots)
+}
+
 fn create_body(
     p: &ProvisionPayload,
     kind: GuestKind,
     vmid: u64,
+    bind: &BindCheck,
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
     let mut body = serde_json::Map::new();
-    body.insert("vmid".into(), json!(vmid));
+    let mut put = |k: &str, v: serde_json::Value| {
+        body.insert(k.to_string(), v);
+    };
+    put("vmid", json!(vmid));
     if let Some(cores) = p.cores {
-        body.insert("cores".into(), json!(cores));
+        put("cores", json!(cores));
     }
     if let Some(memory) = p.memory {
-        body.insert("memory".into(), json!(memory));
+        if memory <= 0 {
+            bail!("provision: 'memory' must be positive");
+        }
+        put("memory", json!(memory));
     }
-    if let Some(storage) = &p.storage {
-        body.insert("storage".into(), json!(storage));
+    let storage: Option<pve::StorageId> = p
+        .storage
+        .as_deref()
+        .map(|s| parsed("storage", s))
+        .transpose()?;
+    if let Some(s) = &storage {
+        put("storage", json!(s.render()));
     }
     match kind {
         GuestKind::Lxc => {
@@ -1242,65 +1317,95 @@ fn create_body(
                 .ostemplate
                 .as_deref()
                 .ok_or_else(|| anyhow!("lxc provision requires 'ostemplate'"))?;
-            body.insert("ostemplate".into(), json!(ostemplate));
+            put(
+                "ostemplate",
+                json!(parsed::<pve::VolumeId>("ostemplate", ostemplate)?.render()),
+            );
             if let Some(name) = &p.name {
-                body.insert("hostname".into(), json!(name));
+                put(
+                    "hostname",
+                    json!(parsed::<pve::DnsName>("name", name)?.render()),
+                );
             }
             if let Some(password) = &p.password {
-                body.insert("password".into(), json!(password));
+                put(
+                    "password",
+                    json!(parsed::<pve::Secret>("password", password)?.expose()),
+                );
             }
             if let Some(gb) = p.rootfs_gb {
-                let storage = p
-                    .storage
-                    .as_deref()
+                let storage = storage
+                    .as_ref()
                     .ok_or_else(|| anyhow!("lxc 'rootfs_gb' requires 'storage'"))?;
-                body.insert("rootfs".into(), json!(format!("{storage}:{gb}")));
+                let vol: pve::VolumeId = parsed("rootfs", &format!("{storage}:{gb}"))?;
+                put(
+                    "rootfs",
+                    json!(pve::MountPoint::new(pve::MountSource::Volume(vol)).render()),
+                );
             }
             if let Some(swap) = p.swap {
-                body.insert("swap".into(), json!(swap));
+                put("swap", json!(swap));
             }
             if let Some(unprivileged) = p.unprivileged {
-                body.insert("unprivileged".into(), json!(flag(unprivileged)));
+                put("unprivileged", json!(flag(unprivileged)));
             }
             if let Some(features) = &p.features {
-                body.insert("features".into(), json!(features.render()));
+                put("features", json!(features.typed()?.render()));
             }
             for (i, net) in p.net.iter().enumerate() {
-                body.insert(format!("net{i}"), json!(net.render(i)));
+                put(&format!("net{i}"), json!(net.typed(i)?.render()));
             }
             if let Some(nameserver) = &p.nameserver {
-                body.insert("nameserver".into(), json!(nameserver));
+                put(
+                    "nameserver",
+                    json!(word_list::<IpAddr>("nameserver", nameserver)?),
+                );
             }
             if let Some(searchdomain) = &p.searchdomain {
-                body.insert("searchdomain".into(), json!(searchdomain));
+                put(
+                    "searchdomain",
+                    json!(word_list::<pve::DnsName>("searchdomain", searchdomain)?),
+                );
             }
             if let Some(onboot) = p.onboot {
-                body.insert("onboot".into(), json!(flag(onboot)));
+                put("onboot", json!(flag(onboot)));
             }
             if let Some(startup) = &p.startup {
-                body.insert("startup".into(), json!(startup.render()));
+                put("startup", json!(startup.typed()?.render()));
             }
             if let Some(timezone) = &p.timezone {
-                body.insert("timezone".into(), json!(timezone));
+                put(
+                    "timezone",
+                    json!(parsed::<pve::Timezone>("timezone", timezone)?.render()),
+                );
             }
             for (i, mount) in p.mounts.iter().enumerate() {
-                body.insert(format!("mp{i}"), json!(mount.render()));
+                put(&format!("mp{i}"), json!(mount.typed(i, bind)?.render()));
             }
             if let Some(hookscript) = &p.hookscript {
-                body.insert("hookscript".into(), json!(hookscript));
+                put(
+                    "hookscript",
+                    json!(parsed::<pve::VolumeId>("hookscript", hookscript)?.render()),
+                );
             }
             if let Some(keys) = &p.ssh_public_keys {
-                body.insert("ssh-public-keys".into(), json!(keys));
+                put("ssh-public-keys", json!(ssh_keys(keys)?));
             }
         }
         GuestKind::Qemu => {
             if let Some(name) = &p.name {
-                body.insert("name".into(), json!(name));
+                put(
+                    "name",
+                    json!(parsed::<pve::DnsName>("name", name)?.render()),
+                );
             }
             if let Some(iso) = &p.iso {
-                body.insert("cdrom".into(), json!(iso));
+                put(
+                    "cdrom",
+                    json!(parsed::<pve::VolumeId>("iso", iso)?.render()),
+                );
             }
-            body.insert("agent".into(), json!(QEMU_AGENT_DEFAULT));
+            put("agent", json!(QEMU_AGENT_DEFAULT));
         }
     }
     Ok(body)
@@ -1360,7 +1465,8 @@ async fn provision(
     vmid: u64,
     cluster: Option<&str>,
 ) -> Result<Option<String>> {
-    let mut map = create_body(p, kind, vmid)?;
+    let on_node = crate::bind_host::prove_node(&p.node);
+    let mut map = create_body(p, kind, vmid, &|src| bind_on_target_node(p, &on_node, src))?;
     map.extend(create_labels(p, kind, vmid, cluster));
     let upid = match kind {
         GuestKind::Lxc => {
@@ -1949,7 +2055,7 @@ mod tests {
     #[test]
     fn create_body_renders_docker_host_lxc_property_strings() {
         let p: ProvisionPayload = serde_json::from_str(DOCKER_HOST_LXC).unwrap();
-        let body = create_body(&p, GuestKind::Lxc, 120).unwrap();
+        let body = create_body(&p, GuestKind::Lxc, 120, &test_bind).unwrap();
         let pairs: std::collections::BTreeMap<String, String> =
             crate::backup::form_pairs(&body, &[]).into_iter().collect();
         let want = [
@@ -1957,10 +2063,10 @@ mod tests {
             ("rootfs", "local-lvm:16"),
             ("swap", "1024"),
             ("unprivileged", "1"),
-            ("features", "nesting=1,keyctl=1"),
+            ("features", "keyctl=1,nesting=1"),
             (
                 "net0",
-                "name=eth0,bridge=vmbr0,ip=10.0.0.50/24,gw=10.0.0.1,ip6=auto,hwaddr=BC:24:11:00:00:01",
+                "name=eth0,bridge=vmbr0,gw=10.0.0.1,hwaddr=BC:24:11:00:00:01,ip=10.0.0.50/24,ip6=auto",
             ),
             ("nameserver", "10.0.0.201 10.0.0.1"),
             ("searchdomain", "scottkey.me"),
@@ -1975,6 +2081,65 @@ mod tests {
             assert_eq!(pairs.get(k).map(String::as_str), Some(v), "{k}");
         }
         assert_body_in_surface(CREATE_LXC_OP, &body);
+    }
+
+    fn test_bind(src: &pve::AbsPath) -> Result<pve::BindSource, String> {
+        let roots = pve::BindRoots::parse("/mnt/data /srv").unwrap();
+        pve::check_bind_source(
+            &pve::ResolvedBind::resolved_to(src.as_str(), src.as_str()),
+            &roots,
+        )
+    }
+
+    #[test]
+    fn create_body_refuses_host_binds_the_check_refuses() {
+        let p: ProvisionPayload = serde_json::from_str(DOCKER_HOST_LXC).unwrap();
+        let refuse = |_: &pve::AbsPath| -> Result<pve::BindSource, String> {
+            Err("endpoint 'e' has no bind_roots".into())
+        };
+        let e = create_body(&p, GuestKind::Lxc, 120, &refuse).unwrap_err();
+        assert!(format!("{e:#}").contains("no bind_roots"), "{e:#}");
+    }
+
+    #[test]
+    fn create_body_refuses_injected_fields() {
+        let base: serde_json::Value = serde_json::from_str(DOCKER_HOST_LXC).unwrap();
+        for (path, bad) in [
+            ("/name", json!("vidar\nhookscript: x")),
+            ("/name", json!("vidar;rm -rf /")),
+            ("/ostemplate", json!("local:../../etc/shadow")),
+            ("/storage", json!("local-lvm,size=1")),
+            ("/hookscript", json!("local:snippets/x.sh,evil=1")),
+            ("/timezone", json!("../../etc/passwd")),
+            ("/nameserver", json!("10.0.0.1;rm")),
+            ("/searchdomain", json!("scottkey.me,evil")),
+            ("/ssh_public_keys", json!("ssh-ed25519 AAAA\u{202e}x")),
+            ("/password", json!("pw\nx")),
+            ("/features/mount", json!("nfs;rm -rf")),
+            ("/net/0/bridge", json!("vmbr0,hwaddr=AA:BB:CC:DD:EE:FF")),
+            ("/net/0/ip", json!("10.0.0.50/24,gw=1.2.3.4")),
+            ("/net/0/tag", json!(70000)),
+            ("/mounts/0/volume", json!("/etc")),
+            ("/mounts/0/volume", json!("/srv/a,mp=/x")),
+            ("/mounts/0/mp", json!("/data,ro=0")),
+        ] {
+            let mut v = base.clone();
+            let (parent, leaf) = path.rsplit_once('/').unwrap();
+            v.pointer_mut(parent)
+                .and_then(serde_json::Value::as_object_mut)
+                .unwrap()
+                .insert(leaf.to_string(), bad.clone());
+            let p: ProvisionPayload = serde_json::from_value(v).unwrap();
+            assert!(
+                create_body(&p, GuestKind::Lxc, 120, &test_bind).is_err(),
+                "{path}={bad}"
+            );
+        }
+        let mut vm = base.clone();
+        vm["kind"] = json!("vm");
+        vm["iso"] = json!("local:iso/x.iso,media=disk");
+        let p: ProvisionPayload = serde_json::from_value(vm).unwrap();
+        assert!(create_body(&p, GuestKind::Qemu, 120, &test_bind).is_err());
     }
 
     fn assert_body_in_surface(op: &str, body: &serde_json::Map<String, serde_json::Value>) {
@@ -2075,7 +2240,7 @@ mod tests {
             r#"{"endpoint":"e","node":"n","kind":"lxc","ostemplate":"local:vztmpl/x.tar.zst"}"#,
         )
         .unwrap();
-        let body = create_body(&p, GuestKind::Lxc, 120).unwrap();
+        let body = create_body(&p, GuestKind::Lxc, 120, &test_bind).unwrap();
         let mut keys: Vec<&str> = body.keys().map(String::as_str).collect();
         keys.sort();
         assert_eq!(keys, ["ostemplate", "vmid"]);
@@ -2087,7 +2252,7 @@ mod tests {
             r#"{"endpoint":"e","node":"n","kind":"lxc","ostemplate":"t","rootfs_gb":8}"#,
         )
         .unwrap();
-        assert!(create_body(&p, GuestKind::Lxc, 120).is_err());
+        assert!(create_body(&p, GuestKind::Lxc, 120, &test_bind).is_err());
     }
 
     #[test]
@@ -2184,7 +2349,7 @@ mod tests {
             r#"{"endpoint":"lab","node":"pve1","kind":"vm","iso":"local:iso/debian.iso"}"#,
         )
         .unwrap();
-        let body = create_body(&p, GuestKind::Qemu, 120).unwrap();
+        let body = create_body(&p, GuestKind::Qemu, 120, &test_bind).unwrap();
         assert_eq!(body["agent"], json!("enabled=1"));
         assert_body_in_surface(CREATE_QEMU_OP, &body);
     }
@@ -2195,7 +2360,7 @@ mod tests {
             r#"{"endpoint":"lab","node":"pve1","kind":"lxc","ostemplate":"local:vztmpl/debian.tar.zst"}"#,
         )
         .unwrap();
-        let body = create_body(&p, GuestKind::Lxc, 121).unwrap();
+        let body = create_body(&p, GuestKind::Lxc, 121, &test_bind).unwrap();
         assert!(!body.contains_key("agent"));
     }
 }

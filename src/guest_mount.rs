@@ -33,7 +33,11 @@ use plugin_toolkit::serde_json::{self, Value};
 use plugin_toolkit::storage::{GuestMountSpec, MountHealth, parse_option_string};
 use serde::Deserialize;
 
-use crate::Config;
+use crate::pve_config::{
+    AbsPath, BindRoots, BindSource, Digest, DiskKey, GuestPath, LxcConfig, MountPoint, MountSource,
+    PveStr, ResolvedBind, check_bind_source,
+};
+use crate::{Config, GuestKind};
 
 /// Invoke-name prefix for this domain's ops (`proxmox.__guest_mount.*`).
 pub const GM_PREFIX: &str = "proxmox.__guest_mount";
@@ -149,7 +153,13 @@ async fn apply_with<I: GuestMountIo>(
     plan: Plan<'_>,
 ) -> Result<String, String> {
     let msg = match plan {
-        Plan::Bind { src, ro } => apply_bind(io, vmid, src, &spec.target, ro).await,
+        Plan::Bind { src, ro } => {
+            let source =
+                AbsPath::parse_str(src).map_err(|why| format!("bind source '{src}': {why}"))?;
+            let roots = io.bind_roots().await?;
+            let source = check_bind_source(&io.resolve_bind(&source)?, &roots)?;
+            apply_bind(io, vmid, &source, &spec.target, ro).await
+        }
         Plan::Staged { ro } => apply_staged(io, vmid, spec, ro).await,
     }?;
     Ok(with_sweep(io, msg).await)
@@ -317,7 +327,8 @@ async fn apply_staged<I: GuestMountIo>(
             health_label(stage.health)
         ));
     }
-    apply_bind(io, vmid, &host_path, &spec.target, ro).await
+    let source = BindSource::orca_staging(&host_path, HOST_STAGE_DIR)?;
+    apply_bind(io, vmid, &source, &spec.target, ro).await
 }
 
 fn health_label(h: MountHealth) -> String {
@@ -332,7 +343,7 @@ fn health_label(h: MountHealth) -> String {
 async fn apply_bind<I: GuestMountIo>(
     io: &I,
     vmid: u64,
-    src: &str,
+    src: &BindSource,
     target: &str,
     ro: bool,
 ) -> Result<String, String> {
@@ -345,14 +356,16 @@ async fn apply_bind<I: GuestMountIo>(
         return Err(format!(
             "CT {vmid}: {} already mounts storage volume {} at {target}; refusing to bind over it",
             vol.key,
-            vol.effective().unwrap_or_default()
+            vol.effective().map(PveStr::render).unwrap_or_default()
         ));
     }
     let (key, set, delete) = match on_target.split_first() {
         Some((first, rest)) => {
-            let current = first.effective().unwrap_or_default();
-            let set = (!mp_fields_match(current, src, target, ro))
-                .then(|| render_mp_value(src, target, ro, &parse_mp(current).extras));
+            let current = first.effective();
+            let set = match current {
+                Some(m) if mp_fields_match(m, src.path().as_str(), target, ro) => None,
+                _ => Some(bind_value(current, src, target, ro)?),
+            };
             (
                 first.key.clone(),
                 set,
@@ -362,7 +375,7 @@ async fn apply_bind<I: GuestMountIo>(
         None => (
             conf.first_free_mp()
                 .ok_or_else(|| format!("CT {vmid}: all {MAX_MP} mount point slots are in use"))?,
-            Some(render_mp_value(src, target, ro, &[])),
+            Some(bind_value(None, src, target, ro)?),
             Vec::new(),
         ),
     };
@@ -444,7 +457,7 @@ async fn remove_with<I: GuestMountIo>(
         .iter()
         .filter(|s| s.is_bind())
         .filter(|s| {
-            let src = s.effective().and_then(|v| parse_mp(v).src);
+            let src = s.effective().and_then(bind_source);
             src.is_some() && (source.is_none() || src == Some(host_path.as_str()) || src == source)
         })
         .map(|s| s.key.clone())
@@ -610,7 +623,7 @@ pub(crate) trait GuestMountIo {
     async fn set_mps(
         &self,
         vmid: u64,
-        digest: &str,
+        digest: &Digest,
         set: Option<(&str, &str)>,
         delete: &[String],
     ) -> Result<(), String>;
@@ -620,6 +633,11 @@ pub(crate) trait GuestMountIo {
     async fn delete_placement(&self, id: &str) -> Result<(), String>;
     /// This orca host's system id, the `host` of placements it converges.
     async fn local_host(&self) -> Result<String, String>;
+    /// Host roots a bind source must sit under. Unset or invalid is an error,
+    /// so no host path is bound.
+    async fn bind_roots(&self) -> Result<BindRoots, String>;
+    /// `src` with every symlink resolved on the CT's node.
+    fn resolve_bind(&self, src: &AbsPath) -> Result<ResolvedBind, String>;
 }
 
 /// The columns of an orca `mounts` row guest mounts read or author.
@@ -640,18 +658,21 @@ pub(crate) struct Placement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MpSlot {
     key: String,
-    value: Option<String>,
-    pending: Option<String>,
+    value: Option<MountPoint>,
+    pending: Option<MountPoint>,
     delete: bool,
+    /// The current or pending value failed validation: the slot is taken but
+    /// never matched, reused or rewritten.
+    unreadable: bool,
 }
 
 impl MpSlot {
     /// The value the CT has once pending changes apply.
-    fn effective(&self) -> Option<&str> {
-        if self.delete {
+    fn effective(&self) -> Option<&MountPoint> {
+        if self.delete || self.unreadable {
             None
         } else {
-            self.pending.as_deref().or(self.value.as_deref())
+            self.pending.as_ref().or(self.value.as_ref())
         }
     }
 
@@ -662,23 +683,35 @@ impl MpSlot {
     /// A host-path bind; storage volume ids and `/dev/` device mounts are not.
     fn is_bind(&self) -> bool {
         self.effective()
-            .and_then(|v| parse_mp(v).src)
-            .is_some_and(|s| s.starts_with('/') && !s.starts_with("/dev/"))
+            .and_then(bind_source)
+            .is_some_and(|s| !s.starts_with("/dev/"))
     }
 
     /// Whether the current or pending value binds `src`.
     fn binds(&self, src: &str) -> bool {
-        [self.value.as_deref(), self.pending.as_deref()]
+        [self.value.as_ref(), self.pending.as_ref()]
             .into_iter()
             .flatten()
-            .any(|v| parse_mp(v).src == Some(src))
+            .any(|m| bind_source(m) == Some(src))
     }
+}
+
+/// The host path of a bind mount; `None` for a storage volume.
+fn bind_source(m: &MountPoint) -> Option<&str> {
+    match &m.volume {
+        MountSource::Path(p) => Some(p.as_str()),
+        MountSource::Volume(_) => None,
+    }
+}
+
+fn mount_target(m: &MountPoint) -> Option<&str> {
+    m.mp.as_ref().map(GuestPath::as_str)
 }
 
 /// The parts of a CT's config guest mounts read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CtConf {
-    digest: String,
+    digest: Digest,
     /// Every `mpN` key, current or pending.
     mps: Vec<MpSlot>,
     /// `lxc.mount.entry` values from the config's `lxc` pairs.
@@ -690,7 +723,7 @@ impl CtConf {
     fn mps_on(&self, target: &str) -> Vec<&MpSlot> {
         self.mps
             .iter()
-            .filter(|s| s.effective().and_then(|v| parse_mp(v).mp) == Some(target))
+            .filter(|s| s.effective().and_then(mount_target) == Some(target))
             .collect()
     }
 
@@ -723,51 +756,63 @@ impl CtConf {
 
 /// Build a [`CtConf`] from the `data` of `GET .../config` and `GET .../pending`.
 fn parse_ct_conf(config: &Value, pending: &Value) -> Result<CtConf, String> {
-    let digest = config
-        .get("digest")
-        .and_then(Value::as_str)
-        .ok_or("CT config has no digest")?
-        .to_string();
+    let config = LxcConfig::from_map(config.as_object().ok_or("CT config is not an object")?);
+    if let Some(why) = config.rejected.get("lxc") {
+        return Err(format!(
+            "CT config raw lxc entries failed validation: {why}"
+        ));
+    }
+    let digest = config.digest.ok_or("CT config has no valid digest")?;
     let raw_entries = config
-        .get("lxc")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|pair| match pair.as_array()?.as_slice() {
-            [k, v] if k.as_str() == Some("lxc.mount.entry") => v.as_str().map(str::to_string),
-            _ => None,
-        })
+        .lxc
+        .iter()
+        .flat_map(|raw| &raw.0)
+        .filter(|(k, _)| k.as_str() == "lxc.mount.entry")
+        .map(|(_, v)| v.to_string())
         .collect();
-    let mut mps: Vec<MpSlot> = pending
+    let mut slots: Vec<(u16, MpSlot)> = pending
         .as_array()
         .ok_or("CT pending is not a list")?
         .iter()
         .filter_map(|item| {
-            let key = item.get("key")?.as_str()?;
-            is_mp_key(key).then(|| MpSlot {
-                key: key.to_string(),
-                value: item.get("value").and_then(value_str),
-                pending: item.get("pending").and_then(value_str),
-                delete: item
-                    .get("delete")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|d| d != 0),
-            })
+            let DiskKey::Mp(index) = DiskKey::parse(GuestKind::Lxc, item.get("key")?.as_str()?)?
+            else {
+                return None;
+            };
+            let (value, bad_value) = mount_point(item.get("value"));
+            let (pending, bad_pending) = mount_point(item.get("pending"));
+            Some((
+                index,
+                MpSlot {
+                    key: DiskKey::Mp(index).to_string(),
+                    value,
+                    pending,
+                    delete: item
+                        .get("delete")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|d| d != 0),
+                    unreadable: bad_value || bad_pending,
+                },
+            ))
         })
         .collect();
-    mps.sort_by_key(|s| s.key[2..].parse::<usize>().unwrap_or(usize::MAX));
+    slots.sort_by_key(|(i, _)| *i);
     Ok(CtConf {
         digest,
-        mps,
+        mps: slots.into_iter().map(|(_, s)| s).collect(),
         raw_entries,
     })
 }
 
-fn value_str(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Null => None,
-        other => Some(other.to_string()),
+/// A pending-list value as a typed mount point, and whether one was present
+/// but failed validation.
+fn mount_point(v: Option<&Value>) -> (Option<MountPoint>, bool) {
+    match v.and_then(Value::as_str) {
+        None => (None, v.is_some_and(|v| !v.is_null())),
+        Some(s) => match MountPoint::parse_str(s) {
+            Ok(m) => (Some(m), false),
+            Err(_) => (None, true),
+        },
     }
 }
 
@@ -847,6 +892,8 @@ struct PveIo {
     endpoint: String,
     cfg: Config,
     node: String,
+    /// Proof this machine is `node`; host paths are resolved only with it.
+    on_node: Result<(), String>,
 }
 
 impl PveIo {
@@ -879,10 +926,15 @@ impl PveIo {
                 Err(e) => errors.push(format!("{name}: {e:#}")),
             }
         }
-        Ok(pick_endpoint(vmid, &local, hits, &errors)?.map(|hit| Self {
+        let Some(hit) = pick_endpoint(vmid, &local, hits, &errors)? else {
+            return Ok(None);
+        };
+        let on_node = crate::bind_host::prove_node(&hit.node);
+        Ok(Some(Self {
             endpoint: hit.endpoint,
             cfg: hit.cfg,
             node: hit.node,
+            on_node,
         }))
     }
 
@@ -946,7 +998,7 @@ impl GuestMountIo for PveIo {
     async fn set_mps(
         &self,
         vmid: u64,
-        digest: &str,
+        digest: &Digest,
         set: Option<(&str, &str)>,
         delete: &[String],
     ) -> Result<(), String> {
@@ -978,6 +1030,34 @@ impl GuestMountIo for PveIo {
 
     async fn local_host(&self) -> Result<String, String> {
         placement_db::local_host_id().map_err(|e| format!("read orca host id: {e:#}"))
+    }
+
+    async fn bind_roots(&self) -> Result<BindRoots, String> {
+        let row = crate::tools::endpoint_db::require(&self.endpoint)
+            .map_err(|e| format!("read endpoint '{}' config: {e:#}", self.endpoint))?;
+        endpoint_bind_roots(&row)
+    }
+
+    fn resolve_bind(&self, src: &AbsPath) -> Result<ResolvedBind, String> {
+        self.on_node.clone()?;
+        ResolvedBind::on_this_host(src)
+    }
+}
+
+/// The endpoint's `bind_roots`. Unset, or a stored value that no longer
+/// parses, refuses every host-path bind.
+pub(crate) fn endpoint_bind_roots(
+    row: &crate::tools::ProxmoxEndpoint,
+) -> Result<BindRoots, String> {
+    let name = &row.name;
+    match row.bind_roots.as_deref() {
+        None => Err(format!(
+            "endpoint '{name}' has no bind_roots, so no host path is bound; set them with \
+             `proxmox.update --name {name} --bind-roots <paths>`"
+        )),
+        Some(raw) => BindRoots::parse(raw).map_err(|e| {
+            format!("endpoint '{name}' bind_roots is invalid, so no host path is bound: {e}")
+        }),
     }
 }
 
@@ -1132,11 +1212,11 @@ fn require_root_password(endpoint: &str, stored: Option<String>) -> Result<Strin
 }
 
 fn config_put_pairs(
-    digest: &str,
+    digest: &Digest,
     set: Option<(&str, &str)>,
     delete: &[String],
 ) -> Vec<(String, String)> {
-    let mut pairs = vec![("digest".to_string(), digest.to_string())];
+    let mut pairs = vec![("digest".to_string(), digest.render())];
     if let Some((k, v)) = set {
         pairs.push((k.to_string(), v.to_string()));
     }
@@ -1176,54 +1256,31 @@ async fn get_data(http: &reqwest::Client, url: &str) -> Result<Value, String> {
 /// PVE allows `mp0`..`mp255`.
 const MAX_MP: usize = 256;
 
-fn is_mp_key(key: &str) -> bool {
-    key.strip_prefix("mp")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+fn mp_fields_match(m: &MountPoint, src: &str, target: &str, ro: bool) -> bool {
+    bind_source(m) == Some(src) && mount_target(m) == Some(target) && m.ro.unwrap_or(false) == ro
 }
 
-/// The fields of an `mpN` property string orca compares; everything else is
-/// kept verbatim in `extras`.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct MpFields<'a> {
-    src: Option<&'a str>,
-    mp: Option<&'a str>,
+/// The `mpN` value binding `src` at `target`, keeping `current`'s other options;
+/// rendered through the typed mount point so no caller string is spliced in.
+fn bind_value(
+    current: Option<&MountPoint>,
+    src: &BindSource,
+    target: &str,
     ro: bool,
-    extras: Vec<&'a str>,
-}
-
-fn parse_mp(value: &str) -> MpFields<'_> {
-    let mut f = MpFields::default();
-    for (i, part) in value.split(',').enumerate() {
-        if let Some(v) = part.strip_prefix("volume=") {
-            f.src = Some(v);
-        } else if i == 0 && !part.contains('=') {
-            f.src = Some(part);
-        } else if let Some(v) = part.strip_prefix("mp=") {
-            f.mp = Some(v);
-        } else if let Some(v) = part.strip_prefix("ro=") {
-            f.ro = truthy(v);
-        } else {
-            f.extras.push(part);
-        }
-    }
-    f
-}
-
-fn mp_fields_match(value: &str, src: &str, target: &str, ro: bool) -> bool {
-    let f = parse_mp(value);
-    f.src == Some(src) && f.mp == Some(target) && f.ro == ro
-}
-
-fn render_mp_value(src: &str, target: &str, ro: bool, extras: &[&str]) -> String {
-    let mut out = format!("{src},mp={target}");
-    if ro {
-        out.push_str(",ro=1");
-    }
-    for e in extras {
-        out.push(',');
-        out.push_str(e);
-    }
-    out
+) -> Result<String, String> {
+    let path = |what: &str, p: &str| {
+        AbsPath::parse_str(p).map_err(|why| format!("{what} '{p}' is not a safe path: {why}"))
+    };
+    let source = MountSource::Path(src.path().clone());
+    let mut m = current
+        .cloned()
+        .unwrap_or_else(|| MountPoint::new(source.clone()));
+    m.volume = source;
+    let target_path = path("target", target)?;
+    m.mp =
+        Some(GuestPath::parse_str(target_path.as_str()).map_err(|why| format!("target: {why}"))?);
+    m.ro = ro.then_some(true);
+    Ok(m.render())
 }
 
 // ── Node-local paths ────────────────────────────────────────────────────────
@@ -1311,7 +1368,11 @@ mod tests {
             .map(|(k, v, p, d)| json!({"key": k, "value": v, "pending": p, "delete": u8::from(*d)}))
             .collect();
         let lxc: Vec<Value> = raw.iter().map(|e| json!(["lxc.mount.entry", e])).collect();
-        parse_ct_conf(&json!({"digest": "d1", "lxc": lxc}), &Value::Array(pending)).unwrap()
+        parse_ct_conf(
+            &json!({"digest": "0123456789abcdef0123456789abcdef01234567", "lxc": lxc}),
+            &Value::Array(pending),
+        )
+        .unwrap()
     }
 
     struct Fake {
@@ -1321,6 +1382,9 @@ mod tests {
         set_err: Option<String>,
         conf_err: Option<String>,
         calls: Mutex<Vec<String>>,
+        roots: Option<BindRoots>,
+        /// Symlinks on the node: requested source to the path it resolves to.
+        links: Vec<(&'static str, &'static str)>,
     }
 
     impl Fake {
@@ -1331,6 +1395,8 @@ mod tests {
                 set_err: None,
                 conf_err: None,
                 calls: Mutex::new(Vec::new()),
+                roots: Some(test_roots()),
+                links: Vec::new(),
             }
         }
 
@@ -1372,7 +1438,7 @@ mod tests {
         async fn set_mps(
             &self,
             _vmid: u64,
-            digest: &str,
+            digest: &Digest,
             set: Option<(&str, &str)>,
             delete: &[String],
         ) -> Result<(), String> {
@@ -1409,6 +1475,32 @@ mod tests {
         async fn local_host(&self) -> Result<String, String> {
             Ok("host-a".to_string())
         }
+
+        async fn bind_roots(&self) -> Result<BindRoots, String> {
+            self.roots
+                .clone()
+                .ok_or_else(|| "no bind_roots".to_string())
+        }
+
+        fn resolve_bind(&self, src: &AbsPath) -> Result<ResolvedBind, String> {
+            let requested = src.as_str();
+            let real = self
+                .links
+                .iter()
+                .find(|(link, _)| *link == requested)
+                .map_or(requested, |(_, real)| *real);
+            Ok(ResolvedBind::resolved_to(requested, real))
+        }
+    }
+
+    fn test_roots() -> BindRoots {
+        BindRoots::parse("/srv /mnt/media /s").unwrap()
+    }
+
+    /// `src` cleared against [`test_roots`], resolving to itself.
+    fn checked(src: &str) -> Result<BindSource, String> {
+        AbsPath::parse_str(src).map_err(|why| why.to_string())?;
+        check_bind_source(&ResolvedBind::resolved_to(src, src), &test_roots())
     }
 
     fn spec(fstype: &str, src: &str, target: &str, options: &str) -> GuestMountSpec {
@@ -1424,7 +1516,7 @@ mod tests {
     }
 
     fn bind(fake: &Fake, src: &str, target: &str, ro: bool) -> Result<String, String> {
-        rt().block_on(apply_bind(fake, 110, src, target, ro))
+        rt().block_on(apply_bind(fake, 110, &checked(src)?, target, ro))
     }
 
     fn placement(id: &str, name: &str, target: &str, guest: Option<&str>) -> Placement {
@@ -1458,7 +1550,7 @@ mod tests {
     #[test]
     fn parse_ct_conf_reads_digest_raw_entries_and_mp_slots() {
         let config = json!({
-            "digest": "abc",
+            "digest": "0123456789abcdef0123456789abcdef01234567",
             "lxc": [["lxc.mount.entry", "//w/b mnt/b cifs create=dir 0 0"], ["lxc.cgroup2.x", "1"]],
         });
         let pending = json!([
@@ -1468,7 +1560,10 @@ mod tests {
             {"key": "mp1", "pending": "/b,mp=/b"},
         ]);
         let c = parse_ct_conf(&config, &pending).unwrap();
-        assert_eq!(c.digest, "abc");
+        assert_eq!(
+            c.digest.as_str(),
+            "0123456789abcdef0123456789abcdef01234567"
+        );
         assert_eq!(c.raw_entries, vec!["//w/b mnt/b cifs create=dir 0 0"]);
         assert_eq!(
             c.mps.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
@@ -1476,7 +1571,10 @@ mod tests {
         );
         assert_eq!(c.mps[0].effective(), None);
         assert!(c.mps[0].is_pending());
-        assert_eq!(c.mps[1].effective(), Some("/b,mp=/b"));
+        assert_eq!(
+            c.mps[1].effective().map(PveStr::render).as_deref(),
+            Some("/b,mp=/b")
+        );
         assert!(!c.mps[2].is_pending());
         assert!(c.has_raw_entry("/mnt/b"));
         assert!(!c.has_raw_entry("/mnt"));
@@ -1498,40 +1596,179 @@ mod tests {
 
     #[test]
     fn mp_values_compare_field_by_field() {
+        let mp = |s: &str| MountPoint::parse_str(s).unwrap();
         assert!(mp_fields_match(
-            "/srv/a,backup=0,ro=1,mp=/mnt/a",
+            &mp("/srv/a,backup=0,ro=1,mp=/mnt/a"),
             "/srv/a",
             "/mnt/a",
             true
         ));
         assert!(mp_fields_match(
-            "volume=/srv/a,mp=/mnt/a,ro=0",
+            &mp("volume=/srv/a,mp=/mnt/a,ro=0"),
             "/srv/a",
             "/mnt/a",
             false
         ));
         assert!(!mp_fields_match(
-            "/srv/a,mp=/mnt/a",
+            &mp("/srv/a,mp=/mnt/a"),
             "/srv/a",
             "/mnt/a",
             true
         ));
         assert!(!mp_fields_match(
-            "/srv/b,mp=/mnt/a",
+            &mp("/srv/b,mp=/mnt/a"),
             "/srv/a",
             "/mnt/a",
             false
         ));
         assert!(!mp_fields_match(
-            "/srv/a,mp=/mnt/ab",
+            &mp("/srv/a,mp=/mnt/ab"),
             "/srv/a",
             "/mnt/a",
             false
         ));
         assert_eq!(
-            render_mp_value("/s", "/t", true, &["backup=0"]),
-            "/s,mp=/t,ro=1,backup=0"
+            bind_value(
+                Some(&mp("/old,mp=/t,backup=0")),
+                &checked("/s").unwrap(),
+                "/t",
+                true
+            )
+            .unwrap(),
+            "/s,mp=/t,backup=0,ro=1"
         );
+    }
+
+    #[test]
+    fn bind_sources_never_reach_host_system_paths() {
+        let roots = BindRoots::parse("/srv /mnt/media /etcetera").unwrap();
+        let check = |src: &str| check_bind_source(&ResolvedBind::resolved_to(src, src), &roots);
+        for src in [
+            "/",
+            "/etc",
+            "/etc/pve",
+            "/root/.ssh",
+            "/var/lib/pve-cluster/config.db",
+            "/dev/sda",
+            "/bin",
+            "/sbin/init",
+            "/lib64",
+            "/libx32/x",
+            "/var/run/docker.sock",
+            "/var/log",
+            "/var/spool/cron",
+            "/var/tmp/x",
+            "/tmp",
+            "/home/scott",
+            "/mnt/pve/nfs",
+        ] {
+            assert!(check(src).is_err(), "{src}");
+        }
+        assert!(check("/etcetera").is_ok());
+    }
+
+    #[test]
+    fn symlinked_system_paths_are_refused_after_resolution() {
+        let mut fake = Fake::new(vec![ct_conf(&[], &[])]);
+        fake.links = vec![("/srv/tools", "/bin"), ("/srv/sock", "/var/run")];
+        for src in ["/srv/tools", "/srv/sock"] {
+            let s = spec("bind", src, "/mnt/a", "");
+            let e = rt()
+                .block_on(apply_with(&fake, 110, &s, classify(&s).unwrap()))
+                .unwrap_err();
+            assert!(e.contains("never bound into a guest"), "{src}: {e}");
+        }
+        fake.links = vec![("/srv/escape", "/opt/data")];
+        let s = spec("bind", "/srv/escape", "/mnt/a", "");
+        let e = rt()
+            .block_on(apply_with(&fake, 110, &s, classify(&s).unwrap()))
+            .unwrap_err();
+        assert!(e.contains("resolved path /opt/data is outside"), "{e}");
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn unresolvable_sources_are_refused() {
+        let e = ResolvedBind::on_this_host(&AbsPath::parse_str("/srv/orca-no-such-dir").unwrap())
+            .unwrap_err();
+        assert!(e.contains("does not resolve"), "{e}");
+    }
+
+    #[test]
+    fn unset_bind_roots_refuse_every_bind() {
+        let mut fake = Fake::new(vec![ct_conf(&[], &[])]);
+        fake.roots = None;
+        let s = spec("bind", "/srv/a", "/mnt/a", "");
+        assert!(
+            rt().block_on(apply_with(&fake, 110, &s, classify(&s).unwrap()))
+                .is_err()
+        );
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn endpoint_bind_roots_fail_closed() {
+        let endpoint = |roots: Option<&str>| crate::tools::ProxmoxEndpoint {
+            name: "pve".into(),
+            token_id: "orca@pve!t".into(),
+            token_secret: String::new(),
+            insecure: false,
+            bind_roots: roots.map(str::to_string),
+            routes: Default::default(),
+            enabled: true,
+        };
+        let e = endpoint_bind_roots(&endpoint(None)).unwrap_err();
+        assert!(e.contains("has no bind_roots"), "{e}");
+        for stored in ["", " ", ",", "/srv/data,/etc", "relative"] {
+            let e = endpoint_bind_roots(&endpoint(Some(stored))).unwrap_err();
+            assert!(e.contains("bind_roots is invalid"), "{stored:?}: {e}");
+        }
+        let roots = endpoint_bind_roots(&endpoint(Some("/srv/data, /mnt/media"))).unwrap();
+        let mut fake = Fake::new(vec![ct_conf(&[], &[])]);
+        fake.roots = Some(roots);
+        for src in ["/srv/elsewhere", "/srv/database", "/opt/x"] {
+            let s = spec("bind", src, "/mnt/a", "");
+            let plan = classify(&s).unwrap();
+            let e = rt().block_on(apply_with(&fake, 110, &s, plan)).unwrap_err();
+            assert!(
+                e.contains("outside the endpoint's bind roots"),
+                "{src}: {e}"
+            );
+        }
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn bind_value_refuses_injected_paths() {
+        for (src, target) in [
+            ("/srv/a,mp=/etc", "/mnt/a"),
+            ("/srv/a\nlxc.hook=/x", "/mnt/a"),
+            ("/srv/a;rm -rf /", "/mnt/a"),
+            ("/srv/../etc", "/mnt/a"),
+            ("/srv/a", "/mnt/a,ro=0"),
+            ("/srv/a", "relative"),
+            ("/srv/$(id)", "/mnt/a"),
+        ] {
+            assert!(
+                checked(src)
+                    .and_then(|s| bind_value(None, &s, target, false))
+                    .is_err(),
+                "{src} -> {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn injected_pending_values_take_a_slot_but_are_never_matched() {
+        let c = ct_conf(
+            &[("mp0", Some("/srv/a,mp=/mnt/a,evil=1"), None, false)],
+            &[],
+        );
+        assert!(c.mps[0].unreadable);
+        assert!(c.mps_on("/mnt/a").is_empty());
+        assert_eq!(c.first_free_mp(), Some("mp1".to_string()));
+        let bad_digest = parse_ct_conf(&json!({"digest": "d1\nx"}), &json!([]));
+        assert!(bad_digest.is_err());
     }
 
     // ── bind mounts ─────────────────────────────────────────────────────────
@@ -1543,7 +1780,9 @@ mod tests {
         let msg = bind(&fake, "/srv/a", "/mnt/a", false).unwrap();
         assert_eq!(
             fake.calls(),
-            [r#"put [("digest", "d1"), ("mp1", "/srv/a,mp=/mnt/a")]"#]
+            [
+                r#"put [("digest", "0123456789abcdef0123456789abcdef01234567"), ("mp1", "/srv/a,mp=/mnt/a")]"#
+            ]
         );
         assert!(msg.starts_with("Set mp1 bind mount /mnt/a"), "{msg}");
     }
@@ -1562,7 +1801,7 @@ mod tests {
         assert_eq!(
             fake.calls(),
             [
-                r#"put [("digest", "d1"), ("mp3", "/srv/new,mp=/mnt/b,ro=1,backup=0"), ("delete", "mp5")]"#
+                r#"put [("digest", "0123456789abcdef0123456789abcdef01234567"), ("mp3", "/srv/new,mp=/mnt/b,backup=0,ro=1"), ("delete", "mp5")]"#
             ]
         );
     }
@@ -1667,15 +1906,16 @@ mod tests {
 
     #[test]
     fn config_put_carries_digest_set_and_delete() {
+        let d = Digest::parse_str("0123456789abcdef0123456789abcdef01234567").unwrap();
         assert_eq!(
-            config_put_pairs("d", Some(("mp1", "/a,mp=/b")), &["mp3".to_string()]),
+            config_put_pairs(&d, Some(("mp1", "/a,mp=/b")), &["mp3".to_string()]),
             [
-                ("digest".to_string(), "d".to_string()),
+                ("digest".to_string(), d.to_string()),
                 ("mp1".to_string(), "/a,mp=/b".to_string()),
                 ("delete".to_string(), "mp3".to_string()),
             ]
         );
-        assert_eq!(config_put_pairs("d", None, &[]).len(), 1);
+        assert_eq!(config_put_pairs(&d, None, &[]).len(), 1);
     }
 
     // ── staged network shares ───────────────────────────────────────────────
@@ -1714,7 +1954,7 @@ mod tests {
         assert_eq!(
             fake.calls(),
             [format!(
-                r#"put [("digest", "d1"), ("mp0", "{STAGE_PATH},mp=/mnt/media,ro=1")]"#
+                r#"put [("digest", "0123456789abcdef0123456789abcdef01234567"), ("mp0", "{STAGE_PATH},mp=/mnt/media,ro=1")]"#
             )]
         );
         assert!(msg.starts_with("Set mp0 bind mount /mnt/media"), "{msg}");
@@ -1835,7 +2075,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             fake.calls(),
-            [r#"put [("digest", "d1"), ("delete", "mp0,mp1")]"#]
+            [
+                r#"put [("digest", "0123456789abcdef0123456789abcdef01234567"), ("delete", "mp0,mp1")]"#
+            ]
         );
         assert!(!msg.contains("not present"), "{msg}");
 
@@ -1855,7 +2097,7 @@ mod tests {
             "//w/a mnt/a cifs 0 0",
             "//w/a ./mnt/a cifs 0 0",
             "//w/a /mnt/a/ cifs 0 0",
-            "  //w/a .//mnt/a cifs 0 0",
+            "//w/a .//mnt/a cifs 0 0",
         ] {
             assert!(ct_conf(&[], &[e]).has_raw_entry("/mnt/a"), "{e}");
         }
@@ -1948,7 +2190,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             fake.calls(),
-            [r#"put [("digest", "d1"), ("delete", "mp0")]"#, "delete s1"]
+            [
+                r#"put [("digest", "0123456789abcdef0123456789abcdef01234567"), ("delete", "mp0")]"#,
+                "delete s1"
+            ]
         );
         assert!(
             msg.starts_with("Removed mp0 bind mount /mnt/media"),
@@ -2173,7 +2418,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             fake.calls(),
-            [r#"put [("digest", "d1"), ("delete", "mp0")]"#]
+            [r#"put [("digest", "0123456789abcdef0123456789abcdef01234567"), ("delete", "mp0")]"#]
         );
         for addr in ["//10.0.0.1/share", "10.0.0.1:/export", "[::1]:/x"] {
             assert!(is_share_addr(addr), "{addr}");

@@ -4,7 +4,7 @@ use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::Value;
 
 use crate::GuestKind;
-use crate::responses::{ConfigField, GuestConfigData};
+use crate::pve_config::{Disk, DiskKey, GuestConfig};
 use crate::responses::{ResourceType, cluster_resources};
 use crate::tools::{EndpointFailure, fan_out_enabled_endpoints};
 
@@ -146,85 +146,26 @@ pub fn parse_content(data: &Value) -> HashMap<String, VolumeUsage> {
 }
 
 fn is_disk_key(kind: GuestKind, key: &str) -> bool {
-    let indexed = |prefix: &str| {
-        key.strip_prefix(prefix)
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    match kind {
-        GuestKind::Lxc => key == "rootfs" || indexed("mp"),
-        GuestKind::Qemu => ["scsi", "virtio", "sata", "ide"].iter().any(|p| indexed(p)),
-    }
+    DiskKey::parse(kind, key).is_some()
 }
 
+/// `(volid, storage)` of a disk value; `None` when it fails validation or is
+/// not storage-backed.
 pub fn volume_of(kind: GuestKind, value: &str) -> Option<(String, String)> {
-    let mut parts = value.split(',');
-    let first = parts.next()?.trim();
-    let prefix = match kind {
-        GuestKind::Lxc => "volume=",
-        GuestKind::Qemu => "file=",
-    };
-    let vol = first.strip_prefix(prefix).unwrap_or(first);
-    if kind == GuestKind::Qemu && (vol == "none" || value.split(',').any(|p| p == "media=cdrom")) {
-        return None;
-    }
-    let (storage, _) = vol.split_once(':')?;
-    if storage.is_empty() || vol.starts_with('/') {
-        return None;
-    }
-    Some((vol.to_string(), storage.to_string()))
-}
-
-fn option<'a>(value: &'a str, name: &str) -> Option<&'a str> {
-    value
-        .split(',')
-        .find_map(|p| p.trim().strip_prefix(name)?.strip_prefix('='))
+    let disk = Disk::parse(kind, value).ok()?;
+    let vol = disk.volume()?;
+    Some((vol.to_string(), vol.storage().to_string()))
 }
 
 pub fn has_discard(kind: GuestKind, value: &str) -> bool {
-    match kind {
-        GuestKind::Lxc => option(value, "mountoptions")
-            .is_some_and(|opts| opts.split(';').any(|o| o.trim() == "discard")),
-        GuestKind::Qemu => option(value, "discard") == Some("on"),
-    }
+    Disk::parse(kind, value).is_ok_and(|d| d.has_discard())
 }
 
-pub fn with_discard(kind: GuestKind, value: &str) -> String {
-    if has_discard(kind, value) {
-        return value.to_string();
-    }
-    let (name, set) = match kind {
-        GuestKind::Lxc => ("mountoptions", None),
-        GuestKind::Qemu => ("discard", Some("on")),
-    };
-    let mut found = false;
-    let parts: Vec<String> = value
-        .split(',')
-        .map(|p| {
-            match p
-                .trim()
-                .strip_prefix(name)
-                .and_then(|r| r.strip_prefix('='))
-            {
-                Some(cur) => {
-                    found = true;
-                    match set {
-                        Some(v) => format!("{name}={v}"),
-                        None if cur.is_empty() => format!("{name}=discard"),
-                        None => format!("{name}={cur};discard"),
-                    }
-                }
-                None => p.to_string(),
-            }
-        })
-        .collect();
-    let mut out = parts.join(",");
-    if !found {
-        match kind {
-            GuestKind::Lxc => out.push_str(",mountoptions=discard"),
-            GuestKind::Qemu => out.push_str(",discard=on"),
-        }
-    }
-    out
+/// `value` re-rendered with discard on; `None` when it fails validation.
+pub fn with_discard(kind: GuestKind, value: &str) -> Option<String> {
+    Disk::parse(kind, value)
+        .ok()
+        .map(|d| d.with_discard().render())
 }
 
 pub fn divergence_pct(size: u64, allocated: u64, fs_used: u64) -> Option<f64> {
@@ -272,7 +213,9 @@ pub fn audit_volumes(
             volid,
             storage,
             discard,
-            proposed: (discard == DiscardState::Missing).then(|| with_discard(kind, effective)),
+            proposed: (discard == DiscardState::Missing)
+                .then(|| with_discard(kind, effective))
+                .flatten(),
             size_bytes: u.size,
             allocated_bytes: u.used,
             fs_used_bytes: fs_used,
@@ -412,39 +355,32 @@ pub struct DiscardChange {
 }
 
 pub fn plan_discard(
-    kind: GuestKind,
-    cfg: &GuestConfigData,
+    cfg: &GuestConfig,
     thin: &HashSet<String>,
     only: &[String],
 ) -> Result<Vec<DiscardChange>> {
-    let thin_disk = |key: &str| -> Option<&str> {
-        if !is_disk_key(kind, key) {
-            return None;
-        }
-        let value = cfg.get_str(key)?;
-        let (_, storage) = volume_of(kind, value)?;
-        thin.contains(&storage).then_some(value)
-    };
+    let on_thin = |disk: &Disk| disk.volume().is_some_and(|v| thin.contains(v.storage()));
     for key in only {
-        if thin_disk(key).is_none() {
+        let found = DiskKey::parse(cfg.kind(), key)
+            .and_then(|k| cfg.disk(k))
+            .is_some_and(|d| on_thin(&d));
+        if !found {
             bail!("'{key}' is not a disk on lvmthin storage in this guest's config");
         }
     }
     let mut out = Vec::new();
-    for key in cfg.fields.keys() {
-        if !only.is_empty() && !only.contains(key) {
+    for (key, disk) in cfg.disks() {
+        let key = key.to_string();
+        if !only.is_empty() && !only.contains(&key) {
             continue;
         }
-        let Some(value) = thin_disk(key) else {
-            continue;
-        };
-        if has_discard(kind, value) {
+        if !on_thin(&disk) || disk.has_discard() {
             continue;
         }
         out.push(DiscardChange {
-            key: key.clone(),
-            before: value.to_string(),
-            after: with_discard(kind, value),
+            key,
+            before: disk.render(),
+            after: disk.with_discard().render(),
             state: None,
         });
     }
@@ -486,18 +422,14 @@ pub fn enable_discard(
 ) -> Result<ThinDiscardOutcome> {
     let storages = crate::api_path::get(endpoint, &format!("nodes/{node}/storage"))?;
     let thin = parse_thin_storages(&storages);
-    let config = plugin_toolkit::api::call::<GuestConfigData>(
-        crate::backup::config_op(kind, "get"),
-        endpoint,
-        json!({ "node": node, "vmid": vmid }),
-    )?;
-    if config.get_int("template").unwrap_or(0) != 0 {
+    let config = GuestConfig::fetch(kind, endpoint, node, vmid)?;
+    if config.is_template() {
         bail!(
             "{} {vmid} is a template; change discard on the guests cloned from it",
             kind.as_str()
         );
     }
-    let mut changes = plan_discard(kind, &config, &thin, only)?;
+    let mut changes = plan_discard(&config, &thin, only)?;
     let mut warnings = Vec::new();
 
     if !changes.is_empty() {
@@ -505,13 +437,13 @@ pub fn enable_discard(
             .iter()
             .map(|c| (c.key.clone(), c.after.clone()))
             .collect();
-        let Some(ConfigField::Str(digest)) = config.fields.get("digest") else {
+        let Some(digest) = config.digest() else {
             bail!(
                 "{} {vmid} config read returned no digest; refusing an unguarded write",
                 kind.as_str()
             );
         };
-        pairs.push(("digest".to_string(), digest.clone()));
+        pairs.push(("digest".to_string(), digest.to_string()));
         let base = format!("nodes/{node}/{}/{vmid}", kind.as_str());
         crate::api_path::send("PUT", endpoint, &format!("{base}/config"), &pairs)?;
 
@@ -664,7 +596,7 @@ async fn proxmox_thin_enable_discard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::responses::GuestConfigResponse;
+
     use plugin_toolkit::serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -679,8 +611,8 @@ mod tests {
         let v = "local-lvm:vm-117-disk-0,size=98G";
         assert!(!has_discard(GuestKind::Lxc, v));
         assert_eq!(
-            with_discard(GuestKind::Lxc, v),
-            "local-lvm:vm-117-disk-0,size=98G,mountoptions=discard"
+            with_discard(GuestKind::Lxc, v).as_deref(),
+            Some("local-lvm:vm-117-disk-0,mountoptions=discard,size=98G")
         );
         assert!(!has_discard(
             GuestKind::Lxc,
@@ -691,13 +623,17 @@ mod tests {
     #[test]
     fn lxc_existing_mountoptions_are_extended_not_duplicated() {
         let v = "local-lvm:vm-114-disk-0,mountoptions=noatime;lazytime,size=126G";
-        let out = with_discard(GuestKind::Lxc, v);
+        let out = with_discard(GuestKind::Lxc, v).unwrap();
         assert_eq!(
             out,
             "local-lvm:vm-114-disk-0,mountoptions=noatime;lazytime;discard,size=126G"
         );
         assert!(has_discard(GuestKind::Lxc, &out));
-        assert_eq!(with_discard(GuestKind::Lxc, &out), out, "idempotent");
+        assert_eq!(
+            with_discard(GuestKind::Lxc, &out).as_ref(),
+            Some(&out),
+            "idempotent"
+        );
     }
 
     #[test]
@@ -706,15 +642,17 @@ mod tests {
             with_discard(
                 GuestKind::Qemu,
                 "local-lvm:vm-106-disk-0,iothread=1,size=32G"
-            ),
-            "local-lvm:vm-106-disk-0,iothread=1,size=32G,discard=on"
+            )
+            .as_deref(),
+            Some("local-lvm:vm-106-disk-0,discard=on,iothread=1,size=32G")
         );
         assert_eq!(
             with_discard(
                 GuestKind::Qemu,
                 "local-lvm:vm-106-disk-0,discard=ignore,size=32G"
-            ),
-            "local-lvm:vm-106-disk-0,discard=on,size=32G"
+            )
+            .as_deref(),
+            Some("local-lvm:vm-106-disk-0,discard=on,size=32G")
         );
         assert!(has_discard(
             GuestKind::Qemu,
@@ -779,7 +717,7 @@ mod tests {
         assert_eq!(r.discard, DiscardState::Missing);
         assert_eq!(
             r.proposed.as_deref(),
-            Some("local-lvm:vm-117-disk-0,size=98G,mountoptions=discard")
+            Some("local-lvm:vm-117-disk-0,mountoptions=discard,size=98G")
         );
         let d = r.divergence_pct.unwrap();
         assert!((d - 61.2).abs() < 0.5, "got {d}");
@@ -851,14 +789,13 @@ mod tests {
         assert_eq!(v[0].divergence_pct, None);
         assert_eq!(
             v[0].proposed.as_deref(),
-            Some("local-lvm:vm-102-disk-0,size=64G,discard=on")
+            Some("local-lvm:vm-102-disk-0,discard=on,size=64G")
         );
     }
 
-    fn cfg(json: &str) -> GuestConfigData {
-        serde_json::from_str::<GuestConfigResponse>(json)
-            .unwrap()
-            .data
+    fn cfg(json: &str) -> GuestConfig {
+        let v: Value = serde_json::from_str(json).unwrap();
+        GuestConfig::from_map(GuestKind::Lxc, v["data"].as_object().unwrap())
     }
 
     #[test]
@@ -868,22 +805,20 @@ mod tests {
             "mp0":"local-lvm:vm-114-disk-1,mp=/cache,mountoptions=discard,size=20G",
             "mp1":"/srv/x,mp=/x",
             "mp2":"tank:subvol-114-disk-0,mp=/zfs,size=10G",
-            "digest":"abc"
+            "digest":"0123456789abcdef0123456789abcdef01234567"
         }}"#);
-        let plan = plan_discard(GuestKind::Lxc, &c, &thin(&["local-lvm"]), &[]).unwrap();
+        let plan = plan_discard(&c, &thin(&["local-lvm"]), &[]).unwrap();
         assert_eq!(plan.len(), 1, "{plan:#?}");
         assert_eq!(plan[0].key, "rootfs");
         assert_eq!(
             plan[0].after,
-            "local-lvm:vm-114-disk-0,size=126G,mountoptions=discard"
+            "local-lvm:vm-114-disk-0,mountoptions=discard,size=126G"
         );
 
-        let narrowed =
-            plan_discard(GuestKind::Lxc, &c, &thin(&["local-lvm"]), &["mp0".into()]).unwrap();
+        let narrowed = plan_discard(&c, &thin(&["local-lvm"]), &["mp0".into()]).unwrap();
         assert!(narrowed.is_empty(), "mp0 already has discard");
 
-        let err =
-            plan_discard(GuestKind::Lxc, &c, &thin(&["local-lvm"]), &["mp2".into()]).unwrap_err();
+        let err = plan_discard(&c, &thin(&["local-lvm"]), &["mp2".into()]).unwrap_err();
         assert!(err.to_string().contains("not a disk on lvmthin"));
     }
 
@@ -996,7 +931,7 @@ mod tests {
                 "/nodes/hyp1/lxc/117/config",
                 reply(
                     200,
-                    json!({"rootfs": "local-lvm:vm-117-disk-0,size=98G", "digest": "d1g"}),
+                    json!({"rootfs": "local-lvm:vm-117-disk-0,size=98G", "digest": "0123456789abcdef0123456789abcdef01234567"}),
                 ),
             ),
             ("PUT", "/nodes/hyp1/lxc/117/config", reply(200, Value::Null)),
@@ -1007,7 +942,7 @@ mod tests {
                     200,
                     json!([{"key": "rootfs",
                             "value": "local-lvm:vm-117-disk-0,size=98G",
-                            "pending": "local-lvm:vm-117-disk-0,size=98G,mountoptions=discard"}]),
+                            "pending": "local-lvm:vm-117-disk-0,mountoptions=discard,size=98G"}]),
                 ),
             ),
         ];
@@ -1022,10 +957,13 @@ mod tests {
         let put = seen.iter().find(|r| r["method"] == "PUT").unwrap();
         let body = &put["args"]["body"];
         assert_eq!(
-            body["rootfs"], "local-lvm:vm-117-disk-0,size=98G,mountoptions=discard",
+            body["rootfs"], "local-lvm:vm-117-disk-0,mountoptions=discard,size=98G",
             "{body}"
         );
-        assert_eq!(body["digest"], "d1g", "{body}");
+        assert_eq!(
+            body["digest"], "0123456789abcdef0123456789abcdef01234567",
+            "{body}"
+        );
     }
 
     #[test]
@@ -1078,8 +1016,8 @@ mod tests {
         let v = "local-lvm:vm-101-disk-0,mountoptions=,size=8G";
         assert!(!has_discard(GuestKind::Lxc, v));
         assert_eq!(
-            with_discard(GuestKind::Lxc, v),
-            "local-lvm:vm-101-disk-0,mountoptions=discard,size=8G"
+            with_discard(GuestKind::Lxc, v).as_deref(),
+            Some("local-lvm:vm-101-disk-0,mountoptions=discard,size=8G")
         );
     }
 
@@ -1222,7 +1160,7 @@ mod tests {
     #[test]
     fn enable_discard_refuses_templates() {
         let routes = enable_routes(
-            json!({"rootfs": "local-lvm:vm-117-disk-0,size=98G", "template": 1, "digest": "d"}),
+            json!({"rootfs": "local-lvm:vm-117-disk-0,size=98G", "template": 1, "digest": "0123456789abcdef0123456789abcdef01234567"}),
             reply(200, json!([])),
         );
         let (res, seen) = run_against(routes, || {
@@ -1235,7 +1173,7 @@ mod tests {
     #[test]
     fn enable_discard_reread_failure_after_write_is_a_warning() {
         let routes = enable_routes(
-            json!({"rootfs": "local-lvm:vm-117-disk-0,size=98G", "digest": "d"}),
+            json!({"rootfs": "local-lvm:vm-117-disk-0,size=98G", "digest": "0123456789abcdef0123456789abcdef01234567"}),
             reply(500, Value::Null),
         );
         let (res, seen) = run_against(routes, || {

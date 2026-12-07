@@ -1,6 +1,7 @@
+use crate::GuestKind;
+use crate::pve_config::{LxcConfig, QemuConfig};
 use crate::responses::{ResourceType, cluster_resources};
 use crate::tools::for_each_enabled_endpoint;
-use crate::{GuestKind, responses::GuestConfigData};
 use plugin_toolkit::abi::BackendDef;
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::diagnostics::{
@@ -87,15 +88,8 @@ fn classify(enabled_in_config: bool, ping_ok: bool) -> AgentState {
     }
 }
 
-fn config_agent_enabled(cfg: &GuestConfigData) -> bool {
-    if cfg.get_int("agent") == Some(1) {
-        return true;
-    }
-    if let Some(s) = cfg.get_str("agent") {
-        let first = s.split(',').next().unwrap_or("").trim();
-        return first == "1" || first == "enabled=1";
-    }
-    false
+fn config_agent_enabled(cfg: &QemuConfig) -> bool {
+    cfg.agent.as_ref().is_some_and(|a| a.enabled)
 }
 
 pub async fn diagnose(args: DiagnoseArgs) -> Vec<Finding> {
@@ -234,7 +228,7 @@ async fn diagnose_qemu_agents(_args: DiagnoseArgs) -> Vec<Finding> {
             };
             let name = e.name.unwrap_or_else(|| format!("vmid-{vmid}"));
 
-            let config = match plugin_toolkit::api::call::<GuestConfigData>(
+            let config = match plugin_toolkit::api::call::<QemuConfig>(
                 crate::backup::config_op(GuestKind::Qemu, "get"),
                 &ep.name,
                 serde_json::json!({ "node": node, "vmid": vmid }),
@@ -308,6 +302,9 @@ fn shm_findings(endpoint: &str) -> anyhow::Result<Vec<Finding>> {
                 continue;
             }
         };
+        if let Some(why) = config.rejected.get("lxc") {
+            findings.push(finding_unreadable_lxc(endpoint, &node, vmid, &name, why));
+        }
         for trap in ct_traps(&config) {
             findings.push(finding_shm_trap(endpoint, &node, vmid, &name, &trap));
         }
@@ -315,11 +312,15 @@ fn shm_findings(endpoint: &str) -> anyhow::Result<Vec<Finding>> {
     Ok(findings)
 }
 
-fn ct_config(endpoint: &str, node: &str, vmid: u64) -> anyhow::Result<serde_json::Value> {
-    crate::api_path::get(endpoint, &format!("nodes/{node}/lxc/{vmid}/config"))
+fn ct_config(endpoint: &str, node: &str, vmid: u64) -> anyhow::Result<LxcConfig> {
+    let data = crate::api_path::get(endpoint, &format!("nodes/{node}/lxc/{vmid}/config"))?;
+    let map = data
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("CT {vmid} config is not an object"))?;
+    Ok(LxcConfig::from_map_ctx(&format!("{endpoint}/{vmid}"), map))
 }
 
-fn ct_traps(config: &serde_json::Value) -> Vec<crate::shm_trap::ShmTrap> {
+fn ct_traps(config: &LxcConfig) -> Vec<crate::shm_trap::ShmTrap> {
     crate::shm_trap::classify_traps(&crate::shm_trap::parse_lxc_conf(&conf_lines(config)))
 }
 
@@ -343,25 +344,34 @@ fn lxc_guests(resources: &serde_json::Value) -> Vec<(String, u64, String)> {
         .collect()
 }
 
-fn conf_lines(config: &serde_json::Value) -> String {
+/// The validated `memory` and raw `lxc.*` pairs as `.conf` lines; values carry
+/// no newline, so each pair is exactly one line.
+fn conf_lines(config: &LxcConfig) -> String {
     let mut out = String::new();
-    if let Some(mem) = config.get("memory") {
-        let mem = mem.as_str().map_or_else(|| mem.to_string(), str::to_string);
+    if let Some(mem) = config.memory {
         out.push_str(&format!("memory: {mem}\n"));
     }
-    for pair in config
-        .get("lxc")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let [k, v] = pair.as_array().map(Vec::as_slice).unwrap_or_default()
-            && let (Some(k), Some(v)) = (k.as_str(), v.as_str())
-        {
-            out.push_str(&format!("{k}: {v}\n"));
-        }
+    for (k, v) in config.lxc.iter().flat_map(|raw| &raw.0) {
+        out.push_str(&format!("{k}: {v}\n"));
     }
     out
+}
+
+/// A CT whose raw `lxc.*` entries failed validation: its shm traps cannot be
+/// checked, and the value may be an attempt to smuggle a config line.
+fn finding_unreadable_lxc(endpoint: &str, node: &str, vmid: u64, name: &str, why: &str) -> Finding {
+    Finding {
+        id: format!("lxc-raw-unreadable::{endpoint}::{node}::{vmid}"),
+        provider: PROVIDER.to_string(),
+        severity: Severity::Warn,
+        title: format!("CT {vmid} ('{name}') has raw lxc entries that failed validation"),
+        detail: format!(
+            "The raw lxc.* entries in CT {vmid} on node '{node}' ({endpoint}) failed validation \
+             ({why}), so orca ignores them: its shm traps are not checked and its memory is never \
+             repaired automatically. Inspect /etc/pve/lxc/{vmid}.conf by hand."
+        ),
+        repair: None,
+    }
 }
 
 fn finding_shm_trap(
@@ -413,6 +423,11 @@ fn raise_ct_memory(
 ) -> Result<String, String> {
     let config =
         ct_config(endpoint, node, vmid).map_err(|e| format!("GET CT {vmid} config: {e:#}"))?;
+    if let Some(why) = config.rejected.get("lxc").or(config.rejected.get("memory")) {
+        return Err(format!(
+            "CT {vmid} config failed validation ({why}); its shm traps cannot be measured, refusing to repair"
+        ));
+    }
     let traps = ct_traps(&config);
     if !traps
         .iter()
@@ -454,20 +469,17 @@ fn raise_ct_memory(
 }
 
 fn memory_raise_pairs(
-    config: &serde_json::Value,
+    config: &LxcConfig,
     memory_mb: u64,
 ) -> Result<Option<Vec<(String, String)>>, String> {
     let digest = config
-        .get("digest")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("CT config has no digest")?;
-    let current = match config.get("memory") {
-        None => 512,
-        Some(v) => v
-            .as_u64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-            .ok_or_else(|| format!("CT memory '{v}' is not a number"))?,
-    };
+        .digest
+        .as_ref()
+        .ok_or("CT config has no valid digest")?;
+    if let Some(why) = config.rejected.get("memory") {
+        return Err(format!("CT memory failed validation: {why}"));
+    }
+    let current = config.memory.unwrap_or(512);
     if current >= memory_mb {
         return Ok(None);
     }
@@ -626,12 +638,12 @@ async fn enable_agent(endpoint: &str, node: &str, vmid: u64) -> anyhow::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::responses::GuestConfigResponse;
 
-    fn cfg_from(json: &str) -> GuestConfigData {
-        serde_json::from_str::<GuestConfigResponse>(json)
-            .unwrap()
-            .data
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn cfg_from(json: &str) -> QemuConfig {
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        serde_json::from_value(v["data"].clone()).unwrap()
     }
 
     #[test]
@@ -712,20 +724,40 @@ mod tests {
 
     #[test]
     fn memory_raise_sets_memory_with_digest_only_when_higher() {
-        let cfg = serde_json::json!({"digest": "abc", "memory": 4096});
+        let ct = |v: serde_json::Value| -> LxcConfig { serde_json::from_value(v).unwrap() };
+        let cfg = ct(serde_json::json!({"digest": DIGEST, "memory": 4096}));
         assert_eq!(
             memory_raise_pairs(&cfg, 12288).unwrap().unwrap(),
             [
                 ("memory".to_string(), "12288".to_string()),
-                ("digest".to_string(), "abc".to_string())
+                ("digest".to_string(), DIGEST.to_string())
             ]
         );
         assert!(memory_raise_pairs(&cfg, 4096).unwrap().is_none());
-        let defaulted = serde_json::json!({"digest": "d"});
+        let defaulted = ct(serde_json::json!({"digest": DIGEST}));
         assert!(memory_raise_pairs(&defaulted, 1024).unwrap().is_some());
-        let stringy = serde_json::json!({"digest": "d", "memory": "2048"});
+        let stringy = ct(serde_json::json!({"digest": DIGEST, "memory": "2048"}));
         assert!(memory_raise_pairs(&stringy, 2048).unwrap().is_none());
-        assert!(memory_raise_pairs(&serde_json::json!({"memory": 1}), 2048).is_err());
+        assert!(memory_raise_pairs(&ct(serde_json::json!({"memory": 1})), 2048).is_err());
+    }
+
+    #[test]
+    fn memory_repair_refuses_an_injected_digest_or_memory() {
+        let ct = |v: serde_json::Value| -> LxcConfig { serde_json::from_value(v).unwrap() };
+        let bad_digest = ct(serde_json::json!({"digest": "abc\nmemory=1", "memory": 1}));
+        assert!(memory_raise_pairs(&bad_digest, 2048).is_err());
+        let bad_memory = ct(serde_json::json!({"digest": DIGEST, "memory": "1;rm"}));
+        assert!(memory_raise_pairs(&bad_memory, 2048).is_err());
+    }
+
+    #[test]
+    fn conf_lines_drop_raw_pairs_that_would_smuggle_a_line() {
+        let cfg: LxcConfig = serde_json::from_value(serde_json::json!({
+            "memory": 4096,
+            "lxc": [["lxc.mount.entry", "tmpfs dev/shm tmpfs size=1g 0 0\nmemory: 999999"]]
+        }))
+        .unwrap();
+        assert_eq!(conf_lines(&cfg), "memory: 4096\n");
     }
 
     #[test]
@@ -750,6 +782,7 @@ mod tests {
                 ["lxc.cgroup2.devices.allow", "c 226:* rwm"]
             ]
         });
+        let config: LxcConfig = serde_json::from_value(config).unwrap();
         let profile = crate::shm_trap::parse_lxc_conf(&conf_lines(&config));
         let traps = crate::shm_trap::classify_traps(&profile);
         assert_eq!(traps.len(), 1);
@@ -787,7 +820,7 @@ mod tests {
         (out, log)
     }
 
-    const TRAP_CONFIG: &str = r#"{"data":{"digest":"d1","memory":4096,"lxc":[["lxc.mount.entry","tmpfs dev/shm tmpfs size=6g,mode=1777 0 0"]]}}"#;
+    const TRAP_CONFIG: &str = r#"{"data":{"digest":"0123456789abcdef0123456789abcdef01234567","memory":4096,"lxc":[["lxc.mount.entry","tmpfs dev/shm tmpfs size=6g,mode=1777 0 0"]]}}"#;
 
     fn pve_reply(put: Reply) -> impl Fn(&str, &str, &str) -> Reply + 'static {
         move |method, path, _body| match (method, path) {
@@ -813,7 +846,8 @@ mod tests {
             "{log:?}"
         );
         assert!(
-            log[2].contains(r#""memory":"12288""#) && log[2].contains(r#""digest":"d1""#),
+            log[2].contains(r#""memory":"12288""#)
+                && log[2].contains(r#""digest":"0123456789abcdef0123456789abcdef01234567""#),
             "{log:?}"
         );
     }

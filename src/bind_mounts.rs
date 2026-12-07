@@ -31,6 +31,7 @@ use plugin_toolkit::prelude::*;
 use plugin_toolkit::mount_audit::MountKind;
 
 use crate::mount_scan::{RawMount, kind_of, parse_mountpoints};
+use crate::pve_config::{AbsPath, BindSource, PveStr, ResolvedBind, check_bind_source};
 
 const PROVIDER: &str = "proxmox";
 const PVE_LXC_DIR: &str = "/etc/pve/lxc";
@@ -251,11 +252,9 @@ pub fn locate(path: &str, mounts: &[RawMount]) -> Location {
 }
 
 fn hostname_of(conf: &str) -> Option<String> {
-    conf.lines()
-        .take_while(|l| !l.trim_start().starts_with('['))
-        .find_map(|l| l.trim().strip_prefix("hostname:"))
-        .map(|v| v.trim().to_string())
-        .filter(|s| !s.is_empty())
+    crate::pve_config::lxc_from_conf("lxc.conf", conf)
+        .hostname
+        .map(|h| h.to_string())
 }
 
 /// Only the live config: `[snapshot]` and `[pve:pending]` sections follow it.
@@ -351,10 +350,11 @@ pub fn local_plans() -> Vec<GuestPlan> {
 pub trait HostTree {
     /// Whether `path` can be read now; `false` means a capture would fail.
     fn readable(&self, path: &Path) -> bool;
-    /// Copy `src` (file or directory) to `dest`; returns files copied.
-    fn capture(&self, src: &Path, dest: &Path) -> Result<u64>;
-    /// Copy `src` back over `dest`; returns files copied.
-    fn restore(&self, src: &Path, dest: &Path) -> Result<u64>;
+    /// Copy host path `host` (file or directory) to `rel` below payload
+    /// directory `dir`; returns files copied.
+    fn capture(&self, host: &Path, dir: &Path, rel: &Path) -> Result<u64>;
+    /// Copy `rel` below `dir` back over host path `host`; returns files copied.
+    fn restore(&self, dir: &Path, rel: &Path, host: &Path) -> Result<u64>;
 }
 
 /// Plain `std::fs` as the plugin user. Ownership and modes beyond the
@@ -372,61 +372,65 @@ fn io_err(op: &str, path: &Path, e: std::io::Error) -> anyhow::Error {
     }
 }
 
-pub(crate) fn copy_tree(src: &Path, dest: &Path) -> Result<u64> {
-    let meta = std::fs::symlink_metadata(src).map_err(|e| io_err("stat", src, e))?;
-    if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(src).map_err(|e| io_err("readlink", src, e))?;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
-        }
-        if std::fs::symlink_metadata(dest).is_ok() {
-            std::fs::remove_file(dest).map_err(|e| io_err("replace", dest, e))?;
-        }
-        std::os::unix::fs::symlink(&target, dest).map_err(|e| io_err("symlink", dest, e))?;
-        return Ok(1);
+/// Copy host path `host` to `rel` below orca's own `payload` directory, or
+/// back when `to_host`. The host side is opened by fd from `/` with no
+/// symlink followed anywhere; the payload side is walked by fd below
+/// `payload`.
+fn copy_between(host: &Path, payload: &Path, rel: &Path, to_host: bool) -> Result<u64> {
+    let dest = &payload.join(rel);
+    let (host_dir, host_name) = crate::fd_tree::split(host).map_err(|e| io_err("open", host, e))?;
+    let host_parent =
+        crate::fd_tree::Dir::open(host_dir).map_err(|e| io_err("open", host_dir, e))?;
+    let mut payload_parent =
+        crate::fd_tree::Dir::open_trusted(payload).map_err(|e| io_err("open", payload, e))?;
+    let (rel_dir, payload_name) =
+        crate::fd_tree::split(rel).map_err(|e| io_err("open", dest, e))?;
+    for part in rel_dir.iter() {
+        payload_parent = payload_parent
+            .create_dir(part)
+            .map_err(|e| io_err("create", dest, e))?;
     }
-    if meta.is_dir() {
-        std::fs::create_dir_all(dest).map_err(|e| io_err("create", dest, e))?;
-        let mut n = 0;
-        for entry in std::fs::read_dir(src).map_err(|e| io_err("list", src, e))? {
-            let entry = entry.map_err(|e| io_err("list", src, e))?;
-            n += copy_tree(&entry.path(), &dest.join(entry.file_name()))?;
-        }
-        return Ok(n);
-    }
-    if !meta.is_file() {
-        // Sockets, fifos and devices hold no state worth restoring.
-        return Ok(0);
-    }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
-    }
-    std::fs::copy(src, dest).map_err(|e| io_err("copy", src, e))?;
-    Ok(1)
+    let n = if to_host {
+        crate::fd_tree::copy(&payload_parent, payload_name, &host_parent, host_name)
+            .map_err(|e| io_err("restore", host, e))?
+    } else {
+        crate::fd_tree::copy(&host_parent, host_name, &payload_parent, payload_name)
+            .map_err(|e| io_err("capture", host, e))?
+    };
+    Ok(n)
 }
 
 impl HostTree for UnprivilegedTree {
+    /// Probed the way a capture opens it: by fd, following no symlink.
     fn readable(&self, path: &Path) -> bool {
-        match std::fs::metadata(path) {
-            Ok(m) if m.is_dir() => std::fs::read_dir(path).is_ok(),
-            Ok(_) => std::fs::File::open(path).is_ok(),
-            Err(_) => false,
+        let Ok((dir, name)) = crate::fd_tree::split(path) else {
+            return false;
+        };
+        let Ok(parent) = crate::fd_tree::Dir::open(dir) else {
+            return false;
+        };
+        match parent.lstat(name) {
+            Ok((crate::fd_tree::Kind::Dir, _)) => {
+                parent.open_dir(name).and_then(|d| d.entries()).is_ok()
+            }
+            Ok((crate::fd_tree::Kind::File, _)) => parent.open_file(name).is_ok(),
+            _ => false,
         }
     }
 
-    fn capture(&self, src: &Path, dest: &Path) -> Result<u64> {
-        copy_tree(src, dest)
+    fn capture(&self, host: &Path, dir: &Path, rel: &Path) -> Result<u64> {
+        copy_between(host, dir, rel, false)
     }
 
-    fn restore(&self, src: &Path, dest: &Path) -> Result<u64> {
-        copy_tree(src, dest)
+    fn restore(&self, dir: &Path, rel: &Path, host: &Path) -> Result<u64> {
+        copy_between(host, dir, rel, true)
     }
 }
 
 /// Payload location of one captured path: `<mount key>/<in-container path>`,
 /// so two paths in one mount never collide.
-fn payload_path(dir: &Path, key: &str, path: &str) -> PathBuf {
-    dir.join(key).join(path.trim_start_matches('/'))
+fn payload_path(key: &str, path: &str) -> PathBuf {
+    Path::new(key).join(path.trim_start_matches('/'))
 }
 
 /// Copy every host-captured path of `plan` into `dir`, with the plan itself as
@@ -445,24 +449,49 @@ pub fn capture(tree: &dyn HostTree, plan: &GuestPlan, dir: &Path) -> Result<u64>
     let mut n = 0;
     for (key, path, host) in captures {
         n += tree
-            .capture(Path::new(host), &payload_path(dir, key, path))
+            .capture(Path::new(host), dir, &payload_path(key, path))
             .with_context(|| format!("CT {} {key} {path}", plan.vmid))?;
     }
     Ok(n)
 }
 
+/// Whether `rel` exists below payload `dir`, probed by fd without following
+/// a symlink.
+fn payload_has(dir: &Path, rel: &Path) -> bool {
+    let Ok((parent, name)) = crate::fd_tree::split(rel) else {
+        return false;
+    };
+    let Ok(mut d) = crate::fd_tree::Dir::open_trusted(dir) else {
+        return false;
+    };
+    for part in parent.iter() {
+        match d.open_dir(part) {
+            Ok(next) => d = next,
+            Err(_) => return false,
+        }
+    }
+    d.lstat(name).is_ok()
+}
+
 /// Copy captured paths back to the host paths the current plan resolves them
 /// to. A path whose mount moved since the backup is restored to its new host
-/// location, since the plan is recomputed from the live config.
-pub fn restore(tree: &dyn HostTree, plan: &GuestPlan, dir: &Path) -> Result<u64> {
+/// location, since the plan is recomputed from the live config. `clear` turns
+/// each destination into the path written, or refuses it.
+pub fn restore(
+    tree: &dyn HostTree,
+    plan: &GuestPlan,
+    dir: &Path,
+    clear: &dyn Fn(&str) -> Result<BindSource, String>,
+) -> Result<u64> {
     let mut n = 0;
     for (key, path, host) in plan.host_captures() {
-        let src = payload_path(dir, key, path);
-        if std::fs::symlink_metadata(&src).is_err() {
+        let rel = payload_path(key, path);
+        if !payload_has(dir, &rel) {
             continue;
         }
+        let dest = clear(host).map_err(|e| anyhow!("CT {} {key} {path}: {e}", plan.vmid))?;
         n += tree
-            .restore(&src, Path::new(host))
+            .restore(dir, &rel, Path::new(dest.path().as_str()))
             .with_context(|| format!("CT {} {key} {path}", plan.vmid))?;
     }
     Ok(n)
@@ -478,24 +507,55 @@ pub fn kind_instances(plans: &[GuestPlan]) -> Vec<String> {
         .collect()
 }
 
+/// Clears a restore destination through the endpoint's bind roots, resolved on
+/// this host.
+pub fn restore_check(endpoint: &str) -> Result<impl Fn(&str) -> Result<BindSource, String>> {
+    let row = crate::tools::endpoint_db::require(endpoint)?;
+    let roots = crate::guest_mount::endpoint_bind_roots(&row).map_err(|e| anyhow!("{e}"))?;
+    Ok(move |host: &str| {
+        let p = AbsPath::parse_str(host).map_err(|why| format!("host path '{host}': {why}"))?;
+        check_bind_source(&ResolvedBind::on_this_host(&p)?, &roots)
+    })
+}
+
+/// The one enabled endpoint that sees CT `vmid` on `node`; its bind roots
+/// govern a restore.
+fn endpoint_hosting(vmid: u64, node: &str) -> Result<String> {
+    let hits: Vec<String> = crate::tools::enabled_endpoint_names()
+        .into_iter()
+        .filter(|name| {
+            crate::lxc_guest::find_ct_opt(name, vmid)
+                .ok()
+                .flatten()
+                .is_some_and(|ct| ct.node == node)
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => bail!("lxc-bind: no enabled proxmox endpoint has CT {vmid} on node '{node}'"),
+        many => bail!(
+            "lxc-bind: endpoints {} all have CT {vmid} on node '{node}'; disable all but one",
+            many.join(", ")
+        ),
+    }
+}
+
 /// The plan for `"<node>/<vmid>"`, which must be a container on this node: the
-/// bind sources are paths on the node that owns it.
-pub fn local_plan(instance: &str) -> Result<GuestPlan> {
+/// bind sources are paths on the node that owns it. Returns the endpoint that
+/// proves this host is that node.
+pub fn local_plan(instance: &str) -> Result<(GuestPlan, String)> {
     let (node, vmid) = instance
         .split_once('/')
         .ok_or_else(|| anyhow!("lxc-bind: malformed instance '{instance}' (want <node>/<vmid>)"))?;
     let vmid: u64 = vmid
         .parse()
         .map_err(|_| anyhow!("lxc-bind: non-numeric vmid in '{instance}'"))?;
-    let local = crate::diagnostics::local_node();
-    if node != local {
-        bail!(
-            "lxc-bind: CT {vmid}'s bind sources live on node '{node}'; this plugin runs on '{local}'"
-        );
-    }
+    crate::bind_host::prove_node(node)
+        .map_err(|e| anyhow!("lxc-bind: CT {vmid}'s bind sources live on node '{node}': {e}"))?;
+    let endpoint = endpoint_hosting(vmid, node)?;
     let path = format!("{PVE_LXC_DIR}/{vmid}.conf");
     let conf = std::fs::read_to_string(&path).map_err(|e| anyhow!("lxc-bind: read {path}: {e}"))?;
-    Ok(plan_guest(node, vmid, &conf))
+    Ok((plan_guest(node, vmid, &conf), endpoint))
 }
 
 // ── diagnostic ──────────────────────────────────────────────────────────────
@@ -818,7 +878,7 @@ mp0: /srv/old,mp=/etc/zigbee2mqtt
 
     #[test]
     fn capture_and_restore_round_trip_through_the_payload() {
-        let root = scratch("rt");
+        let root = scratch("rt").canonicalize().unwrap();
         let host = root.join("srv-z2m");
         std::fs::create_dir_all(host.join("sub")).unwrap();
         std::fs::write(host.join("configuration.yaml"), "a: 1\n").unwrap();
@@ -840,10 +900,82 @@ mp0: /srv/old,mp=/etc/zigbee2mqtt
         );
 
         std::fs::write(host.join("configuration.yaml"), "a: 2\n").unwrap();
-        assert_eq!(restore(&UnprivilegedTree, &plan, &payload).unwrap(), 2);
+        let as_is = |h: &str| Ok(BindSource::assumed(h));
+        assert_eq!(
+            restore(&UnprivilegedTree, &plan, &payload, &as_is).unwrap(),
+            2
+        );
+        let refuse = |_: &str| Err("no bind_roots".to_string());
+        let e = restore(&UnprivilegedTree, &plan, &payload, &refuse).unwrap_err();
+        assert!(e.to_string().contains("no bind_roots"), "{e}");
         assert_eq!(
             std::fs::read_to_string(host.join("configuration.yaml")).unwrap(),
             "a: 1\n"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `dir/sub` becomes a symlink to `outside` the moment the copy reaches
+    /// it, after the walk has already seen a real directory there.
+    fn swap_on_open(dir: PathBuf, outside: PathBuf) {
+        crate::fd_tree::BEFORE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |name: &std::ffi::OsStr| {
+                if name == "sub" && !dir.join("sub").is_symlink() {
+                    std::fs::rename(dir.join("sub"), dir.join("sub.orig")).unwrap();
+                    std::os::unix::fs::symlink(&outside, dir.join("sub")).unwrap();
+                }
+            }))
+        });
+    }
+
+    fn clear_hook() {
+        crate::fd_tree::BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+    }
+
+    #[test]
+    fn capture_refuses_a_directory_swapped_for_a_symlink_mid_copy() {
+        let root = scratch("race-capture").canonicalize().unwrap();
+        let (host, outside, payload) = (root.join("host"), root.join("outside"), root.join("p"));
+        std::fs::create_dir_all(host.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&payload).unwrap();
+        std::fs::write(host.join("sub/ok"), "ok").unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        swap_on_open(host.clone(), outside.clone());
+        let r = UnprivilegedTree.capture(&host, &payload, Path::new("mp0/data"));
+        clear_hook();
+        assert!(r.is_err(), "{r:?}");
+        assert!(!payload.join("mp0/data/sub/secret").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restore_refuses_a_directory_swapped_for_a_symlink_mid_copy() {
+        let root = scratch("race-restore").canonicalize().unwrap();
+        let (host, outside, payload) = (root.join("host"), root.join("outside"), root.join("p"));
+        std::fs::create_dir_all(payload.join("mp0/data/sub")).unwrap();
+        std::fs::write(payload.join("mp0/data/sub/f"), "new").unwrap();
+        std::fs::create_dir_all(host.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        swap_on_open(host.clone(), outside.clone());
+        let r = UnprivilegedTree.restore(&payload, Path::new("mp0/data"), &host);
+        clear_hook();
+        assert!(r.is_err(), "{r:?}");
+        assert!(!outside.join("f").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn host_paths_with_a_symlinked_component_are_refused() {
+        let root = scratch("link-component").canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/data")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let payload = root.join("p");
+        std::fs::create_dir_all(&payload).unwrap();
+        assert!(
+            UnprivilegedTree
+                .capture(&root.join("link/data"), &payload, Path::new("mp0/d"))
+                .is_err()
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

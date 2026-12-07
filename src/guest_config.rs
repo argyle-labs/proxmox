@@ -4,7 +4,6 @@ use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::Value;
 
-use crate::backup::config_op;
 use crate::guest_label::guests;
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -26,8 +25,15 @@ pub struct GuestConfig {
     pub allowlisted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lxc_isolation: Option<Value>,
+    /// The typed config in PVE's wire shape: only validated keys.
     pub config: Value,
+    /// Keys PVE returned that failed validation or could not be kept; their
+    /// values are not shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unvalidated: Vec<String>,
 }
+
+const REDACTED: &str = "<redacted>";
 
 const SENSITIVE_HOST_PATHS: &[&str] = &[
     "/run",
@@ -297,13 +303,21 @@ pub fn guest_config(endpoint: &str, vmid: u64, raw: bool) -> Result<GuestConfig>
         .into_iter()
         .find(|(_, _, id, _)| *id == vmid)
         .ok_or_else(|| anyhow!("guest {vmid} not found on {endpoint}"))?;
-    let config: Value = plugin_toolkit::api::call(
-        config_op(kind, "get"),
-        endpoint,
-        json!({ "node": node, "vmid": vmid }),
-    )
-    .map_err(|e| e.context(format!("{} {vmid} config", kind.as_str())))?;
+    let typed = crate::pve_config::GuestConfig::fetch(kind, endpoint, &node, vmid)
+        .map_err(|e| e.context(format!("{} {vmid} config", kind.as_str())))?;
+    let mut unvalidated: Vec<String> = typed
+        .rejected_keys()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    unvalidated.extend(typed.dropped().into_iter().map(str::to_string));
+    let mut wire = typed.to_map();
+    if wire.contains_key("cipassword") {
+        wire.insert("cipassword".into(), json!(REDACTED));
+    }
+    let config = Value::Object(wire);
     Ok(GuestConfig {
+        unvalidated,
         endpoint: endpoint.to_string(),
         node,
         kind: kind.as_str().to_string(),
@@ -382,9 +396,7 @@ mod tests {
                 "memory":2048,"ostype":"debian","onboot":1,
                 "description":"root pw is hunter2",
                 "hookscript":"local:snippets/hook.sh",
-                "lxc.apparmor.profile":"unconfined",
-                "lxc.mount.entry":"/secret mnt none bind",
-                "lxc":[["lxc.cgroup2.devices.allow","a"],["lxc.mount.entry","/dev/dri dev/dri none bind,optional 0 0"],["lxc.environment","TOKEN=hunter2"]],
+                "lxc":[["lxc.cgroup2.devices.allow","a"],["lxc.mount.entry","/dev/dri dev/dri none bind,optional 0 0"],["lxc.environment","TOKEN=hunter2"],["lxc.apparmor.profile","unconfined"],["lxc.mount.entry","/secret mnt none bind"]],
                 "net0":"name=eth0,bridge=vmbr0,hwaddr=BC:24:11:AA:BB:CC,ip=dhcp,type=veth",
                 "rootfs":"local-lvm:vm-112-disk-0,size=8G",
                 "mp0":"/mnt/media,mp=/media"
@@ -661,7 +673,8 @@ mod tests {
         let (out, _) = record_api_calls(routes, || guest_config("pve", 200, true));
         let out = out.unwrap();
         assert!(!out.allowlisted);
-        assert_eq!(out.config["cipassword"], "hunter2");
+        assert_eq!(out.config["cipassword"], REDACTED);
+        assert!(!out.config.to_string().contains("hunter2"));
         assert_eq!(
             out.config["net0"],
             "virtio=BC:24:11:DD:EE:FF,bridge=vmbr1,firewall=1"
@@ -733,7 +746,8 @@ mod tests {
         let (out, _) = record_api_calls(routes, || guest_config_raw("pve", 200, Some(&admin)));
         let out = out.unwrap();
         assert!(!out.allowlisted);
-        assert_eq!(out.config["cipassword"], "hunter2");
+        assert_eq!(out.config["cipassword"], REDACTED);
+        assert!(!out.config.to_string().contains("hunter2"));
     }
 
     #[test]

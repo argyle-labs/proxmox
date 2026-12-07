@@ -3,6 +3,7 @@ use plugin_toolkit::serde_json::Value;
 
 use crate::GuestKind;
 use crate::backup::config_op;
+use crate::pve_config::{Description, Digest, DnsName, GuestConfig, PveStr, tag_list};
 use crate::responses::{ClusterResource, ResourceType, cluster_resources};
 use crate::tools::{EndpointFailure, fan_out_enabled_endpoints};
 
@@ -404,7 +405,7 @@ struct Guest {
     name: String,
     tags: Vec<String>,
     description: Option<String>,
-    digest: Option<String>,
+    digest: Option<Digest>,
 }
 
 fn name_key(kind: GuestKind) -> &'static str {
@@ -421,23 +422,31 @@ fn read_guest(
     vmid: u64,
     fallback: Option<&str>,
 ) -> Result<Guest> {
-    let cfg: Value = plugin_toolkit::api::call(
-        config_op(kind, "get"),
-        endpoint,
-        json!({ "node": node, "vmid": vmid }),
-    )
-    .map_err(|e| e.context(format!("{} {vmid} config", kind_tag(kind))))?;
-    let text = |k: &str| cfg.get(k).and_then(Value::as_str).map(str::to_string);
+    let cfg = GuestConfig::fetch(kind, endpoint, node, vmid)
+        .map_err(|e| e.context(format!("{} {vmid} config", kind_tag(kind))))?;
+    for key in [name_key(kind), "tags", "description"] {
+        if let Some(why) = cfg.rejection(key) {
+            bail!(
+                "{} {vmid} config '{key}' failed validation ({why}); refusing to relabel it",
+                kind_tag(kind)
+            );
+        }
+    }
     Ok(Guest {
         node: node.to_string(),
         kind,
         vmid,
-        name: text(name_key(kind))
-            .or_else(|| fallback.map(str::to_string))
+        name: cfg
+            .name()
+            .or(fallback)
+            .map(str::to_string)
             .unwrap_or_default(),
-        tags: text("tags").map(|t| parse_tags(&t)).unwrap_or_default(),
-        description: text("description").filter(|d| !d.trim().is_empty()),
-        digest: text("digest"),
+        tags: cfg.tags().map(parse_tags).unwrap_or_default(),
+        description: cfg
+            .description()
+            .filter(|d| !d.trim().is_empty())
+            .map(str::to_string),
+        digest: cfg.digest().cloned(),
     })
 }
 
@@ -679,15 +688,19 @@ fn plan_guest(
     let description = merge_description(g.description.as_deref(), &labels.description);
     let mut body = serde_json::Map::new();
     if tags_after != g.tags {
-        body.insert("tags".into(), json!(tags_after.join(";")));
+        let tags = tag_list(&tags_after).map_err(|why| anyhow!("refusing tags: {why}"))?;
+        body.insert("tags".into(), json!(tags));
     }
     let description_changed = g.description.as_deref() != Some(description.as_str());
     if description_changed {
-        body.insert("description".into(), json!(description));
+        let d = Description::parse_str(&description)
+            .map_err(|why| anyhow!("refusing description: {why}"))?;
+        body.insert("description".into(), json!(d.render()));
     }
     let renamed = name != g.name;
     if renamed {
-        body.insert(name_key(g.kind).into(), json!(name));
+        let n = DnsName::parse_str(&name).map_err(|why| anyhow!("refusing name: {why}"))?;
+        body.insert(name_key(g.kind).into(), json!(n.render()));
     }
     Ok((
         GuestLabelChange {
@@ -741,7 +754,7 @@ fn apply_endpoint(args: &GuestLabelApplyArgs, dry_run: bool) -> Result<Vec<Guest
                 );
             };
             let mut body = body;
-            body.insert("digest".into(), json!(digest));
+            body.insert("digest".into(), json!(digest.render()));
             plugin_toolkit::api::call::<Value>(
                 config_op(kind, "put"),
                 &args.endpoint,
@@ -792,7 +805,7 @@ mod tests {
             name: name.into(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
             description: description.map(str::to_string),
-            digest: Some("d".into()),
+            digest: Digest::parse_str("0123456789abcdef0123456789abcdef01234567").ok(),
         }
     }
 
@@ -958,7 +971,10 @@ mod tests {
                     r#"[{"type":"lxc","node":"thor","vmid":112,"name":"sonarr"}]"#.into()
                 }
                 (_, "/cluster/status") => r#"[{"type":"cluster","name":"asgard"}]"#.into(),
-                ("GET", _) => r#"{"hostname":"sonarr","digest":"abc"}"#.into(),
+                ("GET", _) => {
+                    r#"{"hostname":"sonarr","digest":"0123456789abcdef0123456789abcdef01234567"}"#
+                        .into()
+                }
                 _ => "null".into(),
             },
             || apply_endpoint(&apply_args(), false),
@@ -968,7 +984,10 @@ mod tests {
         let put = calls.iter().find(|c| c.0 == "PUT").expect("a PUT");
         assert_eq!(put.1, "/nodes/thor/lxc/112/config");
         assert_eq!(put.2["body"]["tags"], "lxc;media;orca-managed");
-        assert_eq!(put.2["body"]["digest"], "abc");
+        assert_eq!(
+            put.2["body"]["digest"],
+            "0123456789abcdef0123456789abcdef01234567"
+        );
         let desc = put.2["body"]["description"].as_str().unwrap();
         assert!(desc.contains("Unit id: `cluster:asgard/lxc/112`"), "{desc}");
     }
@@ -980,7 +999,10 @@ mod tests {
                 (_, "/cluster/resources") => {
                     r#"[{"type":"lxc","node":"thor","vmid":112,"name":"sonarr"}]"#.into()
                 }
-                ("GET", _) => r#"{"hostname":"sonarr","digest":"abc"}"#.into(),
+                ("GET", _) => {
+                    r#"{"hostname":"sonarr","digest":"0123456789abcdef0123456789abcdef01234567"}"#
+                        .into()
+                }
                 _ => "null".into(),
             },
             || apply_endpoint(&apply_args(), true),
@@ -989,6 +1011,28 @@ mod tests {
         assert!(!out[0].applied);
         assert_eq!(out[0].tags_after, ["lxc", "media", "orca-managed"]);
         assert!(calls.iter().all(|c| c.0 != "PUT"));
+    }
+
+    #[test]
+    fn apply_refuses_injected_config_values_and_never_writes() {
+        for get in [
+            r#"{"hostname":"sonarr","digest":"abc\ndelete=rootfs"}"#,
+            r#"{"hostname":"sonarr;rm -rf /","digest":"0123456789abcdef0123456789abcdef01234567"}"#,
+            r#"{"hostname":"sonarr","tags":"a\nb","digest":"0123456789abcdef0123456789abcdef01234567"}"#,
+        ] {
+            let (out, calls) = record_api_calls(
+                |method, path| match (method, path) {
+                    (_, "/cluster/resources") => {
+                        r#"[{"type":"lxc","node":"thor","vmid":112,"name":"sonarr"}]"#.into()
+                    }
+                    ("GET", _) => get.into(),
+                    _ => "null".into(),
+                },
+                || apply_endpoint(&apply_args(), false),
+            );
+            assert!(out.is_err(), "{get}");
+            assert!(calls.iter().all(|c| c.0 != "PUT"), "{get}");
+        }
     }
 
     #[test]

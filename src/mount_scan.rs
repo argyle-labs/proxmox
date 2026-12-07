@@ -20,6 +20,8 @@ use std::os::unix::fs::MetadataExt;
 
 use plugin_toolkit::mount_audit::{MountKind, MountSpec};
 
+use crate::pve_config::PveStr;
+
 /// One parsed `mp<N>:` entry, before the host-filesystem comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawMount {
@@ -64,61 +66,26 @@ fn parse_size(v: &str) -> Option<u64> {
     })
 }
 
-/// Extract every `mp<N>:` mountpoint from an `/etc/pve/lxc/<vmid>.conf`.
-///
-/// Format: `mp0: <volume>,mp=/in/guest,size=32G,ro=1,...` — comma-separated
-/// `key=value` options after the volume, which is positional and first.
-/// `rootfs:` is deliberately NOT included: it always has its own volume and size,
-/// so it is not the unbounded-scratch shape.
+/// Every `mp<N>:` mount point in the live section of an
+/// `/etc/pve/lxc/<vmid>.conf`, parsed through the typed LXC config. A mount
+/// point that fails validation or has no `mp=` is not reported. `rootfs` is
+/// deliberately not included: it always has its own volume and size, so it is
+/// not the unbounded-scratch shape.
 pub fn parse_mountpoints(conf: &str) -> Vec<RawMount> {
-    let mut out = Vec::new();
-    for line in conf.lines() {
-        let line = line.trim();
-        let Some((key, rest)) = line.split_once(':') else {
-            continue;
-        };
-        // `mp` followed by digits only — never `mp_something`, and never rootfs.
-        if !(key.starts_with("mp") && key.len() > 2 && key[2..].chars().all(|c| c.is_ascii_digit()))
-        {
-            continue;
-        }
-        let mut parts = rest.trim().split(',');
-        let Some(source) = parts.next().map(str::trim) else {
-            continue;
-        };
-        if source.is_empty() {
-            continue;
-        }
-        let mut target = String::new();
-        let mut size_bytes = None;
-        let mut read_only = false;
-        let mut backup = false;
-        for opt in parts {
-            let Some((k, v)) = opt.split_once('=') else {
-                continue;
-            };
-            match k.trim() {
-                "mp" => target = v.trim().to_string(),
-                "size" => size_bytes = parse_size(v),
-                "ro" => read_only = v.trim() == "1",
-                "backup" => backup = v.trim() == "1",
-                _ => {}
-            }
-        }
-        // No `mp=` means no in-guest mountpoint; not a usable entry to report.
-        if target.is_empty() {
-            continue;
-        }
-        out.push(RawMount {
-            key: key.to_string(),
-            source: source.to_string(),
-            target,
-            size_bytes,
-            read_only,
-            backup,
-        });
-    }
-    out
+    let cfg = crate::pve_config::lxc_from_conf("lxc.conf", conf);
+    cfg.mp
+        .iter()
+        .filter_map(|(i, m)| {
+            Some(RawMount {
+                key: format!("mp{i}"),
+                source: m.volume.render(),
+                target: m.mp.as_ref()?.to_string(),
+                size_bytes: m.size.as_ref().and_then(|s| parse_size(s.as_str())),
+                read_only: m.ro == Some(true),
+                backup: m.backup == Some(true),
+            })
+        })
+        .collect()
 }
 
 /// Classify how a mount is backed, from its volume field.
