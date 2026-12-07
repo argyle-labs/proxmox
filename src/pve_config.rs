@@ -2447,22 +2447,25 @@ impl schemars::JsonSchema for BindRoots {
     }
 }
 
-/// First uid an unprivileged CT's root maps to on the host.
-const CT_UID_BASE: u32 = 100_000;
-
-/// Why a directory lets a guest or an unprivileged user swap what lies below
-/// it, if it does.
-fn guest_swappable(dir: &str, meta: &std::fs::Metadata) -> Option<String> {
+/// Why a directory lets a guest or a non-root user swap what lies below it,
+/// if it does.
+fn guest_swappable(
+    dir: &str,
+    meta: &std::fs::Metadata,
+    ids: &crate::bind_host::GuestIds,
+) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let mode = meta.mode();
     if meta.file_type().is_symlink() {
         Some(format!("{dir} is a symlink"))
     } else if mode & 0o002 != 0 {
         Some(format!("{dir} is world-writable"))
-    } else if meta.uid() >= CT_UID_BASE {
+    } else if mode & 0o020 != 0 {
+        Some(format!("{dir} is group-writable"))
+    } else if ids.has_uid(meta.uid()) {
         Some(format!("{dir} is owned by container uid {}", meta.uid()))
-    } else if mode & 0o020 != 0 && meta.gid() >= CT_UID_BASE {
-        Some(format!("{dir} is writable by container gid {}", meta.gid()))
+    } else if ids.has_gid(meta.gid()) {
+        Some(format!("{dir} belongs to container gid {}", meta.gid()))
     } else {
         None
     }
@@ -2475,6 +2478,8 @@ pub struct ResolvedBind {
     requested: AbsPath,
     real: AbsPath,
     swappable: Option<String>,
+    /// Host paths privileged CTs on this node bind, by vmid.
+    privileged_binds: Vec<(u64, String)>,
 }
 
 impl ResolvedBind {
@@ -2488,11 +2493,12 @@ impl ResolvedBind {
             .ok_or_else(|| format!("bind source {src} resolves to a non-UTF-8 path"))?;
         let real = AbsPath::parse_str(real)
             .map_err(|why| format!("bind source {src} resolves to '{real}': {why}"))?;
+        let ids = crate::bind_host::GuestIds::load();
         let mut swappable = None;
         for dir in std::path::Path::new(real.as_str()).ancestors().skip(1) {
             let meta = std::fs::symlink_metadata(dir)
                 .map_err(|e| format!("bind source {src}: stat {}: {e}", dir.display()))?;
-            if let Some(why) = guest_swappable(&dir.display().to_string(), &meta) {
+            if let Some(why) = guest_swappable(&dir.display().to_string(), &meta, &ids) {
                 swappable = Some(why);
                 break;
             }
@@ -2501,6 +2507,7 @@ impl ResolvedBind {
             requested: src.clone(),
             real,
             swappable,
+            privileged_binds: crate::bind_host::privileged_binds(),
         })
     }
 
@@ -2514,7 +2521,14 @@ impl ResolvedBind {
             requested: AbsPath::parse_str(requested).unwrap(),
             real: AbsPath::parse_str(real).unwrap(),
             swappable: None,
+            privileged_binds: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_privileged_bind(mut self, vmid: u64, src: &str) -> Self {
+        self.privileged_binds.push((vmid, src.to_string()));
+        self
     }
 
     #[cfg(test)]
@@ -2568,6 +2582,21 @@ pub fn check_bind_source(bind: &ResolvedBind, roots: &BindRoots) -> Result<BindS
         if !roots.contains(p) {
             return Err(format!(
                 "{what} {p} is outside the endpoint's bind roots ({roots})"
+            ));
+        }
+    }
+    for root in roots
+        .0
+        .iter()
+        .filter(|r| at_or_below(bind.real.as_str(), r.as_str()))
+    {
+        if let Some((vmid, src)) = bind
+            .privileged_binds
+            .iter()
+            .find(|(_, src)| at_or_below(root.as_str(), src))
+        {
+            return Err(format!(
+                "bind root {root} is refused: privileged CT {vmid} binds {src}, at or above it"
             ));
         }
     }
@@ -2826,6 +2855,39 @@ mod tests {
         assert!(e.contains("could swap"), "{e}");
         assert!(check_bind_source(&ResolvedBind::resolved_to("/srv/a", "/srv/a"), &roots).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn group_writable_and_container_owned_directories_are_swappable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("group");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let meta = std::fs::symlink_metadata(&d).unwrap();
+        let ids = crate::bind_host::GuestIds::pve_default();
+        let why = guest_swappable("d", &meta, &ids).unwrap();
+        assert!(why.contains("group-writable"), "{why}");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = std::fs::symlink_metadata(&d).unwrap();
+        assert_eq!(guest_swappable("d", &meta, &ids), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_root_a_privileged_ct_binds_at_or_above_is_refused() {
+        let roots = BindRoots::parse("/srv/media").unwrap();
+        let bind = |p: u64, src: &str| {
+            check_bind_source(
+                &ResolvedBind::resolved_to("/srv/media/tv", "/srv/media/tv")
+                    .with_privileged_bind(p, src),
+                &roots,
+            )
+        };
+        for src in ["/srv", "/srv/media"] {
+            let e = bind(101, src).unwrap_err();
+            assert!(e.contains("privileged CT 101"), "{src}: {e}");
+        }
+        assert!(bind(101, "/srv/media/tv/sub").is_ok());
+        assert!(bind(101, "/srv/other").is_ok());
     }
 
     #[test]

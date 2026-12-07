@@ -881,57 +881,6 @@ async fn url_is_this_host(base_url: &str) -> bool {
     ips.into_iter().any(ip_is_local)
 }
 
-/// Whether `status` names `node` as the node answering its API.
-fn reports_local_node(status: &crate::cluster::ClusterStatus, node: &str) -> bool {
-    status
-        .nodes
-        .iter()
-        .any(|n| n.name == node && n.local == Some(true))
-}
-
-/// Proof that this machine is PVE node `node`: `endpoint`'s URL is bound here
-/// and its API reports `node` as the local node. A hostname match is not proof.
-pub(crate) async fn endpoint_is_this_node(
-    endpoint: &str,
-    base_url: &str,
-    node: &str,
-) -> Result<(), String> {
-    if !url_is_this_host(base_url).await {
-        return Err(format!(
-            "endpoint '{endpoint}' is not served from this host, so paths on node '{node}' \
-             cannot be checked here"
-        ));
-    }
-    let status = crate::cluster::fetch_cluster_status(endpoint)
-        .map_err(|e| format!("endpoint '{endpoint}': {e:#}"))?;
-    if reports_local_node(&status, node) {
-        Ok(())
-    } else {
-        Err(format!(
-            "endpoint '{endpoint}' does not report node '{node}' as this host"
-        ))
-    }
-}
-
-/// The enabled endpoint that proves this machine is `node`.
-pub(crate) async fn endpoint_on_this_node(node: &str) -> Result<String, String> {
-    let mut why = Vec::new();
-    for name in crate::tools::enabled_endpoint_names() {
-        let proof = match crate::tools::resolve_config(&name).await {
-            Ok(cfg) => endpoint_is_this_node(&name, &cfg.base_url, node).await,
-            Err(e) => Err(format!("endpoint '{name}': {e:#}")),
-        };
-        match proof {
-            Ok(()) => return Ok(name),
-            Err(e) => why.push(e),
-        }
-    }
-    Err(format!(
-        "no enabled proxmox endpoint proves this host is node '{node}' ({})",
-        why.join("; ")
-    ))
-}
-
 /// An unspecified address (`0.0.0.0`, `::`) binds anywhere, so it says nothing
 /// about which host a URL names.
 fn ip_is_local(ip: IpAddr) -> bool {
@@ -980,7 +929,7 @@ impl PveIo {
         let Some(hit) = pick_endpoint(vmid, &local, hits, &errors)? else {
             return Ok(None);
         };
-        let on_node = endpoint_is_this_node(&hit.endpoint, &hit.cfg.base_url, &hit.node).await;
+        let on_node = crate::bind_host::prove_node(&hit.node);
         Ok(Some(Self {
             endpoint: hit.endpoint,
             cfg: hit.cfg,
@@ -1743,35 +1692,6 @@ mod tests {
         let e = ResolvedBind::on_this_host(&AbsPath::parse_str("/srv/orca-no-such-dir").unwrap())
             .unwrap_err();
         assert!(e.contains("does not resolve"), "{e}");
-    }
-
-    #[test]
-    fn node_identity_needs_the_api_to_report_the_node_local() {
-        let node = |name: &str, local: Option<bool>| crate::cluster::ClusterNode {
-            name: name.into(),
-            ip: None,
-            online: Some(true),
-            node_id: None,
-            local,
-        };
-        let status = |nodes| crate::cluster::ClusterStatus {
-            name: Some("c".into()),
-            quorate: Some(true),
-            nodes,
-        };
-        assert!(reports_local_node(
-            &status(vec![node("a", Some(true))]),
-            "a"
-        ));
-        assert!(!reports_local_node(
-            &status(vec![node("a", Some(false))]),
-            "a"
-        ));
-        assert!(!reports_local_node(&status(vec![node("a", None)]), "a"));
-        assert!(!reports_local_node(
-            &status(vec![node("a", None), node("b", Some(true))]),
-            "a"
-        ));
     }
 
     #[test]

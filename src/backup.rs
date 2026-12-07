@@ -126,7 +126,7 @@ async fn run(kind: Kind, op: &str, args_json: &str) -> Result<String> {
         }
         (Kind::LxcBind, "backup") => {
             let (dir, instance) = decode_backup(args_json)?;
-            let (plan, _) = crate::bind_mounts::local_plan(&instance).await?;
+            let (plan, _) = crate::bind_mounts::local_plan(&instance)?;
             let n = crate::bind_mounts::capture(
                 &crate::bind_mounts::UnprivilegedTree,
                 &plan,
@@ -140,7 +140,7 @@ async fn run(kind: Kind, op: &str, args_json: &str) -> Result<String> {
         }
         (Kind::LxcBind, "restore") => {
             let (dir, instance) = decode_backup(args_json)?;
-            let (plan, endpoint) = crate::bind_mounts::local_plan(&instance).await?;
+            let (plan, endpoint) = crate::bind_mounts::local_plan(&instance)?;
             crate::bind_mounts::restore(
                 &crate::bind_mounts::UnprivilegedTree,
                 &plan,

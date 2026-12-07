@@ -1465,8 +1465,7 @@ async fn provision(
     vmid: u64,
     cluster: Option<&str>,
 ) -> Result<Option<String>> {
-    let on_node =
-        crate::guest_mount::endpoint_is_this_node(&p.endpoint, &cfg.base_url, &p.node).await;
+    let on_node = crate::bind_host::prove_node(&p.node);
     let mut map = create_body(p, kind, vmid, &|src| bind_on_target_node(p, &on_node, src))?;
     map.extend(create_labels(p, kind, vmid, cluster));
     let upid = match kind {

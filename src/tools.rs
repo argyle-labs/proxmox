@@ -64,12 +64,13 @@ async fn proxmox_create(args: ProxmoxCreateArgs, _ctx: &ToolCtx) -> Result<Proxm
         audit_bind_roots(&row.name, Some(roots));
     }
     if let Err(e) = endpoint_db::store_secrets(&row) {
-        return Err(match endpoint_db::remove(&row.name) {
-            Ok(_) => e,
-            Err(undo) => e.context(format!(
-                "removing the half-created row also failed: {undo:#}"
-            )),
-        });
+        return Err(undo_if_unchanged(
+            e,
+            &row,
+            endpoint_db::get,
+            |_| endpoint_db::remove(&row.name).map(drop),
+            "removed the half-created endpoint",
+        ));
     }
     Ok(ProxmoxCreateOutput {
         endpoint: entry(&row),
@@ -113,6 +114,9 @@ pub struct ProxmoxUpdateOutput {
 #[orca_tool(domain = "proxmox", verb = "update")]
 async fn proxmox_update(args: ProxmoxUpdateArgs, _ctx: &ToolCtx) -> Result<ProxmoxUpdateOutput> {
     plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
+    if args.bind_roots.is_some() && args.clear_bind_roots {
+        bail!("pass --bind-roots or --clear-bind-roots, not both");
+    }
     let mut row = endpoint_db::get(&args.name)?
         .ok_or_else(|| plugin_toolkit::runtime::missing_row_error("proxmox", &args.name))?;
     let before = row.clone();
@@ -130,7 +134,7 @@ async fn proxmox_update(args: ProxmoxUpdateArgs, _ctx: &ToolCtx) -> Result<Proxm
         applied.push("insecure".to_string());
     }
     let bind_roots = match (&args.bind_roots, args.clear_bind_roots) {
-        (Some(_), true) => bail!("pass --bind-roots or --clear-bind-roots, not both"),
+        (Some(_), true) => unreachable!("refused before reading the row"),
         (Some(v), false) => Some(Some(v)),
         (None, true) => Some(None),
         (None, false) => None,
@@ -153,6 +157,7 @@ async fn proxmox_update(args: ProxmoxUpdateArgs, _ctx: &ToolCtx) -> Result<Proxm
     commit_update(
         &row,
         &before,
+        endpoint_db::get,
         endpoint_db::update,
         endpoint_db::store_secrets,
         || {
@@ -172,6 +177,7 @@ async fn proxmox_update(args: ProxmoxUpdateArgs, _ctx: &ToolCtx) -> Result<Proxm
 fn commit_update(
     row: &ProxmoxEndpoint,
     before: &ProxmoxEndpoint,
+    get: impl Fn(&str) -> Result<Option<ProxmoxEndpoint>>,
     update: impl Fn(&ProxmoxEndpoint) -> Result<bool>,
     store_secrets: impl Fn(&ProxmoxEndpoint) -> Result<()>,
     audit: impl FnOnce(),
@@ -181,14 +187,69 @@ fn commit_update(
     }
     audit();
     if let Err(e) = store_secrets(row) {
-        return Err(match update(before) {
-            Ok(_) => e.context("endpoint restored to its previous config"),
-            Err(undo) => e.context(format!(
-                "restoring the previous config also failed: {undo:#}"
-            )),
-        });
+        return Err(undo_if_unchanged(
+            e,
+            row,
+            get,
+            |_| update(before).map(drop),
+            "restored the endpoint's previous config",
+        ));
     }
     Ok(())
+}
+
+/// The stored config fields; the secret lives in the secrets store.
+fn config_of(row: &ProxmoxEndpoint) -> String {
+    format!(
+        "{:?}",
+        (
+            &row.token_id,
+            row.insecure,
+            &row.bind_roots,
+            &row.routes,
+            row.enabled
+        )
+    )
+}
+
+/// Undo a write whose secrets failed, but only if the stored row is still
+/// the one written: a concurrent change is left in place. Either way is
+/// audited.
+fn undo_if_unchanged(
+    failed: anyhow::Error,
+    written: &ProxmoxEndpoint,
+    get: impl Fn(&str) -> Result<Option<ProxmoxEndpoint>>,
+    undo: impl FnOnce(&ProxmoxEndpoint) -> Result<()>,
+    what: &str,
+) -> anyhow::Error {
+    let name = &written.name;
+    let current = match get(name) {
+        Ok(c) => c,
+        Err(e) => {
+            return failed.context(format!("reading the endpoint back to undo failed: {e:#}"));
+        }
+    };
+    if current.as_ref().map(config_of) != Some(config_of(written)) {
+        tracing::warn!(
+            target: "audit",
+            provider = "proxmox",
+            endpoint = %name,
+            "endpoint write not undone: the stored row changed since"
+        );
+        return failed.context("the endpoint changed since this write, so it was left as is");
+    }
+    match undo(written) {
+        Ok(()) => {
+            tracing::info!(
+                target: "audit",
+                provider = "proxmox",
+                endpoint = %name,
+                "endpoint write undone: {what}"
+            );
+            failed.context(what.to_string())
+        }
+        Err(e) => failed.context(format!("undoing the write also failed: {e:#}")),
+    }
 }
 
 /// Core dispatch logs refusals only, so a change of bind scope is recorded
@@ -861,6 +922,7 @@ mod token_secret_tests {
         let e = super::commit_update(
             &new,
             &old,
+            |_| Ok(Some(row(Some("/srv")))),
             |r| {
                 writes.lock().unwrap().push(r.bind_roots.clone());
                 Ok(true)
@@ -875,6 +937,76 @@ mod token_secret_tests {
             *writes.lock().unwrap(),
             vec![Some("/srv".to_string()), None]
         );
+    }
+
+    #[test]
+    fn a_row_changed_since_the_write_is_not_rolled_back() {
+        use std::sync::Mutex;
+        let writes = Mutex::new(Vec::new());
+        let e = super::commit_update(
+            &row(Some("/srv")),
+            &row(None),
+            |_| Ok(Some(row(Some("/other")))),
+            |r| {
+                writes.lock().unwrap().push(r.bind_roots.clone());
+                Ok(true)
+            },
+            |_| Err(anyhow::anyhow!("secret store down")),
+            || {},
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("left as is"), "{e:#}");
+        assert_eq!(*writes.lock().unwrap(), vec![Some("/srv".to_string())]);
+    }
+
+    #[test]
+    fn create_rollback_removes_only_the_row_it_wrote() {
+        let removed = std::cell::Cell::new(false);
+        let e = super::undo_if_unchanged(
+            anyhow::anyhow!("secret store down"),
+            &row(None),
+            |_| Ok(Some(row(None))),
+            |_| {
+                removed.set(true);
+                Ok(())
+            },
+            "removed the half-created endpoint",
+        );
+        assert!(
+            removed.get() && format!("{e:#}").contains("removed"),
+            "{e:#}"
+        );
+        let removed = std::cell::Cell::new(false);
+        super::undo_if_unchanged(
+            anyhow::anyhow!("x"),
+            &row(None),
+            |_| Ok(None),
+            |_| {
+                removed.set(true);
+                Ok(())
+            },
+            "removed",
+        );
+        assert!(!removed.get());
+    }
+
+    #[test]
+    fn update_refuses_set_and_clear_of_bind_roots_together() {
+        let args = super::ProxmoxUpdateArgs {
+            name: "pve".into(),
+            bind_roots: Some(super::BindRoots::parse("/srv").unwrap()),
+            clear_bind_roots: true,
+            ..Default::default()
+        };
+        let ctx = plugin_toolkit::contract::ToolCtx::new(std::sync::Arc::new(
+            plugin_toolkit::contract::config::Config::load().unwrap(),
+        ));
+        let e = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(super::proxmox_update(args, &ctx))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("not both"), "{e}");
     }
 
     #[test]
