@@ -43,8 +43,12 @@ pub struct MountView {
     /// `mpN`, `rootfs`, or `lxc.mount.entry[i]`.
     pub key: String,
     pub kind: MountKind,
-    /// Full source: a volume id or host path.
-    pub source: String,
+    /// Full source: a volume id or host path. Shown to admins only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// `sensitive` or `ordinary` for a host path, shown in place of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
     pub target: String,
     pub read_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,7 +119,8 @@ fn mount_view(
     MountView {
         key,
         kind,
-        source: m.volume.render(),
+        source: Some(m.volume.render()),
+        class: None,
         target,
         read_only: m.ro == Some(true),
         backup: m.backup,
@@ -136,7 +141,8 @@ fn raw_entry_view(i: usize, line: &str, host: Option<&dyn HostProbe>) -> MountVi
     MountView {
         key: format!("lxc.mount.entry[{i}]"),
         kind: MountKind::RawEntry,
-        source: source.to_string(),
+        source: Some(source.to_string()),
+        class: None,
         target: f.get(1).copied().unwrap_or_default().to_string(),
         read_only,
         backup: None,
@@ -164,6 +170,24 @@ pub fn view(cfg: &LxcConfig, host: Option<&dyn HostProbe>) -> (bool, Vec<MountVi
         }
     }
     (cfg.unprivileged != Some(true), out)
+}
+
+/// `views` as a non-admin sees them: host paths reduced to their class.
+pub fn redacted(views: Vec<MountView>) -> Vec<MountView> {
+    views
+        .into_iter()
+        .map(|mut v| {
+            if v.kind != MountKind::Volume {
+                v.class = v
+                    .source
+                    .take()
+                    .map(|p| crate::guest_config::host_path_class(&p).to_string());
+                v.owner = None;
+                v.coverage = None;
+            }
+            v
+        })
+        .collect()
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -257,8 +281,8 @@ mod tests {
         assert_eq!(by_key("rootfs").kind, MountKind::Volume);
         let data = by_key("mp0");
         assert_eq!(
-            (data.kind, data.source.as_str(), data.target.as_str()),
-            (MountKind::HostPath, "/mnt/data", "/data")
+            (data.kind, data.source.as_deref(), data.target.as_str()),
+            (MountKind::HostPath, Some("/mnt/data"), "/data")
         );
         assert!(!data.coverage.as_ref().unwrap().allowed);
         assert!(by_key("mp1").coverage.as_ref().unwrap().allowed);
@@ -275,11 +299,30 @@ mod tests {
     }
 
     #[test]
+    fn non_admins_see_only_the_class_of_host_paths() {
+        let cfg = crate::pve_config::lxc_from_conf("t", CONF);
+        let (_, v) = view(&cfg, Some(&FakeHost));
+        let v = redacted(v);
+        let text = serde_json::to_string(&v).unwrap();
+        for path in ["/mnt/data", "/srv/plex", "/dev/dri", "/mnt/media"] {
+            assert!(!text.contains(path), "{path} in {text}");
+        }
+        let rootfs = v.iter().find(|m| m.key == "rootfs").unwrap();
+        assert_eq!(rootfs.source.as_deref(), Some("local-lvm:vm-115-disk-0"));
+        let dri = v.iter().find(|m| m.key == "lxc.mount.entry[0]").unwrap();
+        assert_eq!(dri.class.as_deref(), Some("sensitive"));
+        assert!(
+            v.iter()
+                .all(|m| m.owner.is_none() || m.kind == MountKind::Volume)
+        );
+    }
+
+    #[test]
     fn off_node_host_paths_are_listed_but_not_checked() {
         let cfg = crate::pve_config::lxc_from_conf("t", "unprivileged: 1\nmp0: /srv/a,mp=/a\n");
         let (privileged, v) = view(&cfg, None);
         assert!(!privileged);
-        assert_eq!(v[0].source, "/srv/a");
+        assert_eq!(v[0].source.as_deref(), Some("/srv/a"));
         assert!(v[0].coverage.is_none() && v[0].owner.is_none());
     }
 }

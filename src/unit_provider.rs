@@ -670,6 +670,14 @@ async fn wait_for_task(
     }
 }
 
+/// Wait for a restore task to finish OK.
+pub(crate) async fn wait_for_restore(endpoint: &str, node: &str, upid: &str) -> Result<()> {
+    let deadline = plugin_toolkit::time::Deadline::after(RESTORE_TASK_DEADLINE);
+    wait_for_task(endpoint, node, upid, deadline)
+        .await
+        .map(drop)
+}
+
 /// Resolve a completed vzdump task to the archive it produced by scanning its
 /// log for the `creating … archive '<path>'` line PVE emits. This turns the
 /// task UPID into a concrete restore locator (an absolute archive path the
@@ -874,6 +882,18 @@ impl ProxmoxUnitProvider {
         ctid: u64,
         storage: Option<&str>,
     ) -> Result<BackupRef> {
+        self.backup_lxc_mode(endpoint, ctid, storage, "snapshot")
+            .await
+    }
+
+    /// [`Self::backup_lxc`] with an explicit vzdump `mode`.
+    pub(crate) async fn backup_lxc_mode(
+        &self,
+        endpoint: &str,
+        ctid: u64,
+        storage: Option<&str>,
+        mode: &str,
+    ) -> Result<BackupRef> {
         let id = UnitId {
             manager: manager_for(endpoint),
             kind: KIND_LXC.to_string(),
@@ -882,6 +902,7 @@ impl ProxmoxUnitProvider {
         };
         let payload = BackupPayload {
             storage: storage.map(str::to_string),
+            mode: Some(mode.to_string()),
             ..Default::default()
         };
         match self
@@ -1245,7 +1266,13 @@ pub fn reaches() -> Vec<String> {
         .collect()
 }
 
-fn lifecycle(endpoint: &str, node: &str, vmid: u64, kind: GuestKind, action: &str) -> Result<()> {
+pub(crate) fn lifecycle(
+    endpoint: &str,
+    node: &str,
+    vmid: u64,
+    kind: GuestKind,
+    action: &str,
+) -> Result<()> {
     let action: crate::ProxmoxAction = action.parse().map_err(|_| {
         anyhow!("unknown lifecycle action '{action}' (expected start | stop | shutdown | reboot)")
     })?;
