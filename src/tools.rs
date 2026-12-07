@@ -60,6 +60,9 @@ async fn proxmox_create(args: ProxmoxCreateArgs, _ctx: &ToolCtx) -> Result<Proxm
     };
     endpoint_db::insert(&row)
         .map_err(|e| plugin_toolkit::runtime::map_insert_conflict(e, "proxmox", &row.name))?;
+    if let Some(roots) = &args.bind_roots {
+        audit_bind_roots(&row.name, Some(roots));
+    }
     if let Err(e) = endpoint_db::store_secrets(&row) {
         return Err(match endpoint_db::remove(&row.name) {
             Ok(_) => e,
@@ -68,7 +71,6 @@ async fn proxmox_create(args: ProxmoxCreateArgs, _ctx: &ToolCtx) -> Result<Proxm
             )),
         });
     }
-    audit_bind_roots(&row.name, args.bind_roots.as_ref());
     Ok(ProxmoxCreateOutput {
         endpoint: entry(&row),
     })
@@ -85,8 +87,11 @@ pub struct ProxmoxUpdateArgs {
     pub token_secret: Option<String>,
     #[arg(long)]
     pub insecure: Option<bool>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "clear_bind_roots")]
     pub bind_roots: Option<BindRoots>,
+    /// Unset `bind_roots`, so no host path is bound.
+    #[arg(long)]
+    pub clear_bind_roots: bool,
     /// Replace the reachable-path set. Repeatable: `--route kind=url` or a
     /// JSON object. Omit to leave routes unchanged.
     #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
@@ -110,6 +115,7 @@ async fn proxmox_update(args: ProxmoxUpdateArgs, _ctx: &ToolCtx) -> Result<Proxm
     plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
     let mut row = endpoint_db::get(&args.name)?
         .ok_or_else(|| plugin_toolkit::runtime::missing_row_error("proxmox", &args.name))?;
+    let before = row.clone();
     let mut applied = Vec::new();
     if let Some(v) = args.token_id {
         row.token_id = v;
@@ -123,8 +129,14 @@ async fn proxmox_update(args: ProxmoxUpdateArgs, _ctx: &ToolCtx) -> Result<Proxm
         row.insecure = v;
         applied.push("insecure".to_string());
     }
-    if let Some(v) = &args.bind_roots {
-        row.bind_roots = Some(v.to_string());
+    let bind_roots = match (&args.bind_roots, args.clear_bind_roots) {
+        (Some(_), true) => bail!("pass --bind-roots or --clear-bind-roots, not both"),
+        (Some(v), false) => Some(Some(v)),
+        (None, true) => Some(None),
+        (None, false) => None,
+    };
+    if let Some(v) = bind_roots {
+        row.bind_roots = v.map(BindRoots::to_string);
         applied.push("bind_roots".to_string());
     }
     if !args.routes.is_empty() {
@@ -138,27 +150,64 @@ async fn proxmox_update(args: ProxmoxUpdateArgs, _ctx: &ToolCtx) -> Result<Proxm
     if applied.is_empty() {
         bail!("no fields to update; pass at least one flag");
     }
-    if !endpoint_db::update(&row)? {
-        bail!("update reported no row change for `{}`", row.name);
-    }
-    endpoint_db::store_secrets(&row)?;
-    audit_bind_roots(&row.name, args.bind_roots.as_ref());
+    commit_update(
+        &row,
+        &before,
+        endpoint_db::update,
+        endpoint_db::store_secrets,
+        || {
+            if let Some(v) = bind_roots {
+                audit_bind_roots(&row.name, v);
+            }
+        },
+    )?;
     Ok(ProxmoxUpdateOutput {
         endpoint: entry(&row),
         applied,
     })
 }
 
-/// Core dispatch logs refusals only, so a widened bind scope is recorded here.
+/// Write `row`, audit once it is stored, then store its secrets; a secret
+/// failure puts `before` back.
+fn commit_update(
+    row: &ProxmoxEndpoint,
+    before: &ProxmoxEndpoint,
+    update: impl Fn(&ProxmoxEndpoint) -> Result<bool>,
+    store_secrets: impl Fn(&ProxmoxEndpoint) -> Result<()>,
+    audit: impl FnOnce(),
+) -> Result<()> {
+    if !update(row)? {
+        bail!("update reported no row change for `{}`", row.name);
+    }
+    audit();
+    if let Err(e) = store_secrets(row) {
+        return Err(match update(before) {
+            Ok(_) => e.context("endpoint restored to its previous config"),
+            Err(undo) => e.context(format!(
+                "restoring the previous config also failed: {undo:#}"
+            )),
+        });
+    }
+    Ok(())
+}
+
+/// Core dispatch logs refusals only, so a change of bind scope is recorded
+/// here. `None` is a clear.
 fn audit_bind_roots(endpoint: &str, roots: Option<&BindRoots>) {
-    if let Some(roots) = roots {
-        tracing::info!(
+    match roots {
+        Some(roots) => tracing::info!(
             target: "audit",
             provider = "proxmox",
             endpoint,
             bind_roots = %roots,
             "bind roots set"
-        );
+        ),
+        None => tracing::info!(
+            target: "audit",
+            provider = "proxmox",
+            endpoint,
+            "bind roots cleared"
+        ),
     }
 }
 
@@ -788,6 +837,69 @@ mod token_secret_tests {
         assert_eq!(
             args.bind_roots.map(|r| r.to_string()).as_deref(),
             Some("/srv/data,/mnt/media")
+        );
+    }
+
+    fn row(roots: Option<&str>) -> super::ProxmoxEndpoint {
+        super::ProxmoxEndpoint {
+            name: "pve".into(),
+            token_id: "orca@pve!t".into(),
+            token_secret: String::new(),
+            insecure: false,
+            bind_roots: roots.map(str::to_string),
+            routes: Default::default(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn update_audits_then_restores_the_row_when_secrets_fail() {
+        use std::sync::Mutex;
+        let writes = Mutex::new(Vec::new());
+        let audited = Mutex::new(false);
+        let (new, old) = (row(Some("/srv")), row(None));
+        let e = super::commit_update(
+            &new,
+            &old,
+            |r| {
+                writes.lock().unwrap().push(r.bind_roots.clone());
+                Ok(true)
+            },
+            |_| Err(anyhow::anyhow!("secret store down")),
+            || *audited.lock().unwrap() = true,
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("restored"), "{e:#}");
+        assert!(*audited.lock().unwrap());
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![Some("/srv".to_string()), None]
+        );
+    }
+
+    #[test]
+    fn clear_bind_roots_parses_and_conflicts_with_a_value() {
+        use plugin_toolkit::clap::{self, Args, FromArgMatches};
+        let cmd = || super::ProxmoxUpdateArgs::augment_args(clap::Command::new("x"));
+        let m = cmd()
+            .try_get_matches_from(["x", "--name", "pve", "--clear-bind-roots"])
+            .unwrap();
+        assert!(
+            super::ProxmoxUpdateArgs::from_arg_matches(&m)
+                .unwrap()
+                .clear_bind_roots
+        );
+        assert!(
+            cmd()
+                .try_get_matches_from([
+                    "x",
+                    "--name",
+                    "pve",
+                    "--clear-bind-roots",
+                    "--bind-roots",
+                    "/srv"
+                ])
+                .is_err()
         );
     }
 

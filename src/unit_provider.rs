@@ -1270,21 +1270,16 @@ const QEMU_AGENT_DEFAULT: &str = "enabled=1";
 type BindCheck<'a> = dyn Fn(&pve::AbsPath) -> Result<pve::BindSource, String> + 'a;
 
 /// The endpoint's bind roots and this host's view of `src`, which is the target
-/// node's only when the plugin runs on that node.
+/// node's only with `on_node`'s proof.
 fn bind_on_target_node(
     p: &ProvisionPayload,
+    on_node: &Result<(), String>,
     src: &pve::AbsPath,
 ) -> Result<pve::BindSource, String> {
+    on_node.clone()?;
     let row = crate::tools::endpoint_db::require(&p.endpoint)
         .map_err(|e| format!("read endpoint '{}' config: {e:#}", p.endpoint))?;
     let roots = crate::guest_mount::endpoint_bind_roots(&row)?;
-    let local = crate::diagnostics::local_node();
-    if local != p.node {
-        return Err(format!(
-            "bind source {src} can only be checked on node {}, and this host is {local}",
-            p.node
-        ));
-    }
     pve::check_bind_source(&pve::ResolvedBind::on_this_host(src)?, &roots)
 }
 
@@ -1470,7 +1465,9 @@ async fn provision(
     vmid: u64,
     cluster: Option<&str>,
 ) -> Result<Option<String>> {
-    let mut map = create_body(p, kind, vmid, &|src| bind_on_target_node(p, src))?;
+    let on_node =
+        crate::guest_mount::endpoint_is_this_node(&p.endpoint, &cfg.base_url, &p.node).await;
+    let mut map = create_body(p, kind, vmid, &|src| bind_on_target_node(p, &on_node, src))?;
     map.extend(create_labels(p, kind, vmid, cluster));
     let upid = match kind {
         GuestKind::Lxc => {

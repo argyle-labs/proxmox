@@ -2348,6 +2348,7 @@ const BIND_DENY: &[&str] = &[
     "/lib32",
     "/lib64",
     "/libx32",
+    "/mnt/orca-guest",
     "/mnt/pve",
     "/proc",
     "/root",
@@ -2446,16 +2447,39 @@ impl schemars::JsonSchema for BindRoots {
     }
 }
 
-/// A requested bind source and the real path it names on this host.
+/// First uid an unprivileged CT's root maps to on the host.
+const CT_UID_BASE: u32 = 100_000;
+
+/// Why a directory lets a guest or an unprivileged user swap what lies below
+/// it, if it does.
+fn guest_swappable(dir: &str, meta: &std::fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mode = meta.mode();
+    if meta.file_type().is_symlink() {
+        Some(format!("{dir} is a symlink"))
+    } else if mode & 0o002 != 0 {
+        Some(format!("{dir} is world-writable"))
+    } else if meta.uid() >= CT_UID_BASE {
+        Some(format!("{dir} is owned by container uid {}", meta.uid()))
+    } else if mode & 0o020 != 0 && meta.gid() >= CT_UID_BASE {
+        Some(format!("{dir} is writable by container gid {}", meta.gid()))
+    } else {
+        None
+    }
+}
+
+/// A requested bind source, the real path it names on this host, and any
+/// directory above that path a guest could swap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedBind {
     requested: AbsPath,
     real: AbsPath,
+    swappable: Option<String>,
 }
 
 impl ResolvedBind {
-    /// Resolve every symlink in `src` on this host; a source that does not
-    /// resolve is never bound.
+    /// Resolve every symlink in `src` on this host, then inspect each directory
+    /// above the result. A source that does not resolve is never bound.
     pub fn on_this_host(src: &AbsPath) -> Result<Self, String> {
         let real = std::fs::canonicalize(src.as_str())
             .map_err(|e| format!("bind source {src} does not resolve on this host: {e}"))?;
@@ -2464,10 +2488,24 @@ impl ResolvedBind {
             .ok_or_else(|| format!("bind source {src} resolves to a non-UTF-8 path"))?;
         let real = AbsPath::parse_str(real)
             .map_err(|why| format!("bind source {src} resolves to '{real}': {why}"))?;
+        let mut swappable = None;
+        for dir in std::path::Path::new(real.as_str()).ancestors().skip(1) {
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|e| format!("bind source {src}: stat {}: {e}", dir.display()))?;
+            if let Some(why) = guest_swappable(&dir.display().to_string(), &meta) {
+                swappable = Some(why);
+                break;
+            }
+        }
         Ok(Self {
             requested: src.clone(),
             real,
+            swappable,
         })
+    }
+
+    pub fn real(&self) -> &AbsPath {
+        &self.real
     }
 
     #[cfg(test)]
@@ -2475,7 +2513,14 @@ impl ResolvedBind {
         Self {
             requested: AbsPath::parse_str(requested).unwrap(),
             real: AbsPath::parse_str(real).unwrap(),
+            swappable: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_swappable(mut self, why: &str) -> Self {
+        self.swappable = Some(why.to_string());
+        self
     }
 }
 
@@ -2497,11 +2542,19 @@ impl BindSource {
     pub fn path(&self) -> &AbsPath {
         &self.0
     }
+    #[cfg(test)]
+    pub fn assumed(path: &str) -> Self {
+        Self(AbsPath::parse_str(path).unwrap())
+    }
 }
 
 /// The one check every host-path bind passes: neither the requested source
-/// nor what it resolves to is `/` or under a [`BIND_DENY`] root, and both sit
-/// under one of `roots`.
+/// nor what it resolves to is `/` or under a [`BIND_DENY`] root, both sit
+/// under one of `roots`, and no directory above the resolved path can be
+/// swapped by a guest. The result names the resolved path, so a symlink
+/// changed after the check is never followed. Run it on every apply.
+///
+/// Roots must not be guest-writable anywhere above a bind leaf.
 pub fn check_bind_source(bind: &ResolvedBind, roots: &BindRoots) -> Result<BindSource, String> {
     denied("bind source", &bind.requested)?;
     denied(
@@ -2518,7 +2571,13 @@ pub fn check_bind_source(bind: &ResolvedBind, roots: &BindRoots) -> Result<BindS
             ));
         }
     }
-    Ok(BindSource(bind.requested.clone()))
+    if let Some(why) = &bind.swappable {
+        return Err(format!(
+            "bind source {} is refused: {why}, so a guest could swap the path",
+            bind.requested
+        ));
+    }
+    Ok(BindSource(bind.real.clone()))
 }
 
 /// The live section of an `/etc/pve/lxc/<vmid>.conf` as a typed config.
@@ -2714,6 +2773,68 @@ pub fn cluster_put_body(captured: &Map<String, Value>) -> Result<Map<String, Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("pve-bind-{name}-{}", std::process::id()));
+        if d.exists() {
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_symlink_swapped_after_the_check_is_never_followed() {
+        let d = scratch("swap");
+        let (real, link) = (d.join("real"), d.join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link_str = link.to_str().unwrap();
+        let resolved = ResolvedBind::on_this_host(&AbsPath::parse_str(link_str).unwrap()).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/bin", &link).unwrap();
+        assert_eq!(resolved.real().as_str(), real.to_str().unwrap());
+        let roots = BindRoots::parse("/srv").unwrap();
+        let checked =
+            check_bind_source(&ResolvedBind::resolved_to("/srv/link", "/srv/real"), &roots)
+                .unwrap();
+        assert_eq!(checked.path().as_str(), "/srv/real");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_guest_swappable_directory_above_the_source_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("swappable");
+        let open = d.join("open");
+        std::fs::create_dir_all(open.join("leaf")).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let leaf = open.join("leaf");
+        let resolved =
+            ResolvedBind::on_this_host(&AbsPath::parse_str(leaf.to_str().unwrap()).unwrap())
+                .unwrap();
+        assert!(resolved.swappable.is_some());
+        let roots = BindRoots::parse("/srv").unwrap();
+        let e = check_bind_source(
+            &ResolvedBind::resolved_to("/srv/a", "/srv/a").with_swappable("/srv is world-writable"),
+            &roots,
+        )
+        .unwrap_err();
+        assert!(e.contains("could swap"), "{e}");
+        assert!(check_bind_source(&ResolvedBind::resolved_to("/srv/a", "/srv/a"), &roots).is_ok());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn orca_staging_is_never_a_caller_bind_source() {
+        let roots = BindRoots::parse("/srv").unwrap();
+        let p = "/mnt/orca-guest/110/media";
+        assert!(check_bind_source(&ResolvedBind::resolved_to(p, p), &roots).is_err());
+        assert!(BindRoots::parse("/mnt/orca-guest").is_err());
+    }
     use serde_json::json;
 
     const DIGEST: &str = "0123456789abcdef0123456789abcdef01234567";

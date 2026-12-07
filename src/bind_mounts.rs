@@ -31,6 +31,7 @@ use plugin_toolkit::prelude::*;
 use plugin_toolkit::mount_audit::MountKind;
 
 use crate::mount_scan::{RawMount, kind_of, parse_mountpoints};
+use crate::pve_config::{AbsPath, BindSource, PveStr, ResolvedBind, check_bind_source};
 
 const PROVIDER: &str = "proxmox";
 const PVE_LXC_DIR: &str = "/etc/pve/lxc";
@@ -370,21 +371,48 @@ fn io_err(op: &str, path: &Path, e: std::io::Error) -> anyhow::Error {
     }
 }
 
+fn nofollow() -> std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut o = std::fs::OpenOptions::new();
+    o.custom_flags(libc::O_NOFOLLOW);
+    o
+}
+
+/// `dir` as an existing real directory, created if absent; a symlink or any
+/// other file type in its place is refused rather than followed.
+fn ensure_dir(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("refusing to follow symlink {}", dir.display())
+        }
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => bail!("{} exists and is not a directory", dir.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(dir).map_err(|e| io_err("create", dir, e))
+        }
+        Err(e) => Err(io_err("stat", dir, e)),
+    }
+}
+
+/// Copy `src` to `dest` without following a symlink on either side: symlinks
+/// in `src` are recreated as symlinks, and a symlink at `dest` is refused.
 pub(crate) fn copy_tree(src: &Path, dest: &Path) -> Result<u64> {
     let meta = std::fs::symlink_metadata(src).map_err(|e| io_err("stat", src, e))?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
+    }
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(src).map_err(|e| io_err("readlink", src, e))?;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
-        }
-        if std::fs::symlink_metadata(dest).is_ok() {
-            std::fs::remove_file(dest).map_err(|e| io_err("replace", dest, e))?;
+        match std::fs::symlink_metadata(dest) {
+            Ok(m) if m.is_dir() => bail!("refusing to replace directory {}", dest.display()),
+            Ok(_) => std::fs::remove_file(dest).map_err(|e| io_err("replace", dest, e))?,
+            Err(_) => {}
         }
         std::os::unix::fs::symlink(&target, dest).map_err(|e| io_err("symlink", dest, e))?;
         return Ok(1);
     }
     if meta.is_dir() {
-        std::fs::create_dir_all(dest).map_err(|e| io_err("create", dest, e))?;
+        ensure_dir(dest)?;
         let mut n = 0;
         for entry in std::fs::read_dir(src).map_err(|e| io_err("list", src, e))? {
             let entry = entry.map_err(|e| io_err("list", src, e))?;
@@ -396,10 +424,19 @@ pub(crate) fn copy_tree(src: &Path, dest: &Path) -> Result<u64> {
         // Sockets, fifos and devices hold no state worth restoring.
         return Ok(0);
     }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
-    }
-    std::fs::copy(src, dest).map_err(|e| io_err("copy", src, e))?;
+    let mut from = nofollow()
+        .read(true)
+        .open(src)
+        .map_err(|e| io_err("open", src, e))?;
+    let mut to = nofollow()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dest)
+        .map_err(|e| io_err("open", dest, e))?;
+    std::io::copy(&mut from, &mut to).map_err(|e| io_err("copy", src, e))?;
+    to.set_permissions(meta.permissions())
+        .map_err(|e| io_err("chmod", dest, e))?;
     Ok(1)
 }
 
@@ -451,16 +488,23 @@ pub fn capture(tree: &dyn HostTree, plan: &GuestPlan, dir: &Path) -> Result<u64>
 
 /// Copy captured paths back to the host paths the current plan resolves them
 /// to. A path whose mount moved since the backup is restored to its new host
-/// location, since the plan is recomputed from the live config.
-pub fn restore(tree: &dyn HostTree, plan: &GuestPlan, dir: &Path) -> Result<u64> {
+/// location, since the plan is recomputed from the live config. `clear` turns
+/// each destination into the path written, or refuses it.
+pub fn restore(
+    tree: &dyn HostTree,
+    plan: &GuestPlan,
+    dir: &Path,
+    clear: &dyn Fn(&str) -> Result<BindSource, String>,
+) -> Result<u64> {
     let mut n = 0;
     for (key, path, host) in plan.host_captures() {
         let src = payload_path(dir, key, path);
         if std::fs::symlink_metadata(&src).is_err() {
             continue;
         }
+        let dest = clear(host).map_err(|e| anyhow!("CT {} {key} {path}: {e}", plan.vmid))?;
         n += tree
-            .restore(&src, Path::new(host))
+            .restore(&src, Path::new(dest.path().as_str()))
             .with_context(|| format!("CT {} {key} {path}", plan.vmid))?;
     }
     Ok(n)
@@ -476,24 +520,33 @@ pub fn kind_instances(plans: &[GuestPlan]) -> Vec<String> {
         .collect()
 }
 
+/// Clears a restore destination through the endpoint's bind roots, resolved on
+/// this host.
+pub fn restore_check(endpoint: &str) -> Result<impl Fn(&str) -> Result<BindSource, String>> {
+    let row = crate::tools::endpoint_db::require(endpoint)?;
+    let roots = crate::guest_mount::endpoint_bind_roots(&row).map_err(|e| anyhow!("{e}"))?;
+    Ok(move |host: &str| {
+        let p = AbsPath::parse_str(host).map_err(|why| format!("host path '{host}': {why}"))?;
+        check_bind_source(&ResolvedBind::on_this_host(&p)?, &roots)
+    })
+}
+
 /// The plan for `"<node>/<vmid>"`, which must be a container on this node: the
-/// bind sources are paths on the node that owns it.
-pub fn local_plan(instance: &str) -> Result<GuestPlan> {
+/// bind sources are paths on the node that owns it. Returns the endpoint that
+/// proves this host is that node.
+pub async fn local_plan(instance: &str) -> Result<(GuestPlan, String)> {
     let (node, vmid) = instance
         .split_once('/')
         .ok_or_else(|| anyhow!("lxc-bind: malformed instance '{instance}' (want <node>/<vmid>)"))?;
     let vmid: u64 = vmid
         .parse()
         .map_err(|_| anyhow!("lxc-bind: non-numeric vmid in '{instance}'"))?;
-    let local = crate::diagnostics::local_node();
-    if node != local {
-        bail!(
-            "lxc-bind: CT {vmid}'s bind sources live on node '{node}'; this plugin runs on '{local}'"
-        );
-    }
+    let endpoint = crate::guest_mount::endpoint_on_this_node(node)
+        .await
+        .map_err(|e| anyhow!("lxc-bind: CT {vmid}'s bind sources live on node '{node}': {e}"))?;
     let path = format!("{PVE_LXC_DIR}/{vmid}.conf");
     let conf = std::fs::read_to_string(&path).map_err(|e| anyhow!("lxc-bind: read {path}: {e}"))?;
-    Ok(plan_guest(node, vmid, &conf))
+    Ok((plan_guest(node, vmid, &conf), endpoint))
 }
 
 // ── diagnostic ──────────────────────────────────────────────────────────────
@@ -838,11 +891,37 @@ mp0: /srv/old,mp=/etc/zigbee2mqtt
         );
 
         std::fs::write(host.join("configuration.yaml"), "a: 2\n").unwrap();
-        assert_eq!(restore(&UnprivilegedTree, &plan, &payload).unwrap(), 2);
+        let as_is = |h: &str| Ok(BindSource::assumed(h));
+        assert_eq!(
+            restore(&UnprivilegedTree, &plan, &payload, &as_is).unwrap(),
+            2
+        );
+        let refuse = |_: &str| Err("no bind_roots".to_string());
+        let e = restore(&UnprivilegedTree, &plan, &payload, &refuse).unwrap_err();
+        assert!(e.to_string().contains("no bind_roots"), "{e}");
         assert_eq!(
             std::fs::read_to_string(host.join("configuration.yaml")).unwrap(),
             "a: 1\n"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copy_tree_never_writes_through_a_destination_symlink() {
+        let root = scratch("nofollow");
+        let (src, dest, outside) = (root.join("src"), root.join("dest"), root.join("outside"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(src.join("f"), "new").unwrap();
+        std::fs::write(src.join("sub/g"), "new").unwrap();
+        std::fs::write(outside.join("f"), "keep").unwrap();
+        std::os::unix::fs::symlink(outside.join("f"), dest.join("f")).unwrap();
+        assert!(copy_tree(&src.join("f"), &dest.join("f")).is_err());
+        assert_eq!(std::fs::read_to_string(outside.join("f")).unwrap(), "keep");
+        std::os::unix::fs::symlink(&outside, dest.join("sub")).unwrap();
+        assert!(copy_tree(&src.join("sub"), &dest.join("sub")).is_err());
+        assert!(!outside.join("g").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
