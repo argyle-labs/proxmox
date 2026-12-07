@@ -1,9 +1,10 @@
 use plugin_toolkit::prelude::*;
 
 use crate::Config;
+use crate::pve_config::BindRoots;
 use plugin_toolkit::api;
 
-#[endpoint_resource(plugin = "proxmox")]
+#[endpoint_resource(plugin = "proxmox", skip = "create,update")]
 pub struct ProxmoxEndpoint {
     pub name: String,
     pub token_id: String,
@@ -11,10 +12,165 @@ pub struct ProxmoxEndpoint {
     pub token_secret: String,
     pub insecure: bool,
     /// Host data roots (comma- or space-separated absolute paths) that guest
-    /// bind-mount sources must sit under. Unset: any path outside the fixed
-    /// system denylist.
+    /// bind-mount sources must sit under. Unset: no host path is bound.
     pub bind_roots: Option<String>,
     pub enabled: bool,
+}
+
+/// `bind_roots` arrives typed, so a blank or unsafe value is refused before it
+/// is stored.
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxmoxCreateArgs {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    pub token_id: String,
+    #[arg(long)]
+    pub token_secret: String,
+    #[arg(long)]
+    pub insecure: bool,
+    #[arg(long)]
+    pub bind_roots: Option<BindRoots>,
+    /// Reachable path(s), tried in order. Repeatable: `--route kind=url` or a
+    /// JSON object.
+    #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
+    #[serde(default)]
+    pub routes: Vec<route::Route>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxmoxCreateOutput {
+    pub endpoint: EndpointEntry,
+}
+
+/// [MUTATES STATE] Register a new proxmox endpoint.
+#[orca_tool(domain = "proxmox", verb = "create")]
+async fn proxmox_create(args: ProxmoxCreateArgs, _ctx: &ToolCtx) -> Result<ProxmoxCreateOutput> {
+    plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
+    let row = ProxmoxEndpoint {
+        name: args.name,
+        token_id: args.token_id,
+        token_secret: args.token_secret,
+        insecure: args.insecure,
+        bind_roots: args.bind_roots.as_ref().map(BindRoots::to_string),
+        routes: route::Routes::from(args.routes),
+        enabled: true,
+    };
+    endpoint_db::insert(&row)
+        .map_err(|e| plugin_toolkit::runtime::map_insert_conflict(e, "proxmox", &row.name))?;
+    if let Err(e) = endpoint_db::store_secrets(&row) {
+        return Err(match endpoint_db::remove(&row.name) {
+            Ok(_) => e,
+            Err(undo) => e.context(format!(
+                "removing the half-created row also failed: {undo:#}"
+            )),
+        });
+    }
+    audit_bind_roots(&row.name, args.bind_roots.as_ref());
+    Ok(ProxmoxCreateOutput {
+        endpoint: entry(&row),
+    })
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProxmoxUpdateArgs {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    pub token_id: Option<String>,
+    #[arg(long)]
+    pub token_secret: Option<String>,
+    #[arg(long)]
+    pub insecure: Option<bool>,
+    #[arg(long)]
+    pub bind_roots: Option<BindRoots>,
+    /// Replace the reachable-path set. Repeatable: `--route kind=url` or a
+    /// JSON object. Omit to leave routes unchanged.
+    #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
+    #[serde(default)]
+    pub routes: Vec<route::Route>,
+    #[arg(long)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxmoxUpdateOutput {
+    pub endpoint: EndpointEntry,
+    pub applied: Vec<String>,
+}
+
+/// [MUTATES STATE] Modify an existing proxmox endpoint. PATCH semantics — must
+/// already exist.
+#[orca_tool(domain = "proxmox", verb = "update")]
+async fn proxmox_update(args: ProxmoxUpdateArgs, _ctx: &ToolCtx) -> Result<ProxmoxUpdateOutput> {
+    plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
+    let mut row = endpoint_db::get(&args.name)?
+        .ok_or_else(|| plugin_toolkit::runtime::missing_row_error("proxmox", &args.name))?;
+    let mut applied = Vec::new();
+    if let Some(v) = args.token_id {
+        row.token_id = v;
+        applied.push("token_id".to_string());
+    }
+    if let Some(v) = args.token_secret {
+        row.token_secret = v;
+        applied.push("token_secret".to_string());
+    }
+    if let Some(v) = args.insecure {
+        row.insecure = v;
+        applied.push("insecure".to_string());
+    }
+    if let Some(v) = &args.bind_roots {
+        row.bind_roots = Some(v.to_string());
+        applied.push("bind_roots".to_string());
+    }
+    if !args.routes.is_empty() {
+        row.routes = route::Routes::from(args.routes);
+        applied.push("routes".to_string());
+    }
+    if let Some(v) = args.enabled {
+        row.enabled = v;
+        applied.push("enabled".to_string());
+    }
+    if applied.is_empty() {
+        bail!("no fields to update; pass at least one flag");
+    }
+    if !endpoint_db::update(&row)? {
+        bail!("update reported no row change for `{}`", row.name);
+    }
+    endpoint_db::store_secrets(&row)?;
+    audit_bind_roots(&row.name, args.bind_roots.as_ref());
+    Ok(ProxmoxUpdateOutput {
+        endpoint: entry(&row),
+        applied,
+    })
+}
+
+/// Core dispatch logs refusals only, so a widened bind scope is recorded here.
+fn audit_bind_roots(endpoint: &str, roots: Option<&BindRoots>) {
+    if let Some(roots) = roots {
+        tracing::info!(
+            target: "audit",
+            provider = "proxmox",
+            endpoint,
+            bind_roots = %roots,
+            "bind roots set"
+        );
+    }
+}
+
+fn entry(row: &ProxmoxEndpoint) -> EndpointEntry {
+    EndpointEntry {
+        name: row.name.clone(),
+        token_id: row.token_id.clone(),
+        insecure: row.insecure,
+        bind_roots: row.bind_roots.clone(),
+        routes: row.routes.clone(),
+        enabled: row.enabled,
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -606,6 +762,32 @@ mod token_secret_tests {
                 serde_json::json!("set"),
                 serde_json::json!("proxmox.pve.token_secret")
             )]
+        );
+    }
+
+    #[test]
+    fn update_refuses_blank_or_unsafe_bind_roots_before_storing() {
+        use plugin_toolkit::clap::{self, Args, FromArgMatches};
+        let parse = |v: &str| {
+            super::ProxmoxUpdateArgs::augment_args(clap::Command::new("x"))
+                .try_get_matches_from(["x", "--name", "pve", "--bind-roots", v])
+                .map_err(|e| e.to_string())
+                .and_then(|m| {
+                    super::ProxmoxUpdateArgs::from_arg_matches(&m).map_err(|e| e.to_string())
+                })
+        };
+        for bad in ["", " ", ",", " , ", "relative", "/srv,/etc", "/srv/../etc"] {
+            assert!(parse(bad).is_err(), "cli {bad:?}");
+            let json = serde_json::json!({ "name": "pve", "bindRoots": bad });
+            assert!(
+                serde_json::from_value::<super::ProxmoxUpdateArgs>(json).is_err(),
+                "json {bad:?}"
+            );
+        }
+        let args = parse("/srv/data, /mnt/media").unwrap();
+        assert_eq!(
+            args.bind_roots.map(|r| r.to_string()).as_deref(),
+            Some("/srv/data,/mnt/media")
         );
     }
 

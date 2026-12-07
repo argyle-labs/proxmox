@@ -2117,7 +2117,6 @@ pub enum Privileged {
     Parallel,
     Dev,
     Cicustom,
-    BindMount,
     FeatureKeyctl,
     FeatureMknod,
     FeatureMount,
@@ -2134,7 +2133,6 @@ impl Privileged {
             Self::Parallel => "parallel",
             Self::Dev => "dev",
             Self::Cicustom => "cicustom",
-            Self::BindMount => "bind-mount",
             Self::FeatureKeyctl => "feature-keyctl",
             Self::FeatureMknod => "feature-mknod",
             Self::FeatureMount => "feature-mount",
@@ -2249,12 +2247,10 @@ fn put_refusals(cfg: &GuestConfig, vmid: u64, opt_in: &[Privileged]) -> Vec<Stri
             for (key, m) in mounts.chain(c.mp.iter().map(|(i, m)| (format!("mp{i}"), m))) {
                 match &m.volume {
                     MountSource::Volume(v) => volumes.extend(foreign(key, v)),
-                    MountSource::Path(p) => {
-                        need(Privileged::BindMount, format!("{key} binds host path {p}"));
-                        if let Err(e) = check_bind_source(p, &[]) {
-                            volumes.push(format!("{key}: {e}"));
-                        }
-                    }
+                    MountSource::Path(p) => volumes.push(format!(
+                        "{key} binds host path {p}; host-path binds are set with \
+                         proxmox.guest.mount, which checks the endpoint's bind roots"
+                    )),
                 }
             }
             if let Some(f) = &c.features {
@@ -2340,39 +2336,189 @@ pub fn put_plan(cfg: &GuestConfig, vmid: u64, opt_in: &[Privileged]) -> Result<P
     Ok(plan)
 }
 
-/// Host paths never bound into a guest, at or below.
+/// Host paths never bound into a guest, at or below. Checked against both the
+/// requested source and the path it resolves to.
 const BIND_DENY: &[&str] = &[
-    "/etc",
-    "/root",
-    "/var/lib/pve-cluster",
-    "/dev",
-    "/proc",
-    "/sys",
+    "/bin",
     "/boot",
+    "/dev",
+    "/etc",
+    "/home",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/mnt/pve",
+    "/proc",
+    "/root",
     "/run",
+    "/sbin",
+    "/sys",
+    "/tmp",
     "/usr",
+    "/var/lib",
+    "/var/log",
+    "/var/run",
+    "/var/spool",
+    "/var/tmp",
 ];
 
 fn at_or_below(path: &str, root: &str) -> bool {
     path == root || path.strip_prefix(root).is_some_and(|r| r.starts_with('/'))
 }
 
-/// A bind-mount source is never `/` or under a [`BIND_DENY`] root, and when
-/// `allowed_roots` is set it must sit at or below one of them.
-pub fn check_bind_source(src: &AbsPath, allowed_roots: &[AbsPath]) -> Result<(), String> {
-    let p = src.as_str();
+fn denied(what: &str, p: &AbsPath) -> Result<(), String> {
+    let p = p.as_str();
     if p == "/" {
-        return Err("bind source '/' exposes the whole host".into());
+        return Err(format!("{what} '/' exposes the whole host"));
     }
-    if let Some(root) = BIND_DENY.iter().find(|r| at_or_below(p, r)) {
-        return Err(format!(
-            "bind source {p} is under {root}, which is never bound into a guest"
-        ));
+    match BIND_DENY.iter().find(|r| at_or_below(p, r)) {
+        Some(root) => Err(format!(
+            "{what} {p} is under {root}, which is never bound into a guest"
+        )),
+        None => Ok(()),
     }
-    if !allowed_roots.is_empty() && !allowed_roots.iter().any(|r| at_or_below(p, r.as_str())) {
-        return Err(format!("bind source {p} is outside the allowed data roots"));
+}
+
+/// The host data roots an endpoint lets guests bind: absolute paths outside
+/// [`BIND_DENY`], comma- or whitespace-separated, never empty. Without one no
+/// host path is bound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BindRoots(Vec<AbsPath>);
+
+impl BindRoots {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let roots = raw
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                let root =
+                    AbsPath::parse_str(r).map_err(|why| format!("bind root '{r}': {why}"))?;
+                denied("bind root", &root)?;
+                Ok(root)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if roots.is_empty() {
+            return Err("bind roots: at least one absolute host path is required".into());
+        }
+        Ok(Self(roots))
     }
-    Ok(())
+
+    fn contains(&self, p: &AbsPath) -> bool {
+        self.0.iter().any(|r| at_or_below(p.as_str(), r.as_str()))
+    }
+}
+
+impl std::str::FromStr for BindRoots {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for BindRoots {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        Self::parse(&s)
+    }
+}
+
+impl From<BindRoots> for String {
+    fn from(r: BindRoots) -> Self {
+        r.to_string()
+    }
+}
+
+impl fmt::Display for BindRoots {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let roots: Vec<&str> = self.0.iter().map(AbsPath::as_str).collect();
+        f.write_str(&roots.join(","))
+    }
+}
+
+impl schemars::JsonSchema for BindRoots {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "BindRoots".into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
+/// A requested bind source and the real path it names on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBind {
+    requested: AbsPath,
+    real: AbsPath,
+}
+
+impl ResolvedBind {
+    /// Resolve every symlink in `src` on this host; a source that does not
+    /// resolve is never bound.
+    pub fn on_this_host(src: &AbsPath) -> Result<Self, String> {
+        let real = std::fs::canonicalize(src.as_str())
+            .map_err(|e| format!("bind source {src} does not resolve on this host: {e}"))?;
+        let real = real
+            .to_str()
+            .ok_or_else(|| format!("bind source {src} resolves to a non-UTF-8 path"))?;
+        let real = AbsPath::parse_str(real)
+            .map_err(|why| format!("bind source {src} resolves to '{real}': {why}"))?;
+        Ok(Self {
+            requested: src.clone(),
+            real,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn resolved_to(requested: &str, real: &str) -> Self {
+        Self {
+            requested: AbsPath::parse_str(requested).unwrap(),
+            real: AbsPath::parse_str(real).unwrap(),
+        }
+    }
+}
+
+/// A host path cleared to bind into a guest. Only [`check_bind_source`] and
+/// [`BindSource::orca_staging`] make one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindSource(AbsPath);
+
+impl BindSource {
+    /// orca's own per-CT staging mount under `stage_dir`, which no caller names.
+    pub fn orca_staging(path: &str, stage_dir: &str) -> Result<Self, String> {
+        let p = AbsPath::parse_str(path).map_err(|why| format!("staging path '{path}': {why}"))?;
+        if !at_or_below(p.as_str(), stage_dir) || p.as_str() == stage_dir {
+            return Err(format!("staging path {p} is not under {stage_dir}"));
+        }
+        Ok(Self(p))
+    }
+
+    pub fn path(&self) -> &AbsPath {
+        &self.0
+    }
+}
+
+/// The one check every host-path bind passes: neither the requested source
+/// nor what it resolves to is `/` or under a [`BIND_DENY`] root, and both sit
+/// under one of `roots`.
+pub fn check_bind_source(bind: &ResolvedBind, roots: &BindRoots) -> Result<BindSource, String> {
+    denied("bind source", &bind.requested)?;
+    denied(
+        &format!("bind source {} resolves to", bind.requested),
+        &bind.real,
+    )?;
+    for (what, p) in [
+        ("bind source", &bind.requested),
+        ("resolved path", &bind.real),
+    ] {
+        if !roots.contains(p) {
+            return Err(format!(
+                "{what} {p} is outside the endpoint's bind roots ({roots})"
+            ));
+        }
+    }
+    Ok(BindSource(bind.requested.clone()))
 }
 
 /// The live section of an `/etc/pve/lxc/<vmid>.conf` as a typed config.

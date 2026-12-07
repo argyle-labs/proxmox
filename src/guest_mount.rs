@@ -34,8 +34,8 @@ use plugin_toolkit::storage::{GuestMountSpec, MountHealth, parse_option_string};
 use serde::Deserialize;
 
 use crate::pve_config::{
-    AbsPath, Digest, DiskKey, GuestPath, LxcConfig, MountPoint, MountSource, PveStr,
-    check_bind_source,
+    AbsPath, BindRoots, BindSource, Digest, DiskKey, GuestPath, LxcConfig, MountPoint, MountSource,
+    PveStr, ResolvedBind, check_bind_source,
 };
 use crate::{Config, GuestKind};
 
@@ -156,8 +156,9 @@ async fn apply_with<I: GuestMountIo>(
         Plan::Bind { src, ro } => {
             let source =
                 AbsPath::parse_str(src).map_err(|why| format!("bind source '{src}': {why}"))?;
-            check_bind_source(&source, &io.bind_roots().await?)?;
-            apply_bind(io, vmid, src, &spec.target, ro).await
+            let roots = io.bind_roots().await?;
+            let source = check_bind_source(&io.resolve_bind(&source)?, &roots)?;
+            apply_bind(io, vmid, &source, &spec.target, ro).await
         }
         Plan::Staged { ro } => apply_staged(io, vmid, spec, ro).await,
     }?;
@@ -326,7 +327,8 @@ async fn apply_staged<I: GuestMountIo>(
             health_label(stage.health)
         ));
     }
-    apply_bind(io, vmid, &host_path, &spec.target, ro).await
+    let source = BindSource::orca_staging(&host_path, HOST_STAGE_DIR)?;
+    apply_bind(io, vmid, &source, &spec.target, ro).await
 }
 
 fn health_label(h: MountHealth) -> String {
@@ -341,7 +343,7 @@ fn health_label(h: MountHealth) -> String {
 async fn apply_bind<I: GuestMountIo>(
     io: &I,
     vmid: u64,
-    src: &str,
+    src: &BindSource,
     target: &str,
     ro: bool,
 ) -> Result<String, String> {
@@ -361,7 +363,7 @@ async fn apply_bind<I: GuestMountIo>(
         Some((first, rest)) => {
             let current = first.effective();
             let set = match current {
-                Some(m) if mp_fields_match(m, src, target, ro) => None,
+                Some(m) if mp_fields_match(m, src.path().as_str(), target, ro) => None,
                 _ => Some(bind_value(current, src, target, ro)?),
             };
             (
@@ -631,9 +633,11 @@ pub(crate) trait GuestMountIo {
     async fn delete_placement(&self, id: &str) -> Result<(), String>;
     /// This orca host's system id, the `host` of placements it converges.
     async fn local_host(&self) -> Result<String, String>;
-    /// Host roots a bind source must sit under; empty means any root the fixed
-    /// denylist allows.
-    async fn bind_roots(&self) -> Result<Vec<AbsPath>, String>;
+    /// Host roots a bind source must sit under. Unset or invalid is an error,
+    /// so no host path is bound.
+    async fn bind_roots(&self) -> Result<BindRoots, String>;
+    /// `src` with every symlink resolved on the CT's node.
+    fn resolve_bind(&self, src: &AbsPath) -> Result<ResolvedBind, String>;
 }
 
 /// The columns of an orca `mounts` row guest mounts read or author.
@@ -1021,31 +1025,34 @@ impl GuestMountIo for PveIo {
         placement_db::local_host_id().map_err(|e| format!("read orca host id: {e:#}"))
     }
 
-    async fn bind_roots(&self) -> Result<Vec<AbsPath>, String> {
+    async fn bind_roots(&self) -> Result<BindRoots, String> {
         let row = crate::tools::endpoint_db::require(&self.endpoint)
             .map_err(|e| format!("read endpoint '{}' config: {e:#}", self.endpoint))?;
         endpoint_bind_roots(&row)
     }
+
+    /// [`PveIo::locate`] only picks an endpoint that sees the CT on this node,
+    /// so this host's filesystem is the node's.
+    fn resolve_bind(&self, src: &AbsPath) -> Result<ResolvedBind, String> {
+        ResolvedBind::on_this_host(src)
+    }
 }
 
-/// The endpoint's configured `bind_roots`, validated; an invalid entry fails
-/// the bind rather than widening it.
-fn endpoint_bind_roots(row: &crate::tools::ProxmoxEndpoint) -> Result<Vec<AbsPath>, String> {
-    parse_bind_roots(row.bind_roots.as_deref().unwrap_or(""))
-        .map_err(|e| format!("endpoint '{}' bind_roots: {e}", row.name))
-}
-
-/// Comma- or whitespace-separated absolute paths, each itself an allowed bind
-/// source.
-fn parse_bind_roots(raw: &str) -> Result<Vec<AbsPath>, String> {
-    raw.split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|r| !r.is_empty())
-        .map(|r| {
-            let root = AbsPath::parse_str(r).map_err(|why| format!("bind root '{r}': {why}"))?;
-            check_bind_source(&root, &[])?;
-            Ok(root)
-        })
-        .collect()
+/// The endpoint's `bind_roots`. Unset, or a stored value that no longer
+/// parses, refuses every host-path bind.
+pub(crate) fn endpoint_bind_roots(
+    row: &crate::tools::ProxmoxEndpoint,
+) -> Result<BindRoots, String> {
+    let name = &row.name;
+    match row.bind_roots.as_deref() {
+        None => Err(format!(
+            "endpoint '{name}' has no bind_roots, so no host path is bound; set them with \
+             `proxmox.update --name {name} --bind-roots <paths>`"
+        )),
+        Some(raw) => BindRoots::parse(raw).map_err(|e| {
+            format!("endpoint '{name}' bind_roots is invalid, so no host path is bound: {e}")
+        }),
+    }
 }
 
 /// orca core's `mounts` table over `db_op`, mirroring the row `storage.mount`
@@ -1251,16 +1258,14 @@ fn mp_fields_match(m: &MountPoint, src: &str, target: &str, ro: bool) -> bool {
 /// rendered through the typed mount point so no caller string is spliced in.
 fn bind_value(
     current: Option<&MountPoint>,
-    src: &str,
+    src: &BindSource,
     target: &str,
     ro: bool,
 ) -> Result<String, String> {
     let path = |what: &str, p: &str| {
         AbsPath::parse_str(p).map_err(|why| format!("{what} '{p}' is not a safe path: {why}"))
     };
-    let source_path = path("source", src)?;
-    check_bind_source(&source_path, &[])?;
-    let source = MountSource::Path(source_path);
+    let source = MountSource::Path(src.path().clone());
     let mut m = current
         .cloned()
         .unwrap_or_else(|| MountPoint::new(source.clone()));
@@ -1371,7 +1376,9 @@ mod tests {
         set_err: Option<String>,
         conf_err: Option<String>,
         calls: Mutex<Vec<String>>,
-        roots: Vec<AbsPath>,
+        roots: Option<BindRoots>,
+        /// Symlinks on the node: requested source to the path it resolves to.
+        links: Vec<(&'static str, &'static str)>,
     }
 
     impl Fake {
@@ -1382,7 +1389,8 @@ mod tests {
                 set_err: None,
                 conf_err: None,
                 calls: Mutex::new(Vec::new()),
-                roots: Vec::new(),
+                roots: Some(test_roots()),
+                links: Vec::new(),
             }
         }
 
@@ -1462,9 +1470,31 @@ mod tests {
             Ok("host-a".to_string())
         }
 
-        async fn bind_roots(&self) -> Result<Vec<AbsPath>, String> {
-            Ok(self.roots.clone())
+        async fn bind_roots(&self) -> Result<BindRoots, String> {
+            self.roots
+                .clone()
+                .ok_or_else(|| "no bind_roots".to_string())
         }
+
+        fn resolve_bind(&self, src: &AbsPath) -> Result<ResolvedBind, String> {
+            let requested = src.as_str();
+            let real = self
+                .links
+                .iter()
+                .find(|(link, _)| *link == requested)
+                .map_or(requested, |(_, real)| *real);
+            Ok(ResolvedBind::resolved_to(requested, real))
+        }
+    }
+
+    fn test_roots() -> BindRoots {
+        BindRoots::parse("/srv /mnt/media /s").unwrap()
+    }
+
+    /// `src` cleared against [`test_roots`], resolving to itself.
+    fn checked(src: &str) -> Result<BindSource, String> {
+        AbsPath::parse_str(src).map_err(|why| why.to_string())?;
+        check_bind_source(&ResolvedBind::resolved_to(src, src), &test_roots())
     }
 
     fn spec(fstype: &str, src: &str, target: &str, options: &str) -> GuestMountSpec {
@@ -1480,7 +1510,7 @@ mod tests {
     }
 
     fn bind(fake: &Fake, src: &str, target: &str, ro: bool) -> Result<String, String> {
-        rt().block_on(apply_bind(fake, 110, src, target, ro))
+        rt().block_on(apply_bind(fake, 110, &checked(src)?, target, ro))
     }
 
     fn placement(id: &str, name: &str, target: &str, guest: Option<&str>) -> Placement {
@@ -1592,29 +1622,86 @@ mod tests {
             false
         ));
         assert_eq!(
-            bind_value(Some(&mp("/old,mp=/t,backup=0")), "/s", "/t", true).unwrap(),
+            bind_value(
+                Some(&mp("/old,mp=/t,backup=0")),
+                &checked("/s").unwrap(),
+                "/t",
+                true
+            )
+            .unwrap(),
             "/s,mp=/t,backup=0,ro=1"
         );
     }
 
     #[test]
     fn bind_sources_never_reach_host_system_paths() {
+        let roots = BindRoots::parse("/srv /mnt/media /etcetera").unwrap();
+        let check = |src: &str| check_bind_source(&ResolvedBind::resolved_to(src, src), &roots);
         for src in [
             "/",
             "/etc",
             "/etc/pve",
             "/root/.ssh",
-            "/var/lib/pve-cluster",
             "/var/lib/pve-cluster/config.db",
             "/dev/sda",
+            "/bin",
+            "/sbin/init",
+            "/lib64",
+            "/libx32/x",
+            "/var/run/docker.sock",
+            "/var/log",
+            "/var/spool/cron",
+            "/var/tmp/x",
+            "/tmp",
+            "/home/scott",
+            "/mnt/pve/nfs",
         ] {
-            assert!(bind_value(None, src, "/mnt/a", false).is_err(), "{src}");
+            assert!(check(src).is_err(), "{src}");
         }
-        assert!(bind_value(None, "/etcetera", "/mnt/a", false).is_ok());
+        assert!(check("/etcetera").is_ok());
     }
 
     #[test]
-    fn configured_data_roots_bound_every_bind_source() {
+    fn symlinked_system_paths_are_refused_after_resolution() {
+        let mut fake = Fake::new(vec![ct_conf(&[], &[])]);
+        fake.links = vec![("/srv/tools", "/bin"), ("/srv/sock", "/var/run")];
+        for src in ["/srv/tools", "/srv/sock"] {
+            let s = spec("bind", src, "/mnt/a", "");
+            let e = rt()
+                .block_on(apply_with(&fake, 110, &s, classify(&s).unwrap()))
+                .unwrap_err();
+            assert!(e.contains("never bound into a guest"), "{src}: {e}");
+        }
+        fake.links = vec![("/srv/escape", "/opt/data")];
+        let s = spec("bind", "/srv/escape", "/mnt/a", "");
+        let e = rt()
+            .block_on(apply_with(&fake, 110, &s, classify(&s).unwrap()))
+            .unwrap_err();
+        assert!(e.contains("resolved path /opt/data is outside"), "{e}");
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn unresolvable_sources_are_refused() {
+        let e = ResolvedBind::on_this_host(&AbsPath::parse_str("/srv/orca-no-such-dir").unwrap())
+            .unwrap_err();
+        assert!(e.contains("does not resolve"), "{e}");
+    }
+
+    #[test]
+    fn unset_bind_roots_refuse_every_bind() {
+        let mut fake = Fake::new(vec![ct_conf(&[], &[])]);
+        fake.roots = None;
+        let s = spec("bind", "/srv/a", "/mnt/a", "");
+        assert!(
+            rt().block_on(apply_with(&fake, 110, &s, classify(&s).unwrap()))
+                .is_err()
+        );
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn endpoint_bind_roots_fail_closed() {
         let endpoint = |roots: Option<&str>| crate::tools::ProxmoxEndpoint {
             name: "pve".into(),
             token_id: "orca@pve!t".into(),
@@ -1624,25 +1711,25 @@ mod tests {
             routes: Default::default(),
             enabled: true,
         };
-        assert!(endpoint_bind_roots(&endpoint(None)).unwrap().is_empty());
-        let e = endpoint_bind_roots(&endpoint(Some("/srv/data,/etc"))).unwrap_err();
-        assert!(
-            e.contains("endpoint 'pve' bind_roots") && e.contains("/etc"),
-            "{e}"
-        );
+        let e = endpoint_bind_roots(&endpoint(None)).unwrap_err();
+        assert!(e.contains("has no bind_roots"), "{e}");
+        for stored in ["", " ", ",", "/srv/data,/etc", "relative"] {
+            let e = endpoint_bind_roots(&endpoint(Some(stored))).unwrap_err();
+            assert!(e.contains("bind_roots is invalid"), "{stored:?}: {e}");
+        }
         let roots = endpoint_bind_roots(&endpoint(Some("/srv/data, /mnt/media"))).unwrap();
         let mut fake = Fake::new(vec![ct_conf(&[], &[])]);
-        fake.roots = roots;
+        fake.roots = Some(roots);
         for src in ["/srv/elsewhere", "/srv/database", "/opt/x"] {
             let s = spec("bind", src, "/mnt/a", "");
             let plan = classify(&s).unwrap();
             let e = rt().block_on(apply_with(&fake, 110, &s, plan)).unwrap_err();
-            assert!(e.contains("outside the allowed data roots"), "{src}: {e}");
+            assert!(
+                e.contains("outside the endpoint's bind roots"),
+                "{src}: {e}"
+            );
         }
         assert!(fake.calls().is_empty());
-        assert!(parse_bind_roots("/etc").is_err());
-        assert!(parse_bind_roots("relative").is_err());
-        assert!(parse_bind_roots("").unwrap().is_empty());
     }
 
     #[test]
@@ -1657,7 +1744,9 @@ mod tests {
             ("/srv/$(id)", "/mnt/a"),
         ] {
             assert!(
-                bind_value(None, src, target, false).is_err(),
+                checked(src)
+                    .and_then(|s| bind_value(None, &s, target, false))
+                    .is_err(),
                 "{src} -> {target}"
             );
         }

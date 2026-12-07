@@ -347,10 +347,11 @@ impl LxcNet {
 }
 
 impl LxcMount {
-    fn typed(&self, index: usize) -> Result<pve::MountPoint> {
-        let volume: pve::MountSource = parsed(format!("mp{index}.volume"), &self.volume)?;
+    fn typed(&self, index: usize, bind: &BindCheck) -> Result<pve::MountPoint> {
+        let mut volume: pve::MountSource = parsed(format!("mp{index}.volume"), &self.volume)?;
         if let pve::MountSource::Path(p) = &volume {
-            pve::check_bind_source(p, &[]).map_err(|e| anyhow!("provision: mp{index}: {e}"))?;
+            let source = bind(p).map_err(|e| anyhow!("provision: mp{index}: {e}"))?;
+            volume = pve::MountSource::Path(source.path().clone());
         }
         let mut m = pve::MountPoint::new(volume);
         m.mp = Some(parsed(format!("mp{index}.mp"), &self.mp)?);
@@ -1265,10 +1266,33 @@ fn destroy(endpoint: &str, node: &str, kind: GuestKind, vmid: u64) -> Result<()>
 /// running VM, and without it the guest can't be exec'd into or fstrim its disks.
 const QEMU_AGENT_DEFAULT: &str = "enabled=1";
 
+/// Clears a host-path mount source through [`pve::check_bind_source`].
+type BindCheck<'a> = dyn Fn(&pve::AbsPath) -> Result<pve::BindSource, String> + 'a;
+
+/// The endpoint's bind roots and this host's view of `src`, which is the target
+/// node's only when the plugin runs on that node.
+fn bind_on_target_node(
+    p: &ProvisionPayload,
+    src: &pve::AbsPath,
+) -> Result<pve::BindSource, String> {
+    let row = crate::tools::endpoint_db::require(&p.endpoint)
+        .map_err(|e| format!("read endpoint '{}' config: {e:#}", p.endpoint))?;
+    let roots = crate::guest_mount::endpoint_bind_roots(&row)?;
+    let local = crate::diagnostics::local_node();
+    if local != p.node {
+        return Err(format!(
+            "bind source {src} can only be checked on node {}, and this host is {local}",
+            p.node
+        ));
+    }
+    pve::check_bind_source(&pve::ResolvedBind::on_this_host(src)?, &roots)
+}
+
 fn create_body(
     p: &ProvisionPayload,
     kind: GuestKind,
     vmid: u64,
+    bind: &BindCheck,
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
     let mut body = serde_json::Map::new();
     let mut put = |k: &str, v: serde_json::Value| {
@@ -1361,7 +1385,7 @@ fn create_body(
                 );
             }
             for (i, mount) in p.mounts.iter().enumerate() {
-                put(&format!("mp{i}"), json!(mount.typed(i)?.render()));
+                put(&format!("mp{i}"), json!(mount.typed(i, bind)?.render()));
             }
             if let Some(hookscript) = &p.hookscript {
                 put(
@@ -1446,7 +1470,7 @@ async fn provision(
     vmid: u64,
     cluster: Option<&str>,
 ) -> Result<Option<String>> {
-    let mut map = create_body(p, kind, vmid)?;
+    let mut map = create_body(p, kind, vmid, &|src| bind_on_target_node(p, src))?;
     map.extend(create_labels(p, kind, vmid, cluster));
     let upid = match kind {
         GuestKind::Lxc => {
@@ -2035,7 +2059,7 @@ mod tests {
     #[test]
     fn create_body_renders_docker_host_lxc_property_strings() {
         let p: ProvisionPayload = serde_json::from_str(DOCKER_HOST_LXC).unwrap();
-        let body = create_body(&p, GuestKind::Lxc, 120).unwrap();
+        let body = create_body(&p, GuestKind::Lxc, 120, &test_bind).unwrap();
         let pairs: std::collections::BTreeMap<String, String> =
             crate::backup::form_pairs(&body, &[]).into_iter().collect();
         let want = [
@@ -2061,6 +2085,24 @@ mod tests {
             assert_eq!(pairs.get(k).map(String::as_str), Some(v), "{k}");
         }
         assert_body_in_surface(CREATE_LXC_OP, &body);
+    }
+
+    fn test_bind(src: &pve::AbsPath) -> Result<pve::BindSource, String> {
+        let roots = pve::BindRoots::parse("/mnt/data /srv").unwrap();
+        pve::check_bind_source(
+            &pve::ResolvedBind::resolved_to(src.as_str(), src.as_str()),
+            &roots,
+        )
+    }
+
+    #[test]
+    fn create_body_refuses_host_binds_the_check_refuses() {
+        let p: ProvisionPayload = serde_json::from_str(DOCKER_HOST_LXC).unwrap();
+        let refuse = |_: &pve::AbsPath| -> Result<pve::BindSource, String> {
+            Err("endpoint 'e' has no bind_roots".into())
+        };
+        let e = create_body(&p, GuestKind::Lxc, 120, &refuse).unwrap_err();
+        assert!(format!("{e:#}").contains("no bind_roots"), "{e:#}");
     }
 
     #[test]
@@ -2093,7 +2135,7 @@ mod tests {
                 .insert(leaf.to_string(), bad.clone());
             let p: ProvisionPayload = serde_json::from_value(v).unwrap();
             assert!(
-                create_body(&p, GuestKind::Lxc, 120).is_err(),
+                create_body(&p, GuestKind::Lxc, 120, &test_bind).is_err(),
                 "{path}={bad}"
             );
         }
@@ -2101,7 +2143,7 @@ mod tests {
         vm["kind"] = json!("vm");
         vm["iso"] = json!("local:iso/x.iso,media=disk");
         let p: ProvisionPayload = serde_json::from_value(vm).unwrap();
-        assert!(create_body(&p, GuestKind::Qemu, 120).is_err());
+        assert!(create_body(&p, GuestKind::Qemu, 120, &test_bind).is_err());
     }
 
     fn assert_body_in_surface(op: &str, body: &serde_json::Map<String, serde_json::Value>) {
@@ -2202,7 +2244,7 @@ mod tests {
             r#"{"endpoint":"e","node":"n","kind":"lxc","ostemplate":"local:vztmpl/x.tar.zst"}"#,
         )
         .unwrap();
-        let body = create_body(&p, GuestKind::Lxc, 120).unwrap();
+        let body = create_body(&p, GuestKind::Lxc, 120, &test_bind).unwrap();
         let mut keys: Vec<&str> = body.keys().map(String::as_str).collect();
         keys.sort();
         assert_eq!(keys, ["ostemplate", "vmid"]);
@@ -2214,7 +2256,7 @@ mod tests {
             r#"{"endpoint":"e","node":"n","kind":"lxc","ostemplate":"t","rootfs_gb":8}"#,
         )
         .unwrap();
-        assert!(create_body(&p, GuestKind::Lxc, 120).is_err());
+        assert!(create_body(&p, GuestKind::Lxc, 120, &test_bind).is_err());
     }
 
     #[test]
@@ -2311,7 +2353,7 @@ mod tests {
             r#"{"endpoint":"lab","node":"pve1","kind":"vm","iso":"local:iso/debian.iso"}"#,
         )
         .unwrap();
-        let body = create_body(&p, GuestKind::Qemu, 120).unwrap();
+        let body = create_body(&p, GuestKind::Qemu, 120, &test_bind).unwrap();
         assert_eq!(body["agent"], json!("enabled=1"));
         assert_body_in_surface(CREATE_QEMU_OP, &body);
     }
@@ -2322,7 +2364,7 @@ mod tests {
             r#"{"endpoint":"lab","node":"pve1","kind":"lxc","ostemplate":"local:vztmpl/debian.tar.zst"}"#,
         )
         .unwrap();
-        let body = create_body(&p, GuestKind::Lxc, 121).unwrap();
+        let body = create_body(&p, GuestKind::Lxc, 121, &test_bind).unwrap();
         assert!(!body.contains_key("agent"));
     }
 }
