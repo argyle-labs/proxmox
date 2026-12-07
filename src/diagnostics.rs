@@ -302,6 +302,9 @@ fn shm_findings(endpoint: &str) -> anyhow::Result<Vec<Finding>> {
                 continue;
             }
         };
+        if let Some(why) = config.rejected.get("lxc") {
+            findings.push(finding_unreadable_lxc(endpoint, &node, vmid, &name, why));
+        }
         for trap in ct_traps(&config) {
             findings.push(finding_shm_trap(endpoint, &node, vmid, &name, &trap));
         }
@@ -314,7 +317,7 @@ fn ct_config(endpoint: &str, node: &str, vmid: u64) -> anyhow::Result<LxcConfig>
     let map = data
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("CT {vmid} config is not an object"))?;
-    Ok(LxcConfig::from_map(map))
+    Ok(LxcConfig::from_map_ctx(&format!("{endpoint}/{vmid}"), map))
 }
 
 fn ct_traps(config: &LxcConfig) -> Vec<crate::shm_trap::ShmTrap> {
@@ -352,6 +355,23 @@ fn conf_lines(config: &LxcConfig) -> String {
         out.push_str(&format!("{k}: {v}\n"));
     }
     out
+}
+
+/// A CT whose raw `lxc.*` entries failed validation: its shm traps cannot be
+/// checked, and the value may be an attempt to smuggle a config line.
+fn finding_unreadable_lxc(endpoint: &str, node: &str, vmid: u64, name: &str, why: &str) -> Finding {
+    Finding {
+        id: format!("lxc-raw-unreadable::{endpoint}::{node}::{vmid}"),
+        provider: PROVIDER.to_string(),
+        severity: Severity::Warn,
+        title: format!("CT {vmid} ('{name}') has raw lxc entries that failed validation"),
+        detail: format!(
+            "The raw lxc.* entries in CT {vmid} on node '{node}' ({endpoint}) failed validation \
+             ({why}), so orca ignores them: its shm traps are not checked and its memory is never \
+             repaired automatically. Inspect /etc/pve/lxc/{vmid}.conf by hand."
+        ),
+        repair: None,
+    }
 }
 
 fn finding_shm_trap(
@@ -403,6 +423,11 @@ fn raise_ct_memory(
 ) -> Result<String, String> {
     let config =
         ct_config(endpoint, node, vmid).map_err(|e| format!("GET CT {vmid} config: {e:#}"))?;
+    if let Some(why) = config.rejected.get("lxc").or(config.rejected.get("memory")) {
+        return Err(format!(
+            "CT {vmid} config failed validation ({why}); its shm traps cannot be measured, refusing to repair"
+        ));
+    }
     let traps = ct_traps(&config);
     if !traps
         .iter()

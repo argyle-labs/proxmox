@@ -33,7 +33,10 @@ use plugin_toolkit::serde_json::{self, Value};
 use plugin_toolkit::storage::{GuestMountSpec, MountHealth, parse_option_string};
 use serde::Deserialize;
 
-use crate::pve_config::{AbsPath, Digest, DiskKey, LxcConfig, MountPoint, MountSource, PveStr};
+use crate::pve_config::{
+    AbsPath, Digest, DiskKey, GuestPath, LxcConfig, MountPoint, MountSource, PveStr,
+    check_bind_source,
+};
 use crate::{Config, GuestKind};
 
 /// Invoke-name prefix for this domain's ops (`proxmox.__guest_mount.*`).
@@ -150,7 +153,12 @@ async fn apply_with<I: GuestMountIo>(
     plan: Plan<'_>,
 ) -> Result<String, String> {
     let msg = match plan {
-        Plan::Bind { src, ro } => apply_bind(io, vmid, src, &spec.target, ro).await,
+        Plan::Bind { src, ro } => {
+            let source =
+                AbsPath::parse_str(src).map_err(|why| format!("bind source '{src}': {why}"))?;
+            check_bind_source(&source, &io.bind_roots().await?)?;
+            apply_bind(io, vmid, src, &spec.target, ro).await
+        }
         Plan::Staged { ro } => apply_staged(io, vmid, spec, ro).await,
     }?;
     Ok(with_sweep(io, msg).await)
@@ -623,6 +631,9 @@ pub(crate) trait GuestMountIo {
     async fn delete_placement(&self, id: &str) -> Result<(), String>;
     /// This orca host's system id, the `host` of placements it converges.
     async fn local_host(&self) -> Result<String, String>;
+    /// Host roots a bind source must sit under; empty means any root the fixed
+    /// denylist allows.
+    async fn bind_roots(&self) -> Result<Vec<AbsPath>, String>;
 }
 
 /// The columns of an orca `mounts` row guest mounts read or author.
@@ -690,7 +701,7 @@ fn bind_source(m: &MountPoint) -> Option<&str> {
 }
 
 fn mount_target(m: &MountPoint) -> Option<&str> {
-    m.mp.as_ref().map(AbsPath::as_str)
+    m.mp.as_ref().map(GuestPath::as_str)
 }
 
 /// The parts of a CT's config guest mounts read.
@@ -1009,6 +1020,33 @@ impl GuestMountIo for PveIo {
     async fn local_host(&self) -> Result<String, String> {
         placement_db::local_host_id().map_err(|e| format!("read orca host id: {e:#}"))
     }
+
+    async fn bind_roots(&self) -> Result<Vec<AbsPath>, String> {
+        let name = bind_roots_setting(&self.endpoint)?;
+        let stored = plugin_toolkit::secrets::get(&name)
+            .map_err(|e| format!("read setting '{name}': {e:#}"))?;
+        parse_bind_roots(stored.as_ref().map_or("", |s| s.expose_secret().as_str()))
+    }
+}
+
+/// The per-endpoint list of host data roots bind sources must sit under.
+fn bind_roots_setting(endpoint: &str) -> Result<String, String> {
+    plugin_toolkit::secrets::scoped_name(PROVIDER, endpoint, "bind_roots")
+        .map(|r| r.to_string())
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Comma- or whitespace-separated absolute paths, each itself an allowed bind
+/// source.
+fn parse_bind_roots(raw: &str) -> Result<Vec<AbsPath>, String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let root = AbsPath::parse_str(r).map_err(|why| format!("bind root '{r}': {why}"))?;
+            check_bind_source(&root, &[])?;
+            Ok(root)
+        })
+        .collect()
 }
 
 /// orca core's `mounts` table over `db_op`, mirroring the row `storage.mount`
@@ -1221,12 +1259,16 @@ fn bind_value(
     let path = |what: &str, p: &str| {
         AbsPath::parse_str(p).map_err(|why| format!("{what} '{p}' is not a safe path: {why}"))
     };
-    let source = MountSource::Path(path("source", src)?);
+    let source_path = path("source", src)?;
+    check_bind_source(&source_path, &[])?;
+    let source = MountSource::Path(source_path);
     let mut m = current
         .cloned()
         .unwrap_or_else(|| MountPoint::new(source.clone()));
     m.volume = source;
-    m.mp = Some(path("target", target)?);
+    let target_path = path("target", target)?;
+    m.mp =
+        Some(GuestPath::parse_str(target_path.as_str()).map_err(|why| format!("target: {why}"))?);
     m.ro = ro.then_some(true);
     Ok(m.render())
 }
@@ -1330,6 +1372,7 @@ mod tests {
         set_err: Option<String>,
         conf_err: Option<String>,
         calls: Mutex<Vec<String>>,
+        roots: Vec<AbsPath>,
     }
 
     impl Fake {
@@ -1340,6 +1383,7 @@ mod tests {
                 set_err: None,
                 conf_err: None,
                 calls: Mutex::new(Vec::new()),
+                roots: Vec::new(),
             }
         }
 
@@ -1417,6 +1461,10 @@ mod tests {
 
         async fn local_host(&self) -> Result<String, String> {
             Ok("host-a".to_string())
+        }
+
+        async fn bind_roots(&self) -> Result<Vec<AbsPath>, String> {
+            Ok(self.roots.clone())
         }
     }
 
@@ -1548,6 +1596,39 @@ mod tests {
             bind_value(Some(&mp("/old,mp=/t,backup=0")), "/s", "/t", true).unwrap(),
             "/s,mp=/t,backup=0,ro=1"
         );
+    }
+
+    #[test]
+    fn bind_sources_never_reach_host_system_paths() {
+        for src in [
+            "/",
+            "/etc",
+            "/etc/pve",
+            "/root/.ssh",
+            "/var/lib/pve-cluster",
+            "/var/lib/pve-cluster/config.db",
+            "/dev/sda",
+        ] {
+            assert!(bind_value(None, src, "/mnt/a", false).is_err(), "{src}");
+        }
+        assert!(bind_value(None, "/etcetera", "/mnt/a", false).is_ok());
+    }
+
+    #[test]
+    fn configured_data_roots_bound_every_bind_source() {
+        let roots = parse_bind_roots("/srv/data, /mnt/media").unwrap();
+        let mut fake = Fake::new(vec![ct_conf(&[], &[])]);
+        fake.roots = roots;
+        for src in ["/srv/elsewhere", "/srv/database", "/opt/x"] {
+            let s = spec("bind", src, "/mnt/a", "");
+            let plan = classify(&s).unwrap();
+            let e = rt().block_on(apply_with(&fake, 110, &s, plan)).unwrap_err();
+            assert!(e.contains("outside the allowed data roots"), "{src}: {e}");
+        }
+        assert!(fake.calls().is_empty());
+        assert!(parse_bind_roots("/etc").is_err());
+        assert!(parse_bind_roots("relative").is_err());
+        assert!(parse_bind_roots("").unwrap().is_empty());
     }
 
     #[test]
@@ -1907,7 +1988,7 @@ mod tests {
             "//w/a mnt/a cifs 0 0",
             "//w/a ./mnt/a cifs 0 0",
             "//w/a /mnt/a/ cifs 0 0",
-            "  //w/a .//mnt/a cifs 0 0",
+            "//w/a .//mnt/a cifs 0 0",
         ] {
             assert!(ct_conf(&[], &[e]).has_raw_entry("/mnt/a"), "{e}");
         }

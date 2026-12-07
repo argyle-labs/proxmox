@@ -251,11 +251,9 @@ pub fn locate(path: &str, mounts: &[RawMount]) -> Location {
 }
 
 fn hostname_of(conf: &str) -> Option<String> {
-    conf.lines()
-        .take_while(|l| !l.trim_start().starts_with('['))
-        .find_map(|l| l.trim().strip_prefix("hostname:"))
-        .map(|v| v.trim().to_string())
-        .filter(|s| !s.is_empty())
+    crate::pve_config::lxc_from_conf("lxc.conf", conf)
+        .hostname
+        .map(|h| h.to_string())
 }
 
 /// Only the live config: `[snapshot]` and `[pve:pending]` sections follow it.

@@ -198,7 +198,7 @@ pub async fn fetch_guest_config(
         data: serde_json::Map<String, serde_json::Value>,
     }
     serde_json::from_str::<Envelope>(&body)
-        .map(|e| pve_config::GuestConfig::from_map(kind, &e.data))
+        .map(|e| pve_config::GuestConfig::from_map_ctx(kind, &format!("{node}/{vmid}"), &e.data))
         .map_err(|e| ProxmoxError::Malformed(format!("guest_config: typed parse: {e}")))
 }
 

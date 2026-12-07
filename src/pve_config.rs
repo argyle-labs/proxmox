@@ -7,10 +7,12 @@
 //! the typed form. One bad key never fails the whole config: unknown keys land
 //! in [`Extra`], known keys whose value fails validation land in `rejected`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -161,12 +163,46 @@ fn all_bytes(s: &str, ok: impl Fn(u8) -> bool) -> bool {
     s.bytes().all(ok)
 }
 
+/// Unicode general categories Cf (format: bidi overrides, zero-width joiners,
+/// soft hyphen, tag characters, …), Zl and Zp: invisible characters that make
+/// a value read differently from what it is.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
 validated_str!(
-    /// Free text: any printable characters, no control characters.
+    /// Free text: printable, no control or invisible characters, and no
+    /// leading or trailing whitespace.
     Text,
     |s| {
-        if s.len() > 8192 || s.chars().any(char::is_control) {
+        if s.len() > 8192 || s.chars().any(|c| c.is_control() || is_invisible(c)) {
             return Err("text must be printable and at most 8 KiB");
+        }
+        if s.trim() != s {
+            return Err("text has leading or trailing whitespace");
         }
         Ok(())
     }
@@ -176,12 +212,54 @@ validated_str!(
     /// The guest notes field; the only value allowed to span lines.
     Description,
     |s| {
-        if s.len() > 65536 || s.chars().any(|c| c.is_control() && c != '\n') {
+        let bad = |c: char| (c.is_control() && c != '\n') || is_invisible(c);
+        if s.len() > 65536 || s.chars().any(bad) {
             return Err("description must be printable lines");
         }
         Ok(())
     }
 );
+
+validated_str!(
+    /// `host` or an IANA zone name: `/`-separated `[A-Za-z0-9_+-]` parts.
+    Timezone,
+    |s| {
+        let ok = (1..=64).contains(&s.len())
+            && s.split('/').all(|p| {
+                !p.is_empty() && all_bytes(p, |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+            });
+        if !ok {
+            return Err("timezone must be `host` or an IANA zone name");
+        }
+        Ok(())
+    }
+);
+
+/// A credential-bearing config value. Validated like [`Text`]; `Debug` never
+/// prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(Text);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+impl PveStr for Secret {
+    fn parse_str(s: &str) -> Result<Self, Invalid> {
+        Text::parse_str(s).map(Self)
+    }
+    fn render(&self) -> String {
+        self.0.render()
+    }
+}
 
 validated_str!(
     /// SHA-1 or SHA-256 hex digest of the config.
@@ -256,6 +334,22 @@ validated_str!(
 );
 
 validated_str!(
+    /// A mount point inside a guest: an [`AbsPath`] whose components may also
+    /// hold inner spaces (`/var/lib/app/Application Support`). It is handed to
+    /// PVE as a property value and never reaches a host shell.
+    GuestPath,
+    |s| {
+        let ok = s.trim() == s
+            && s.split('/').all(|c| c.trim() == c)
+            && AbsPath::parse_str(&s.replace(' ', "_")).is_ok();
+        if !ok {
+            return Err("guest path must be absolute, without '.', '..', or special characters");
+        }
+        Ok(())
+    }
+);
+
+validated_str!(
     /// RFC 1123 host or domain name.
     DnsName,
     |s| {
@@ -307,7 +401,16 @@ validated_str!(
     }
 );
 
-json_via_str!(Text, Description, Digest, Mac, StorageId, DnsName);
+json_via_str!(
+    Text,
+    Description,
+    Timezone,
+    Secret,
+    Digest,
+    Mac,
+    StorageId,
+    DnsName
+);
 
 fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric()
@@ -697,7 +800,7 @@ impl PveStr for MountSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountPoint {
     pub volume: MountSource,
-    pub mp: Option<AbsPath>,
+    pub mp: Option<GuestPath>,
     pub size: Option<Size>,
     pub mountoptions: Option<MountOptions>,
     pub acl: Option<bool>,
@@ -745,7 +848,7 @@ impl PveStr for MountPoint {
         for (k, v) in split_props(s, Some("volume"), MOUNT_KEYS)? {
             match k {
                 "volume" => volume = Some(MountSource::parse_str(v)?),
-                "mp" => m.mp = Some(AbsPath::parse_str(v)?),
+                "mp" => m.mp = Some(GuestPath::parse_str(v)?),
                 "size" => m.size = Some(Size::parse_str(v)?),
                 "mountoptions" => m.mountoptions = Some(MountOptions::parse_str(v)?),
                 "acl" => m.acl = Some(prop_bool(v)?),
@@ -1331,45 +1434,86 @@ impl Extra {
         self.0.keys().map(String::as_str)
     }
 
-    fn absorb(&mut self, key: &str, value: &Value) {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Keep `key` if its name and value pass; otherwise the escaped key to
+    /// record as dropped.
+    fn absorb(&mut self, ctx: &str, key: &str, value: &Value) -> Result<(), String> {
         if !is_prop_key(key) {
-            log_once(&format!("{key:?}"), |k| {
+            let shown = format!("{key:?}");
+            log_limited(ctx, &shown, |k, n| {
                 tracing::debug!(
+                    ctx,
                     key = k,
-                    "proxmox guest config: dropped a key with an invalid name"
+                    refusals = n,
+                    "proxmox config: dropped a key with an invalid name"
                 )
             });
-            return;
+            return Err(shown);
         }
         match ExtraValue::from_json(value) {
             Ok(v) => {
-                log_once(key, |k| {
-                    tracing::debug!(key = k, "proxmox guest config: unknown key kept as extra")
+                log_limited(ctx, key, |k, n| {
+                    tracing::debug!(
+                        ctx,
+                        key = k,
+                        refusals = n,
+                        "proxmox config: unknown key kept as extra"
+                    )
                 });
                 self.0.insert(key.to_string(), v);
+                Ok(())
             }
-            Err(why) => log_once(key, |k| {
-                tracing::debug!(
-                    key = k,
-                    reason = why,
-                    "proxmox guest config: dropped unknown key"
-                )
-            }),
+            Err(why) => {
+                log_limited(ctx, key, |k, n| {
+                    tracing::debug!(
+                        ctx,
+                        key = k,
+                        reason = why,
+                        refusals = n,
+                        "proxmox config: dropped unknown key"
+                    )
+                });
+                Err(key.to_string())
+            }
         }
     }
 }
 
-/// Run `log` the first time `key` is seen in this process. Bounded so a hostile
-/// server inventing keys cannot grow the set without limit.
-fn log_once(key: &str, log: impl FnOnce(&str)) {
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// Every config value refused or dropped since start. Never rate-limited, so a
+/// flood of distinct keys shows up here even while log lines are deduplicated.
+pub static CONFIG_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+const LOG_WINDOW: Duration = Duration::from_secs(3600);
+const LOG_TABLE_MAX: usize = 4096;
+
+/// Count the event and run `log` unless the same `(ctx, key)` was logged within
+/// [`LOG_WINDOW`]. A full table is pruned of expired entries; if it is still
+/// full the line is logged anyway, so filling the table cannot silence it.
+fn log_limited(ctx: &str, key: &str, log: impl FnOnce(&str, u64)) {
+    let total = CONFIG_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+    static SEEN: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
     let mut seen = SEEN
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if seen.len() < 1024 && seen.insert(key.to_string()) {
-        log(key);
+    let now = Instant::now();
+    let id = (ctx.to_string(), key.to_string());
+    if seen
+        .get(&id)
+        .is_some_and(|at| now.duration_since(*at) < LOG_WINDOW)
+    {
+        return;
     }
+    if seen.len() >= LOG_TABLE_MAX {
+        seen.retain(|_, at| now.duration_since(*at) < LOG_WINDOW);
+    }
+    if seen.len() < LOG_TABLE_MAX {
+        seen.insert(id, now);
+    }
+    log(key, total);
 }
 
 /// `prefix<n>` with a canonical decimal `n < max`.
@@ -1401,10 +1545,18 @@ macro_rules! guest_config {
             pub extra: Extra,
             /// Known keys whose value failed validation; the value is dropped.
             pub rejected: BTreeMap<String, Invalid>,
+            /// Unknown keys that could not be kept in `extra` (bad name or a
+            /// value outside [`ExtraValue`]); names are escaped.
+            pub dropped: BTreeSet<String>,
         }
 
         impl $name {
             pub fn from_map(map: &Map<String, Value>) -> Self {
+                Self::from_map_ctx("", map)
+            }
+
+            /// `ctx` (a vmid, an endpoint) scopes the rate-limited logging.
+            pub fn from_map_ctx(ctx: &str, map: &Map<String, Value>) -> Self {
                 let mut out = Self::default();
                 for (key, value) in map {
                     if value.is_null() {
@@ -1413,7 +1565,7 @@ macro_rules! guest_config {
                     match key.as_str() {
                         $($key => match <$ty as PveValue>::from_json(value) {
                             Ok(v) => out.$field = Some(v),
-                            Err(why) => out.reject(key, why),
+                            Err(why) => out.reject(ctx, key, why),
                         },)*
                         _ => {
                             $(if let Some(i) = index_of(key, $ikey, $max) {
@@ -1421,22 +1573,30 @@ macro_rules! guest_config {
                                     Ok(v) => {
                                         out.$ifield.insert(i, v);
                                     }
-                                    Err(why) => out.reject(key, why),
+                                    Err(why) => out.reject(ctx, key, why),
                                 }
                                 continue;
                             })*
-                            out.extra.absorb(key, value);
+                            if let Err(name) = out.extra.absorb(ctx, key, value) {
+                                out.dropped.insert(name);
+                            }
                         }
                     }
                 }
                 out
             }
 
-            fn reject(&mut self, key: &str, why: Invalid) {
-                log_once(key, |k| {
-                    tracing::warn!(key = k, reason = why, "proxmox guest config: dropped a value that failed validation")
+            fn reject(&mut self, ctx: &str, key: &str, why: Invalid) {
+                log_limited(ctx, key, |k, n| {
+                    tracing::warn!(ctx, key = k, reason = why, refusals = n, "proxmox config: dropped a value that failed validation")
                 });
                 self.rejected.insert(key.to_string(), why);
+            }
+
+            /// Whether every key was typed and kept: nothing rejected, dropped
+            /// or parked in `extra`.
+            pub fn is_fully_typed(&self) -> bool {
+                self.rejected.is_empty() && self.dropped.is_empty() && self.extra.is_empty()
             }
 
             /// The PVE wire shape; `rejected` values are gone and not re-emitted.
@@ -1505,7 +1665,7 @@ guest_config!(
         "swap" => swap: u64,
         "tags" => tags: Text,
         "template" => template: bool,
-        "timezone" => timezone: Text,
+        "timezone" => timezone: Timezone,
         "tty" => tty: u64,
         "unprivileged" => unprivileged: bool,
     }
@@ -1535,10 +1695,10 @@ guest_config!(
         "bootdisk" => bootdisk: PropText,
         "cdrom" => cdrom: PropText,
         "cicustom" => cicustom: PropText,
-        "cipassword" => cipassword: Text,
+        "cipassword" => cipassword: Secret,
         "citype" => citype: CiType,
         "ciupgrade" => ciupgrade: bool,
-        "ciuser" => ciuser: Text,
+        "ciuser" => ciuser: Secret,
         "cores" => cores: u64,
         "cpu" => cpu: PropText,
         "cpulimit" => cpulimit: f64,
@@ -1582,7 +1742,7 @@ guest_config!(
         "snaptime" => snaptime: u64,
         "sockets" => sockets: u64,
         "spice_enhancements" => spice_enhancements: PropText,
-        "sshkeys" => sshkeys: Text,
+        "sshkeys" => sshkeys: Secret,
         "startdate" => startdate: Text,
         "startup" => startup: PropText,
         "tablet" => tablet: bool,
@@ -1727,9 +1887,13 @@ pub enum GuestConfig {
 
 impl GuestConfig {
     pub fn from_map(kind: GuestKind, map: &Map<String, Value>) -> Self {
+        Self::from_map_ctx(kind, "", map)
+    }
+
+    pub fn from_map_ctx(kind: GuestKind, ctx: &str, map: &Map<String, Value>) -> Self {
         match kind {
-            GuestKind::Lxc => Self::Lxc(Box::new(LxcConfig::from_map(map))),
-            GuestKind::Qemu => Self::Qemu(Box::new(QemuConfig::from_map(map))),
+            GuestKind::Lxc => Self::Lxc(Box::new(LxcConfig::from_map_ctx(ctx, map))),
+            GuestKind::Qemu => Self::Qemu(Box::new(QemuConfig::from_map_ctx(ctx, map))),
         }
     }
 
@@ -1737,10 +1901,45 @@ impl GuestConfig {
     pub fn fetch(kind: GuestKind, endpoint: &str, node: &str, vmid: u64) -> anyhow::Result<Self> {
         let op = crate::backup::config_op(kind, "get");
         let args = serde_json::json!({ "node": node, "vmid": vmid });
-        Ok(match kind {
-            GuestKind::Lxc => Self::Lxc(Box::new(plugin_toolkit::api::call(op, endpoint, args)?)),
-            GuestKind::Qemu => Self::Qemu(Box::new(plugin_toolkit::api::call(op, endpoint, args)?)),
-        })
+        let ctx = format!("{endpoint}/{vmid}");
+        let map = match plugin_toolkit::api::call::<Value>(op, endpoint, args)? {
+            Value::Object(map) => map,
+            Value::Null => Map::new(),
+            _ => {
+                tracing::warn!(
+                    ctx,
+                    "proxmox config: reply is not an object; treated as empty"
+                );
+                Map::new()
+            }
+        };
+        Ok(Self::from_map_ctx(kind, &ctx, &map))
+    }
+
+    /// Whether every key was typed and kept.
+    pub fn is_fully_typed(&self) -> bool {
+        match self {
+            Self::Lxc(c) => c.is_fully_typed(),
+            Self::Qemu(c) => c.is_fully_typed(),
+        }
+    }
+
+    pub fn extra(&self) -> &Extra {
+        match self {
+            Self::Lxc(c) => &c.extra,
+            Self::Qemu(c) => &c.extra,
+        }
+    }
+
+    /// Unknown keys that could not be kept, escaped.
+    pub fn dropped(&self) -> Vec<&str> {
+        match self {
+            Self::Lxc(c) => &c.dropped,
+            Self::Qemu(c) => &c.dropped,
+        }
+        .iter()
+        .map(String::as_str)
+        .collect()
     }
 
     pub fn kind(&self) -> GuestKind {
@@ -1900,61 +2099,470 @@ pub fn without_mac(value: &str) -> Option<String> {
     Some(n.render())
 }
 
-/// A flat PVE PUT body from a captured object of options (cluster options and
-/// the like) whose schema this plugin does not model. Keys must be property
-/// keys; strings must be [`Text`]; a nested object of scalars is rendered as a
-/// property string of [`Token`] values; arrays and deeper nesting are refused.
-pub fn validated_body(
-    obj: &Map<String, Value>,
-    skip: &[&str],
-) -> Result<Map<String, Value>, String> {
-    let scalar = |v: &Value| -> Result<Option<String>, Invalid> {
-        Ok(match v {
-            Value::Null => None,
-            Value::Bool(b) => Some(render_bool(*b)),
-            Value::Number(n) => Some(n.to_string()),
-            Value::String(s) => Some(Token::parse_str(s)?.render()),
-            _ => return Err("nested value"),
-        })
+// ── Writing captured config back ───────────────────────────────────────────
+
+/// PUT parameters that act instead of set (`delete=unused0` destroys a disk).
+/// Never sent from captured data.
+pub const CONTROL_KEYS: &[&str] = &["delete", "force", "revert", "skiplock", "background_delay"];
+
+/// Settings that reach outside the guest. A PUT of captured config refuses each
+/// one unless the caller lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Privileged {
+    Hookscript,
+    Args,
+    Hostpci,
+    Usb,
+    Serial,
+    Parallel,
+    Dev,
+    Cicustom,
+    BindMount,
+    FeatureKeyctl,
+    FeatureMknod,
+    FeatureMount,
+}
+
+impl Privileged {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hookscript => "hookscript",
+            Self::Args => "args",
+            Self::Hostpci => "hostpci",
+            Self::Usb => "usb",
+            Self::Serial => "serial",
+            Self::Parallel => "parallel",
+            Self::Dev => "dev",
+            Self::Cicustom => "cicustom",
+            Self::BindMount => "bind-mount",
+            Self::FeatureKeyctl => "feature-keyctl",
+            Self::FeatureMknod => "feature-mknod",
+            Self::FeatureMount => "feature-mount",
+        }
+    }
+}
+
+/// How a captured key is treated when written to a guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyClass {
+    Control,
+    /// Per-instance or runtime state: left out, with why.
+    Omit(&'static str),
+    /// PVE returns it masked; writing it back would set the mask as the value.
+    ResetRequired,
+    Privileged(Privileged),
+    Plain,
+}
+
+pub fn classify_key(key: &str) -> KeyClass {
+    let indexed = |p: &str| index_of(key, p, u16::MAX).is_some();
+    match key {
+        k if CONTROL_KEYS.contains(&k) => KeyClass::Control,
+        "digest" | "meta" | "lock" => KeyClass::Omit("per-write state"),
+        "parent" | "snaptime" | "vmstate" => KeyClass::Omit("snapshot state"),
+        "runningcpu" | "runningmachine" | "running-nets-host-mtu" => {
+            KeyClass::Omit("runtime state")
+        }
+        "lxc" => KeyClass::Omit("raw lxc keys cannot be written through the API"),
+        "cipassword" => KeyClass::ResetRequired,
+        "hookscript" => KeyClass::Privileged(Privileged::Hookscript),
+        "args" => KeyClass::Privileged(Privileged::Args),
+        "cicustom" => KeyClass::Privileged(Privileged::Cicustom),
+        _ if indexed("unused") => KeyClass::Omit("detached volume"),
+        _ if indexed("hostpci") => KeyClass::Privileged(Privileged::Hostpci),
+        _ if indexed("usb") => KeyClass::Privileged(Privileged::Usb),
+        _ if indexed("serial") => KeyClass::Privileged(Privileged::Serial),
+        _ if indexed("parallel") => KeyClass::Privileged(Privileged::Parallel),
+        _ if indexed("dev") => KeyClass::Privileged(Privileged::Dev),
+        _ => KeyClass::Plain,
+    }
+}
+
+/// Whether `vol` belongs to guest `vmid`: its volume is `vm-`, `base-` or
+/// `subvol-<vmid>-…`, either bare or under a `<vmid>/` or linked-clone
+/// `base-…/` directory.
+pub fn owned_by(vol: &VolumeId, vmid: u64) -> bool {
+    let own = |name: &str| {
+        ["vm", "base", "subvol"]
+            .iter()
+            .any(|p| name.starts_with(&format!("{p}-{vmid}-")))
     };
-    let mut out = Map::new();
-    for (k, v) in obj {
-        if skip.contains(&k.as_str()) || v.is_null() {
-            continue;
+    match vol.volname.split('/').collect::<Vec<_>>().as_slice() {
+        [name] => own(name),
+        [dir, name] => own(name) && (*dir == vmid.to_string() || dir.starts_with("base-")),
+        _ => false,
+    }
+}
+
+/// An ISO attached as a CD-ROM: shared content, not a guest-owned volume.
+fn is_shared_iso(d: &Drive) -> bool {
+    d.media == Some(Media::Cdrom)
+        && matches!(&d.file, DriveSource::Volume(v) if v.volname.starts_with("iso/"))
+}
+
+/// What a PUT of captured config sends, and what it leaves for the operator.
+#[derive(Debug, Default, PartialEq)]
+pub struct PutPlan {
+    pub body: Map<String, Value>,
+    /// Keys left out on purpose, with why.
+    pub omitted: Vec<(String, &'static str)>,
+    /// Credentials PVE returns masked; they must be set again by hand.
+    pub reset_required: Vec<String>,
+}
+
+/// Every refusal of `cfg` as a write to guest `vmid`, collected so the
+/// operator sees all of them at once.
+fn put_refusals(cfg: &GuestConfig, vmid: u64, opt_in: &[Privileged]) -> Vec<String> {
+    let mut out = Vec::new();
+    let rejected = cfg.rejected_keys();
+    if !rejected.is_empty() {
+        out.push(format!("keys failed validation: {}", rejected.join(", ")));
+    }
+    let dropped = cfg.dropped();
+    if !dropped.is_empty() {
+        out.push(format!(
+            "unknown keys could not be kept: {}",
+            dropped.join(", ")
+        ));
+    }
+    let extra: Vec<&str> = cfg.extra().keys().collect();
+    if !extra.is_empty() {
+        out.push(format!(
+            "unknown keys are never written: {}",
+            extra.join(", ")
+        ));
+    }
+    let mut missing = Vec::new();
+    let mut need = |p: Privileged, what: String| {
+        if !opt_in.contains(&p) {
+            missing.push(format!("{what} needs the '{}' opt-in", p.as_str()));
         }
-        if !is_prop_key(k) {
-            return Err(format!("refusing key {k:?}: not a property key"));
-        }
-        let value = match v {
-            Value::Bool(b) => Value::from(u8::from(*b)),
-            Value::Number(_) => v.clone(),
-            Value::String(s) => Value::String(
-                Text::parse_str(s)
-                    .map_err(|why| format!("refusing '{k}': {why}"))?
-                    .render(),
-            ),
-            Value::Object(inner) => {
-                let mut parts = Vec::new();
-                for (ik, iv) in inner {
-                    if !is_prop_key(ik) {
-                        return Err(format!(
-                            "refusing '{k}': inner key {ik:?} is not a property key"
-                        ));
-                    }
-                    if let Some(s) =
-                        scalar(iv).map_err(|why| format!("refusing '{k}.{ik}': {why}"))?
-                    {
-                        parts.push(format!("{ik}={s}"));
+    };
+    let foreign = |key: String, vol: &VolumeId| {
+        (!owned_by(vol, vmid))
+            .then(|| format!("{key} volume {vol} does not belong to guest {vmid}"))
+    };
+    let mut volumes = Vec::new();
+    match cfg {
+        GuestConfig::Lxc(c) => {
+            let mounts = c.rootfs.iter().map(|m| ("rootfs".to_string(), m));
+            for (key, m) in mounts.chain(c.mp.iter().map(|(i, m)| (format!("mp{i}"), m))) {
+                match &m.volume {
+                    MountSource::Volume(v) => volumes.extend(foreign(key, v)),
+                    MountSource::Path(p) => {
+                        need(Privileged::BindMount, format!("{key} binds host path {p}"));
+                        if let Err(e) = check_bind_source(p, &[]) {
+                            volumes.push(format!("{key}: {e}"));
+                        }
                     }
                 }
-                parts.sort();
-                Value::String(parts.join(","))
             }
-            _ => return Err(format!("refusing '{k}': arrays are not a PUT value")),
-        };
-        out.insert(k.clone(), value);
+            if let Some(f) = &c.features {
+                if f.keyctl == Some(true) {
+                    need(Privileged::FeatureKeyctl, "features keyctl=1".into());
+                }
+                if f.mknod == Some(true) {
+                    need(Privileged::FeatureMknod, "features mknod=1".into());
+                }
+                if f.mount.is_some() {
+                    need(Privileged::FeatureMount, "features mount=".into());
+                }
+            }
+        }
+        GuestConfig::Qemu(c) => {
+            let drives = [
+                ("scsi", &c.scsi),
+                ("virtio", &c.virtio),
+                ("sata", &c.sata),
+                ("ide", &c.ide),
+            ];
+            for (prefix, map) in drives {
+                for (i, d) in map {
+                    let key = format!("{prefix}{i}");
+                    match &d.file {
+                        DriveSource::Volume(v) if !is_shared_iso(d) => {
+                            volumes.extend(foreign(key, v))
+                        }
+                        DriveSource::Path(p) => {
+                            volumes.push(format!("{key} passes through host device {p}"))
+                        }
+                        DriveSource::HostCdrom => {
+                            volumes.push(format!("{key} passes through the host CD-ROM"))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (key, v) in [("efidisk0", &c.efidisk0), ("tpmstate0", &c.tpmstate0)] {
+                let first = v
+                    .as_ref()
+                    .and_then(|p| p.0.split(',').next().map(str::to_string));
+                if let Some(first) = first {
+                    match VolumeId::parse_str(first.strip_prefix("file=").unwrap_or(&first)) {
+                        Ok(vol) => volumes.extend(foreign(key.to_string(), &vol)),
+                        Err(why) => volumes.push(format!("{key}: {why}")),
+                    }
+                }
+            }
+        }
     }
-    Ok(out)
+    for (key, _) in cfg.to_map() {
+        match classify_key(&key) {
+            KeyClass::Control => volumes.push(format!("'{key}' is a PUT control parameter")),
+            KeyClass::Privileged(p) => need(p, format!("'{key}'")),
+            _ => {}
+        }
+    }
+    out.extend(missing);
+    out.extend(volumes);
+    out
+}
+
+/// The PUT body for writing captured `cfg` to guest `vmid`. Fails closed on
+/// anything not fully typed, any control parameter, a privileged key not in
+/// `opt_in`, or a volume another guest owns.
+pub fn put_plan(cfg: &GuestConfig, vmid: u64, opt_in: &[Privileged]) -> Result<PutPlan, String> {
+    let refusals = put_refusals(cfg, vmid, opt_in);
+    if !refusals.is_empty() {
+        return Err(refusals.join("; "));
+    }
+    let mut plan = PutPlan::default();
+    for (key, value) in cfg.to_map() {
+        match classify_key(&key) {
+            KeyClass::Omit(why) => plan.omitted.push((key, why)),
+            KeyClass::ResetRequired => plan.reset_required.push(key),
+            KeyClass::Control => unreachable!("refused above"),
+            KeyClass::Privileged(_) | KeyClass::Plain => {
+                plan.body.insert(key, value);
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Host paths never bound into a guest, at or below.
+const BIND_DENY: &[&str] = &[
+    "/etc",
+    "/root",
+    "/var/lib/pve-cluster",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/boot",
+    "/run",
+    "/usr",
+];
+
+fn at_or_below(path: &str, root: &str) -> bool {
+    path == root || path.strip_prefix(root).is_some_and(|r| r.starts_with('/'))
+}
+
+/// A bind-mount source is never `/` or under a [`BIND_DENY`] root, and when
+/// `allowed_roots` is set it must sit at or below one of them.
+pub fn check_bind_source(src: &AbsPath, allowed_roots: &[AbsPath]) -> Result<(), String> {
+    let p = src.as_str();
+    if p == "/" {
+        return Err("bind source '/' exposes the whole host".into());
+    }
+    if let Some(root) = BIND_DENY.iter().find(|r| at_or_below(p, r)) {
+        return Err(format!(
+            "bind source {p} is under {root}, which is never bound into a guest"
+        ));
+    }
+    if !allowed_roots.is_empty() && !allowed_roots.iter().any(|r| at_or_below(p, r.as_str())) {
+        return Err(format!("bind source {p} is outside the allowed data roots"));
+    }
+    Ok(())
+}
+
+/// The live section of an `/etc/pve/lxc/<vmid>.conf` as a typed config.
+/// `lxc.*` lines become raw pairs; `#` notes, blank lines and everything from
+/// the first `[section]` on are skipped.
+pub fn lxc_from_conf(ctx: &str, conf: &str) -> LxcConfig {
+    let mut map = Map::new();
+    let mut raw = Vec::new();
+    for line in conf
+        .lines()
+        .take_while(|l| !l.trim_start().starts_with('['))
+    {
+        let line = line.trim_end();
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim_start();
+        if key.starts_with("lxc.") {
+            raw.push(Value::from(vec![key.to_string(), value.to_string()]));
+        } else {
+            map.insert(key.to_string(), Value::String(value.to_string()));
+        }
+    }
+    if !raw.is_empty() {
+        map.insert("lxc".into(), Value::Array(raw));
+    }
+    LxcConfig::from_map_ctx(ctx, &map)
+}
+
+// ── /cluster/options ───────────────────────────────────────────────────────
+
+fn num_value(s: &str) -> Result<(), Invalid> {
+    parse_digits::<u64>(s).map(|_| ())
+}
+
+fn flag_value(s: &str) -> Result<(), Invalid> {
+    prop_bool(s).map(|_| ())
+}
+
+fn token_value(s: &str) -> Result<(), Invalid> {
+    Token::parse_str(s).map(|_| ())
+}
+
+/// A `;`-separated list of [`Token`]s.
+fn list_value(s: &str) -> Result<(), Invalid> {
+    s.split(';').try_for_each(token_value)
+}
+
+macro_rules! cluster_prop {
+    ($(#[$m:meta])* $name:ident { $($k:literal : $check:ident),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Default, PartialEq, Eq)]
+        pub struct $name(BTreeMap<&'static str, String>);
+
+        impl $name {
+            const KEYS: &'static [&'static str] = &[$($k),+];
+
+            fn check(key: &str, v: &str) -> Result<(), Invalid> {
+                match key {
+                    $($k => $check(v),)+
+                    _ => Err("property key not allowed"),
+                }
+            }
+
+            fn insert(&mut self, key: &str, v: &str) -> Result<(), Invalid> {
+                let key = *Self::KEYS.iter().find(|a| **a == key).ok_or("property key not allowed")?;
+                Self::check(key, v)?;
+                if self.0.insert(key, v.to_string()).is_some() {
+                    return Err("duplicate property key");
+                }
+                Ok(())
+            }
+        }
+
+        impl PveStr for $name {
+            fn parse_str(s: &str) -> Result<Self, Invalid> {
+                let mut out = Self::default();
+                for (k, v) in split_props(s, None, Self::KEYS)? {
+                    out.insert(k, v)?;
+                }
+                Ok(out)
+            }
+            fn render(&self) -> String {
+                self.0.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")
+            }
+        }
+
+        impl PveValue for $name {
+            /// PVE's GET returns these as objects; captured or older data as
+            /// property strings. Both go through the same per-key grammar.
+            fn from_json(v: &Value) -> Result<Self, Invalid> {
+                match v {
+                    Value::String(s) => Self::parse_str(s),
+                    Value::Object(o) => {
+                        let mut out = Self::default();
+                        for (k, v) in o {
+                            let s = match v {
+                                Value::String(s) => s.clone(),
+                                Value::Number(n) => n.to_string(),
+                                Value::Bool(b) => render_bool(*b),
+                                _ => return Err("nested property value"),
+                            };
+                            out.insert(k, &s)?;
+                        }
+                        Ok(out)
+                    }
+                    _ => Err("expected a property string"),
+                }
+            }
+            fn to_json(&self) -> Value {
+                Value::String(self.render())
+            }
+        }
+    };
+}
+
+cluster_prop!(BwLimit { "clone": num_value, "default": num_value, "migration": num_value, "move": num_value, "restore": num_value });
+cluster_prop!(Crs { "ha": token_value, "ha-rebalance-on-start": flag_value });
+cluster_prop!(HaOptions { "shutdown_policy": token_value });
+cluster_prop!(MigrationOptions { "type": token_value, "network": token_value });
+cluster_prop!(NextId { "lower": num_value, "upper": num_value });
+cluster_prop!(Notify {
+    "fencing": token_value, "package-updates": token_value, "replication": token_value,
+    "target-fencing": token_value, "target-package-updates": token_value, "target-replication": token_value,
+});
+cluster_prop!(TagStyle { "case-sensitive": flag_value, "color-map": list_value, "ordering": token_value, "shape": token_value });
+cluster_prop!(U2f { "appid": token_value, "origin": token_value });
+cluster_prop!(UserTagAccess { "user-allow": token_value, "user-allow-list": list_value });
+cluster_prop!(WebAuthn { "allow-subdomains": flag_value, "id": token_value, "origin": token_value, "rp": token_value });
+
+pve_enum!(ConsoleViewer { Applet = "applet", Vv = "vv", Html5 = "html5", Xtermjs = "xtermjs" });
+pve_enum!(Fencing { Watchdog = "watchdog", Hardware = "hardware", Both = "both" });
+pve_enum!(Language {
+    Ar = "ar", Ca = "ca", Da = "da", De = "de", En = "en", Es = "es", Eu = "eu", Fa = "fa",
+    Fr = "fr", Hr = "hr", He = "he", It = "it", Ja = "ja", Ka = "ka", Kr = "kr", Nb = "nb",
+    Nl = "nl", Nn = "nn", Pl = "pl", PtBr = "pt_BR", Ru = "ru", Sl = "sl", Sv = "sv", Tr = "tr",
+    Ukr = "ukr", ZhCn = "zh_CN", ZhTw = "zh_TW",
+});
+
+json_via_str!(Token);
+
+guest_config!(
+    /// `GET /cluster/options` (datacenter.cfg).
+    ClusterOptions {
+        "bwlimit" => bwlimit: BwLimit,
+        "consent-text" => consent_text: Description,
+        "console" => console: ConsoleViewer,
+        "crs" => crs: Crs,
+        "description" => description: Description,
+        "digest" => digest: Digest,
+        "email_from" => email_from: Token,
+        "fencing" => fencing: Fencing,
+        "ha" => ha: HaOptions,
+        "http_proxy" => http_proxy: Token,
+        "keyboard" => keyboard: Keyboard,
+        "language" => language: Language,
+        "mac_prefix" => mac_prefix: Token,
+        "max_workers" => max_workers: u64,
+        "migration" => migration: MigrationOptions,
+        "migration_unsecure" => migration_unsecure: bool,
+        "next-id" => next_id: NextId,
+        "notify" => notify: Notify,
+        "registered-tags" => registered_tags: Text,
+        "tag-style" => tag_style: TagStyle,
+        "u2f" => u2f: U2f,
+        "user-tag-access" => user_tag_access: UserTagAccess,
+        "webauthn" => webauthn: WebAuthn,
+    }
+    indexed {}
+);
+
+/// The `PUT /cluster/options` body for captured options: fully typed or
+/// refused, never a control parameter, never the digest.
+pub fn cluster_put_body(captured: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    if let Some(k) = captured.keys().find(|k| CONTROL_KEYS.contains(&k.as_str())) {
+        return Err(format!("'{k}' is a PUT control parameter"));
+    }
+    let opts = ClusterOptions::from_map_ctx("cluster/options", captured);
+    if !opts.is_fully_typed() {
+        let mut bad: Vec<String> = opts.rejected.keys().cloned().collect();
+        bad.extend(opts.dropped.iter().cloned());
+        bad.extend(opts.extra.keys().map(str::to_string));
+        return Err(format!("keys are not fully typed: {}", bad.join(", ")));
+    }
+    let mut body = opts.to_map();
+    body.remove("digest");
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -2212,6 +2820,148 @@ mod tests {
         );
         assert!(without_mac("name=eth0,bridge=vmbr0;rm").is_none());
         assert!(without_mac("name=eth0,bridge=vmbr0,bridge=vmbr1").is_none());
+    }
+
+    #[test]
+    fn split_props_refuses_equals_smuggling_and_control_characters() {
+        const KEYS: &[&str] = &["volume", "mp"];
+        let tok = |s: &str| {
+            split_props(s, Some("volume"), KEYS)
+                .and_then(|pairs| pairs.into_iter().try_for_each(|(_, v)| token_value(v)))
+        };
+        assert!(tok("local:vm-1-disk-0,mp=/x").is_ok());
+        for bad in [
+            "a,mp=/x=y",
+            "a,mp==/x",
+            "a,=b",
+            "a,mp=/x\0",
+            "a,mp=/x\r",
+            "a\r,mp=/x",
+            "a,mp=/x\n",
+            "a,mp=/x\u{7f}",
+            "a,MP=/x",
+            "a,mp=/x,mp=/y",
+            "a,b",
+        ] {
+            assert!(tok(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn indexed_keys_out_of_range_or_with_leading_zeros_are_not_typed() {
+        let c = lxc(json!({
+            "net00": "name=eth0,bridge=vmbr0",
+            "net01": "name=eth0,bridge=vmbr0",
+            "mp256": "/srv/a,mp=/a",
+            "net32": "name=eth0,bridge=vmbr0",
+        }));
+        assert!(c.net.is_empty() && c.mp.is_empty());
+        assert_eq!(
+            c.extra.keys().collect::<Vec<_>>(),
+            ["mp256", "net00", "net01", "net32"]
+        );
+        assert!(!GuestConfig::Lxc(Box::new(c)).is_fully_typed());
+        let q = qemu(json!({ "scsi31": "local-lvm:vm-1-disk-0", "ide4": "none,media=cdrom" }));
+        assert!(q.scsi.is_empty() && q.ide.is_empty());
+        assert_eq!(index_of("scsi30", "scsi", MAX_SCSI), Some(30));
+        assert_eq!(index_of("scsi31", "scsi", MAX_SCSI), None);
+        assert_eq!(index_of("mp255", "mp", MAX_LXC_MP), Some(255));
+    }
+
+    #[test]
+    fn uppercase_nul_cr_and_invisible_characters_are_refused() {
+        let c = lxc(json!({
+            "Hostname": "x",
+            "host\u{0}name": "x",
+            "hostname": "web\u{200b}01",
+        }));
+        assert_eq!(c.dropped.len(), 2, "{:?}", c.dropped);
+        assert!(c.rejected.contains_key("hostname"));
+        for bad in [
+            "a\u{0}b",
+            "a\rb",
+            "a\u{202e}b",
+            "a\u{200d}b",
+            "a\u{feff}",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{e0041}",
+            "\u{ad}",
+            " padded",
+            "padded ",
+        ] {
+            assert!(Text::parse_str(bad).is_err(), "{bad:?}");
+        }
+        assert!(Description::parse_str("line one\nline two").is_ok());
+        assert!(Description::parse_str("a\rb").is_err());
+        assert!(Description::parse_str("a\u{202e}b").is_err());
+        assert!(Timezone::parse_str("America/Denver").is_ok());
+        assert!(Timezone::parse_str("../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn secrets_never_print_through_debug() {
+        let c = qemu(
+            json!({"cipassword": "hunter2", "sshkeys": "ssh-ed25519%20AAAA", "ciuser": "admin"}),
+        );
+        let shown = format!("{c:?}");
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("AAAA"),
+            "{shown}"
+        );
+        assert_eq!(c.cipassword.as_ref().unwrap().expose(), "hunter2");
+    }
+
+    #[test]
+    fn unknown_keys_that_cannot_be_kept_are_recorded_as_dropped() {
+        let c = lxc(json!({"future": {"nested": 1}, "Bad Key": 1, "later": "ok"}));
+        assert_eq!(
+            c.dropped.iter().collect::<Vec<_>>(),
+            ["\"Bad Key\"", "future"]
+        );
+        assert!(c.extra.get("later").is_some());
+        assert!(!c.is_fully_typed());
+    }
+
+    #[test]
+    fn refusal_logging_cannot_be_silenced_by_filling_the_table() {
+        let before = CONFIG_REFUSALS.load(Ordering::Relaxed);
+        let mut logged = 0;
+        for i in 0..(LOG_TABLE_MAX + 10) {
+            log_limited("flood", &format!("k{i}"), |_, _| logged += 1);
+        }
+        assert_eq!(logged, LOG_TABLE_MAX + 10, "every distinct key still logs");
+        let mut again = 0;
+        log_limited("flood", "k0", |_, _| again += 1);
+        assert_eq!(again, 0, "a repeat inside the window is deduplicated");
+        assert!(CONFIG_REFUSALS.load(Ordering::Relaxed) >= before + LOG_TABLE_MAX as u64 + 11);
+    }
+
+    #[test]
+    fn volume_ownership_is_by_vmid() {
+        let v = |s: &str| VolumeId::parse_str(s).unwrap();
+        assert!(owned_by(&v("local-lvm:vm-110-disk-0"), 110));
+        assert!(owned_by(&v("local-lvm:base-110-disk-0"), 110));
+        assert!(owned_by(&v("tank:subvol-110-disk-0"), 110));
+        assert!(owned_by(&v("local:110/vm-110-disk-0.qcow2"), 110));
+        assert!(owned_by(&v("local-lvm:base-100-disk-0/vm-110-disk-0"), 110));
+        assert!(!owned_by(&v("local-lvm:vm-1100-disk-0"), 110));
+        assert!(!owned_by(&v("local-lvm:vm-11-disk-0"), 110));
+        assert!(!owned_by(&v("local:999/vm-110-disk-0.qcow2"), 110));
+        assert!(!owned_by(&v("local-lvm:vm-999-disk-0"), 110));
+    }
+
+    #[test]
+    fn lxc_conf_files_parse_through_the_typed_config() {
+        let c = lxc_from_conf(
+            "t",
+            "#note\nhostname: web\nmp0: /srv/a,mp=/a,ro=1\nmp1: /srv/b,mp=/b\\nlxc.hook=x\n\
+             lxc.mount.entry: tmpfs dev/shm tmpfs size=1g 0 0\n[snap]\nmp2: /srv/c,mp=/c\n",
+        );
+        assert_eq!(c.hostname.unwrap().as_str(), "web");
+        assert_eq!(c.mp.keys().collect::<Vec<_>>(), [&0]);
+        assert!(c.rejected.contains_key("mp1"));
+        assert_eq!(c.lxc.unwrap().0.len(), 1);
     }
 
     #[test]

@@ -244,9 +244,9 @@ async fn guest_backup(kind: GuestKind, instance: &str, dir: &str) -> Result<Stri
     )
     .with_context(|| format!("backup: fetch config for {instance}"))?;
     let keys = data.as_object().map(|m| m.len()).unwrap_or(0);
-    write_json(dir, "config.json", &data)?;
+    let sum = write_json(dir, "config.json", &data)?;
     Ok(json!({
-        "checksum": Value::Null,
+        "checksum": format!("sha256:{sum}"),
         "note": format!("captured {} config keys for {}/{}/{}", keys, node, kind.as_str(), vmid),
     })
     .to_string())
@@ -259,12 +259,17 @@ async fn guest_restore(kind: GuestKind, instance: &str, dir: &str) -> Result<Str
         .as_object()
         .ok_or_else(|| anyhow!("restore: config.json is not an object"))?;
 
-    let args = json!({ "node": node, "vmid": vmid, "body": restore_body(kind, obj)? });
+    let plan = restore_plan(kind, vmid, obj)?;
+    let args = json!({ "node": node, "vmid": vmid, "body": plan.body });
 
     let endpoint = resolve_endpoint_for_node(&node).await?;
     plugin_toolkit::api::call::<Value>(config_op(kind, "put"), &endpoint, args)
         .with_context(|| format!("restore: put config for {instance}"))?;
-    Ok(Value::Null.to_string())
+    Ok(json!({
+        "omitted": plan.omitted.iter().map(|(k, why)| format!("{k}: {why}")).collect::<Vec<_>>(),
+        "resetRequired": plan.reset_required,
+    })
+    .to_string())
 }
 
 const PVECONFIG_CAPTURES: &[(&str, &str)] = &[
@@ -298,10 +303,15 @@ async fn pveconfig_backup(dir: &str) -> Result<String> {
 }
 
 async fn pveconfig_restore(dir: &str) -> Result<String> {
-    let datacenter = read_json(dir, "datacenter.json").ok();
-    let args = match datacenter.as_ref().and_then(Value::as_object) {
-        Some(obj) => crate::pve_config::validated_body(obj, &["digest"])
+    let datacenter = if Path::new(dir).join("datacenter.json").exists() {
+        Some(read_json(dir, "datacenter.json")?)
+    } else {
+        None
+    };
+    let args = match &datacenter {
+        Some(Value::Object(obj)) => crate::pve_config::cluster_put_body(obj)
             .map_err(|e| anyhow!("pve-config restore: datacenter.json: {e}"))?,
+        Some(_) => bail!("pve-config restore: datacenter.json is not an object"),
         None => serde_json::Map::new(),
     };
     if !args.is_empty() {
@@ -452,22 +462,17 @@ pub(crate) fn config_op(kind: GuestKind, method: &str) -> &'static str {
 
 /// The config PUT body for a restore: the captured config re-parsed through the
 /// typed guest config and re-rendered, refusing any key that fails validation.
-fn restore_body(
+/// The restore PUT for guest `vmid`: the captured config through
+/// [`crate::pve_config::put_plan`] with no privileged opt-ins, since the backup
+/// backend carries no operator arguments.
+fn restore_plan(
     kind: GuestKind,
+    vmid: u64,
     obj: &serde_json::Map<String, Value>,
-) -> Result<serde_json::Map<String, Value>> {
-    const SKIP: &[&str] = &["digest", "meta", "lock"];
-    let cfg = crate::pve_config::GuestConfig::from_map(kind, obj);
-    let rejected = cfg.rejected_keys();
-    if !rejected.is_empty() {
-        bail!(
-            "restore: config.json keys failed validation: {}",
-            rejected.join(", ")
-        );
-    }
-    let mut body = cfg.to_map();
-    body.retain(|k, _| !SKIP.contains(&k.as_str()));
-    Ok(body)
+) -> Result<crate::pve_config::PutPlan> {
+    let cfg = crate::pve_config::GuestConfig::from_map_ctx(kind, &format!("restore/{vmid}"), obj);
+    crate::pve_config::put_plan(&cfg, vmid, &[])
+        .map_err(|e| anyhow!("restore: refusing config.json: {e}"))
 }
 
 pub(crate) async fn raw_get_data(
@@ -497,17 +502,41 @@ pub(crate) async fn raw_get_data(
     }
 }
 
-fn write_json(dir: &str, file: &str, value: &Value) -> Result<()> {
-    let path = Path::new(dir).join(file);
-    let bytes = serde_json::to_vec_pretty(value).context("backup: serialize json")?;
-    std::fs::write(&path, bytes).with_context(|| format!("backup: write {}", path.display()))?;
-    Ok(())
+fn sum_path(dir: &str, file: &str) -> std::path::PathBuf {
+    Path::new(dir).join(format!("{file}.sha256"))
 }
 
+/// Write `value` as `file` plus a `file.sha256` sidecar; returns the hex sum.
+fn write_json(dir: &str, file: &str, value: &Value) -> Result<String> {
+    let path = Path::new(dir).join(file);
+    let bytes = serde_json::to_vec_pretty(value).context("backup: serialize json")?;
+    let sum = plugin_toolkit::hash::sha256_hex(&bytes);
+    std::fs::write(&path, &bytes).with_context(|| format!("backup: write {}", path.display()))?;
+    let sidecar = sum_path(dir, file);
+    std::fs::write(&sidecar, &sum)
+        .with_context(|| format!("backup: write {}", sidecar.display()))?;
+    Ok(sum)
+}
+
+/// Read `file`, refusing it unless it matches its `file.sha256` sidecar.
 fn read_json(dir: &str, file: &str) -> Result<Value> {
     let path = Path::new(dir).join(file);
     let bytes =
         std::fs::read(&path).with_context(|| format!("restore: read {}", path.display()))?;
+    let sidecar = sum_path(dir, file);
+    let want = std::fs::read_to_string(&sidecar).with_context(|| {
+        format!(
+            "restore: read {} (no checksum, refusing)",
+            sidecar.display()
+        )
+    })?;
+    let got = plugin_toolkit::hash::sha256_hex(&bytes);
+    if got != want.trim() {
+        bail!(
+            "restore: {} sha256 {got} does not match its recorded checksum",
+            path.display()
+        );
+    }
     serde_json::from_slice(&bytes).with_context(|| format!("restore: parse {}", path.display()))
 }
 
@@ -515,40 +544,150 @@ fn read_json(dir: &str, file: &str) -> Result<Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn restore_body_re_renders_typed_keys_and_refuses_injected_ones() {
-        let captured = json!({
-            "digest": "0123456789abcdef0123456789abcdef01234567",
-            "lock": "backup",
-            "cores": 2,
-            "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
-        });
-        let body = restore_body(GuestKind::Lxc, captured.as_object().unwrap()).unwrap();
-        assert_eq!(
-            Value::Object(body),
-            json!({"cores": 2, "net0": "name=eth0,bridge=vmbr0,ip=dhcp"})
-        );
+    const D: &str = "0123456789abcdef0123456789abcdef01234567";
 
-        let injected = json!({"cores": 2, "net0": "name=eth0,bridge=vmbr0,hwaddr=x;rm -rf /"});
-        let e = restore_body(GuestKind::Lxc, injected.as_object().unwrap()).unwrap_err();
-        assert!(e.to_string().contains("net0"), "{e}");
+    fn plan(v: Value) -> Result<crate::pve_config::PutPlan> {
+        restore_plan(GuestKind::Lxc, 110, v.as_object().unwrap())
     }
 
     #[test]
-    fn cluster_options_body_refuses_injection() {
-        let ok = json!({"keyboard": "en-us", "migration": {"type": "secure", "network": "10.0.0.0/24"}, "digest": "x"});
-        let body = crate::pve_config::validated_body(ok.as_object().unwrap(), &["digest"]).unwrap();
+    fn restore_sends_typed_keys_and_reports_what_it_left_out() {
+        let p = plan(json!({
+            "digest": D, "lock": "backup", "cores": 2,
+            "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+            "rootfs": "local-lvm:vm-110-disk-0,size=8G",
+            "unused0": "local-lvm:vm-110-disk-9",
+            "lxc": [["lxc.cgroup2.devices.allow", "c 226:* rwm"]],
+        }))
+        .unwrap();
+        assert_eq!(
+            Value::Object(p.body),
+            json!({"cores": 2, "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+                   "rootfs": "local-lvm:vm-110-disk-0,size=8G"})
+        );
+        let omitted: Vec<&str> = p.omitted.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(omitted, ["digest", "lock", "lxc", "unused0"]);
+    }
+
+    #[test]
+    fn restore_refuses_control_params_smuggled_as_extra() {
+        for (k, v) in [
+            ("delete", json!("unused0")),
+            ("force", json!(1)),
+            ("revert", json!("rootfs")),
+            ("skiplock", json!(1)),
+            ("background_delay", json!(5)),
+            ("future-key", json!("x")),
+        ] {
+            let e = plan(json!({ "cores": 2, k: v })).unwrap_err().to_string();
+            assert!(e.contains(k), "{k}: {e}");
+        }
+        let e = plan(json!({"cores": 2, "Bad Key": 1}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("could not be kept"), "{e}");
+    }
+
+    #[test]
+    fn restore_refuses_privileged_keys_and_foreign_volumes() {
+        for (k, v) in [
+            ("hookscript", json!("local:snippets/x.sh")),
+            ("dev0", json!("/dev/dri/renderD128")),
+            ("mp0", json!("/srv/data,mp=/data")),
+            ("features", json!("keyctl=1")),
+            ("features", json!("mknod=1")),
+            ("features", json!("mount=nfs")),
+            ("rootfs", json!("local-lvm:vm-999-disk-0,size=8G")),
+            ("mp1", json!("local-lvm:base-999-disk-0,mp=/x")),
+        ] {
+            assert!(plan(json!({ k: v })).is_err(), "{k}={v}");
+        }
+        let qemu = |v: Value| restore_plan(GuestKind::Qemu, 110, v.as_object().unwrap());
+        for (k, v) in [
+            ("args", json!("-device foo")),
+            ("hostpci0", json!("0000:01:00.0")),
+            ("usb0", json!("host=1234:5678")),
+            ("serial0", json!("socket")),
+            ("parallel0", json!("/dev/parport0")),
+            ("cicustom", json!("user=local:snippets/u.yaml")),
+            ("scsi0", json!("local-lvm:vm-200-disk-0,size=8G")),
+            ("scsi1", json!("/dev/disk/by-id/ata-x")),
+            ("efidisk0", json!("local-lvm:vm-200-disk-1,efitype=4m")),
+        ] {
+            assert!(qemu(json!({ k: v })).is_err(), "{k}={v}");
+        }
+        assert!(
+            qemu(json!({"ide2": "local:iso/debian.iso,media=cdrom",
+                            "scsi0": "local-lvm:vm-110-disk-0,size=8G"}))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn restore_never_writes_back_a_masked_cipassword() {
+        let p = restore_plan(
+            GuestKind::Qemu,
+            110,
+            json!({"cipassword": "**********", "ciuser": "admin"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!p.body.contains_key("cipassword"));
+        assert_eq!(p.reset_required, ["cipassword"]);
+    }
+
+    #[test]
+    fn restore_refuses_a_config_without_or_against_its_checksum() {
+        let dir = std::env::temp_dir().join(format!("pve-sum-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let sum = write_json(d, "config.json", &json!({"cores": 2})).unwrap();
+        assert_eq!(read_json(d, "config.json").unwrap(), json!({"cores": 2}));
+        assert_eq!(sum.len(), 64);
+        std::fs::write(
+            dir.join("config.json"),
+            br#"{"cores": 2, "delete": "unused0"}"#,
+        )
+        .unwrap();
+        assert!(
+            read_json(d, "config.json")
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+        std::fs::remove_file(dir.join("config.json.sha256")).unwrap();
+        assert!(read_json(d, "config.json").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cluster_options_accept_object_and_string_forms_and_refuse_injection() {
+        let ok = json!({
+            "keyboard": "en-us",
+            "migration": {"type": "secure", "network": "10.0.0.0/24"},
+            "next-id": "lower=100,upper=999",
+            "digest": D,
+        });
+        let body = crate::pve_config::cluster_put_body(ok.as_object().unwrap()).unwrap();
         assert_eq!(body["migration"], "network=10.0.0.0/24,type=secure");
+        assert_eq!(body["next-id"], "lower=100,upper=999");
         assert!(!body.contains_key("digest"));
         for bad in [
+            json!({"delete": "migration"}),
             json!({"keyboard": "en-us\nx"}),
             json!({"migration": {"type": "secure,network=evil"}}),
+            json!({"migration": "type=secure,network=evil,type=insecure"}),
+            json!({"migration": "type=secure;rm"}),
             json!({"migration": {"type": "a;rm"}}),
+            json!({"migration": "evil=1"}),
+            json!({"next-id": "lower=1\n"}),
             json!({"bad key": 1}),
+            json!({"unknown-option": "x"}),
             json!({"list": [1]}),
         ] {
             assert!(
-                crate::pve_config::validated_body(bad.as_object().unwrap(), &[]).is_err(),
+                crate::pve_config::cluster_put_body(bad.as_object().unwrap()).is_err(),
                 "{bad}"
             );
         }

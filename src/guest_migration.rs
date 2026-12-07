@@ -14,7 +14,9 @@ use crate::backup_jobs::{BackupJob, GuestRow, Selection, fetch_jobs, selects};
 use crate::guest_label::{
     BLOCK_BEGIN, BLOCK_END, Located, guests, kind_tag, merge_tags, parse_tags, unit_id,
 };
-use crate::pve_config::{GuestConfig, without_mac};
+use crate::pve_config::{
+    Features, GuestConfig, KeyClass, MountPoint, MountSource, PveStr, classify_key, without_mac,
+};
 
 /// Keys never copied: identity, per-instance values, and storage the new guest
 /// gets its own copy of.
@@ -48,6 +50,12 @@ pub struct CarryPlan {
     /// `mpN` values that point at a guest volume, not a host path. They need
     /// a data move, not a config copy.
     pub volumes_to_move: Vec<String>,
+    /// Host-bound or privileged settings (bind mounts, passthrough, hookscript,
+    /// `args`, keyctl/mknod/mount features, …): never copied without an
+    /// explicit opt-in.
+    pub needs_opt_in: Vec<String>,
+    /// Credentials PVE returns masked; set them on the target by hand.
+    pub reset_required: Vec<String>,
 }
 
 fn keep_own(key: &str) -> bool {
@@ -58,29 +66,65 @@ fn keep_own(key: &str) -> bool {
         })
 }
 
-pub fn carry_over(old: &BTreeMap<String, String>) -> CarryPlan {
+/// Whether a `features` value turns on anything that reaches the host.
+fn privileged_features(v: &str) -> bool {
+    Features::parse_str(v).map_or(true, |f| {
+        f.keyctl == Some(true) || f.mknod == Some(true) || f.mount.is_some()
+    })
+}
+
+/// Sort every key of a validated config (its PVE wire shape) into what the
+/// target gets, what it keeps, and what needs an operator. No key is dropped
+/// without being listed.
+pub fn carry_over(old: &serde_json::Map<String, Value>) -> CarryPlan {
     let mut plan = CarryPlan {
         copy: BTreeMap::new(),
         skipped: Vec::new(),
         volumes_to_move: Vec::new(),
+        needs_opt_in: Vec::new(),
+        reset_required: Vec::new(),
     };
     for (k, v) in old {
-        if keep_own(k) {
+        let Some(v) = scalar_string(v) else {
             plan.skipped.push(k.clone());
-        } else if k.starts_with("mp") && !v.starts_with('/') {
-            plan.volumes_to_move.push(k.clone());
-        } else if indexed(k, "net") {
-            match without_mac(v) {
+            continue;
+        };
+        match classify_key(k) {
+            KeyClass::Control | KeyClass::Omit(_) => plan.skipped.push(k.clone()),
+            KeyClass::ResetRequired => plan.reset_required.push(k.clone()),
+            KeyClass::Privileged(_) => plan.needs_opt_in.push(k.clone()),
+            KeyClass::Plain if keep_own(k) => plan.skipped.push(k.clone()),
+            KeyClass::Plain if indexed(k, "mp") => {
+                match MountPoint::parse_str(&v).map(|m| m.volume) {
+                    Ok(MountSource::Volume(_)) => plan.volumes_to_move.push(k.clone()),
+                    Ok(MountSource::Path(_)) => plan.needs_opt_in.push(k.clone()),
+                    Err(_) => plan.skipped.push(k.clone()),
+                }
+            }
+            KeyClass::Plain if indexed(k, "net") => match without_mac(&v) {
                 Some(net) => {
                     plan.copy.insert(k.clone(), net);
                 }
                 None => plan.skipped.push(k.clone()),
+            },
+            KeyClass::Plain if k == "features" && privileged_features(&v) => {
+                plan.needs_opt_in.push(k.clone())
             }
-        } else {
-            plan.copy.insert(k.clone(), v.clone());
+            KeyClass::Plain => {
+                plan.copy.insert(k.clone(), v);
+            }
         }
     }
     plan
+}
+
+fn scalar_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(u8::from(*b).to_string()),
+        _ => None,
+    }
 }
 
 const GATEWAY_NAMES: &[&str] = &["opnsense", "pfsense", "gateway"];
@@ -215,15 +259,7 @@ fn indexed(key: &str, prefix: &str) -> bool {
 fn string_map(config: &serde_json::Map<String, Value>) -> BTreeMap<String, String> {
     config
         .iter()
-        .filter_map(|(k, v)| {
-            let s = match v {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                Value::Bool(b) => u8::from(*b).to_string(),
-                _ => return None,
-            };
-            Some((k.clone(), s))
-        })
+        .filter_map(|(k, v)| Some((k.clone(), scalar_string(v)?)))
         .collect()
 }
 
@@ -331,6 +367,7 @@ struct Read {
     node: String,
     kind: GuestKind,
     cfg: BTreeMap<String, String>,
+    wire: serde_json::Map<String, Value>,
     guest: MigrationGuest,
 }
 
@@ -342,15 +379,18 @@ fn read(endpoint: &str, cluster: Option<&str>, located: &[Located], vmid: u64) -
         .clone();
     let typed = GuestConfig::fetch(kind, endpoint, &node, vmid)
         .map_err(|e| e.context(format!("{} {vmid} config", kind.as_str())))?;
-    let rejected = typed.rejected_keys();
-    if !rejected.is_empty() {
+    if !typed.is_fully_typed() {
+        let mut bad: Vec<&str> = typed.rejected_keys();
+        bad.extend(typed.dropped());
+        bad.extend(typed.extra().keys());
         bail!(
-            "{} {vmid} config keys failed validation: {}; refusing to plan a carry-over from them",
+            "{} {vmid} config keys are not fully typed ({}); refusing to plan a carry-over from them",
             kind.as_str(),
-            rejected.join(", ")
+            bad.join(", ")
         );
     }
-    let cfg = string_map(&typed.to_map());
+    let wire = typed.to_map();
+    let cfg = string_map(&wire);
     let guest = MigrationGuest {
         node: node.clone(),
         kind: kind_tag(kind).into(),
@@ -364,6 +404,7 @@ fn read(endpoint: &str, cluster: Option<&str>, located: &[Located], vmid: u64) -
         node,
         kind,
         cfg,
+        wire,
         guest,
     })
 }
@@ -424,13 +465,15 @@ pub fn plan(endpoint: &str, source_vmid: u64, target_vmid: u64) -> Result<GuestM
             "target already carries orca system id {t}, source has {s}"
         ));
     }
-    let carry = carry_over(&src.cfg);
+    let carry = carry_over(&src.wire);
+    let bind_mounts: Vec<(&String, &String)> = carry
+        .needs_opt_in
+        .iter()
+        .filter(|k| indexed(k, "mp"))
+        .filter_map(|k| Some((k, src.cfg.get(k)?)))
+        .collect();
     if src.node != dst.node {
-        for (k, v) in carry
-            .copy
-            .iter()
-            .filter(|(k, v)| indexed(k, "mp") && v.starts_with('/'))
-        {
+        for (k, v) in &bind_mounts {
             conflicts.push(format!(
                 "{k} binds host path {} on {}; the target is on {}",
                 v.split(',').next().unwrap_or_default(),
@@ -442,6 +485,7 @@ pub fn plan(endpoint: &str, source_vmid: u64, target_vmid: u64) -> Result<GuestM
     for k in carry
         .copy
         .keys()
+        .chain(bind_mounts.iter().map(|(k, _)| *k))
         .filter(|k| indexed(k, "mp") && dst.cfg.contains_key(*k))
     {
         conflicts.push(format!("target already has {k}"));
@@ -556,9 +600,14 @@ mod tests {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let p = carry_over(&old);
+        let p = carry_over(
+            &old.into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
+                .collect(),
+        );
         assert_eq!(p.copy["net0"], "name=eth0,bridge=vmbr0,ip=dhcp");
-        assert_eq!(p.copy["mp0"], "/mnt/media,mp=/media");
+        assert!(!p.copy.contains_key("mp0"));
+        assert_eq!(p.needs_opt_in, vec!["mp0".to_string()]);
         assert_eq!(p.copy["cores"], "4");
         assert!(p.copy.contains_key("tags"));
         assert_eq!(p.volumes_to_move, vec!["mp1".to_string()]);
@@ -580,7 +629,11 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        let p = carry_over(&old);
+        let p = carry_over(
+            &old.into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
+                .collect(),
+        );
         assert!(p.copy.is_empty());
         assert_eq!(p.skipped, vec!["net0"]);
     }
@@ -597,7 +650,47 @@ mod tests {
             || plan("pve", 9002, 9001),
         );
         let e = out.unwrap_err().to_string();
-        assert!(e.contains("mp0") && e.contains("failed validation"), "{e}");
+        assert!(e.contains("mp0") && e.contains("not fully typed"), "{e}");
+    }
+
+    #[test]
+    fn a_source_with_unknown_or_dropped_keys_is_refused() {
+        for body in [
+            r#"{"hostname":"guest-b","future-key":"x"}"#,
+            r#"{"hostname":"guest-b","delete":"unused0"}"#,
+            r#"{"hostname":"guest-b","Bad Key":"x"}"#,
+        ] {
+            let (out, _) = record_api_calls(
+                move |method, path| match (method, path) {
+                    ("GET", "/nodes/node-a/lxc/9002/config") => body.into(),
+                    _ => routes(method, path),
+                },
+                || plan("pve", 9002, 9001),
+            );
+            assert!(out.is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn carry_over_lists_every_key_and_holds_privileged_ones_back() {
+        let old: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "lxc": [["lxc.cgroup2.devices.allow", "c 226:* rwm"]],
+            "cipassword": "**********",
+            "hookscript": "local:snippets/x.sh",
+            "hostpci0": "0000:01:00.0",
+            "dev0": "/dev/dri/renderD128",
+            "features": "keyctl=1,nesting=1",
+            "cores": 2,
+        }))
+        .unwrap();
+        let p = carry_over(&old);
+        assert_eq!(p.skipped, ["lxc"]);
+        assert_eq!(p.reset_required, ["cipassword"]);
+        assert_eq!(
+            p.needs_opt_in,
+            ["hookscript", "hostpci0", "dev0", "features"]
+        );
+        assert_eq!(p.copy.keys().collect::<Vec<_>>(), ["cores"]);
     }
 
     use crate::test_support::record_api_calls;
