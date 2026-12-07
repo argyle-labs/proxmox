@@ -10,6 +10,10 @@ pub struct ProxmoxEndpoint {
     #[secret]
     pub token_secret: String,
     pub insecure: bool,
+    /// Host data roots (comma- or space-separated absolute paths) that guest
+    /// bind-mount sources must sit under. Unset: any path outside the fixed
+    /// system denylist.
+    pub bind_roots: Option<String>,
     pub enabled: bool,
 }
 
@@ -578,6 +582,7 @@ mod token_secret_tests {
             token_id: "orca@pve!t".into(),
             token_secret: "s3cret".into(),
             insecure: false,
+            bind_roots: None,
             routes: Default::default(),
             enabled: true,
         };

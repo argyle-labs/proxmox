@@ -1022,18 +1022,17 @@ impl GuestMountIo for PveIo {
     }
 
     async fn bind_roots(&self) -> Result<Vec<AbsPath>, String> {
-        let name = bind_roots_setting(&self.endpoint)?;
-        let stored = plugin_toolkit::secrets::get(&name)
-            .map_err(|e| format!("read setting '{name}': {e:#}"))?;
-        parse_bind_roots(stored.as_ref().map_or("", |s| s.expose_secret().as_str()))
+        let row = crate::tools::endpoint_db::require(&self.endpoint)
+            .map_err(|e| format!("read endpoint '{}' config: {e:#}", self.endpoint))?;
+        endpoint_bind_roots(&row)
     }
 }
 
-/// The per-endpoint list of host data roots bind sources must sit under.
-fn bind_roots_setting(endpoint: &str) -> Result<String, String> {
-    plugin_toolkit::secrets::scoped_name(PROVIDER, endpoint, "bind_roots")
-        .map(|r| r.to_string())
-        .map_err(|e| format!("{e:#}"))
+/// The endpoint's configured `bind_roots`, validated; an invalid entry fails
+/// the bind rather than widening it.
+fn endpoint_bind_roots(row: &crate::tools::ProxmoxEndpoint) -> Result<Vec<AbsPath>, String> {
+    parse_bind_roots(row.bind_roots.as_deref().unwrap_or(""))
+        .map_err(|e| format!("endpoint '{}' bind_roots: {e}", row.name))
 }
 
 /// Comma- or whitespace-separated absolute paths, each itself an allowed bind
@@ -1616,7 +1615,22 @@ mod tests {
 
     #[test]
     fn configured_data_roots_bound_every_bind_source() {
-        let roots = parse_bind_roots("/srv/data, /mnt/media").unwrap();
+        let endpoint = |roots: Option<&str>| crate::tools::ProxmoxEndpoint {
+            name: "pve".into(),
+            token_id: "orca@pve!t".into(),
+            token_secret: String::new(),
+            insecure: false,
+            bind_roots: roots.map(str::to_string),
+            routes: Default::default(),
+            enabled: true,
+        };
+        assert!(endpoint_bind_roots(&endpoint(None)).unwrap().is_empty());
+        let e = endpoint_bind_roots(&endpoint(Some("/srv/data,/etc"))).unwrap_err();
+        assert!(
+            e.contains("endpoint 'pve' bind_roots") && e.contains("/etc"),
+            "{e}"
+        );
+        let roots = endpoint_bind_roots(&endpoint(Some("/srv/data, /mnt/media"))).unwrap();
         let mut fake = Fake::new(vec![ct_conf(&[], &[])]);
         fake.roots = roots;
         for src in ["/srv/elsewhere", "/srv/database", "/opt/x"] {
