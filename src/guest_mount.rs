@@ -1807,6 +1807,29 @@ mod tests {
     }
 
     #[test]
+    fn narrowing_a_share_source_rewrites_the_same_slot_to_the_subfolder() {
+        let c = ct_conf(
+            &[(
+                "mp2",
+                Some("/srv/backups,mp=/backups,backup=0"),
+                None,
+                false,
+            )],
+            &[],
+        );
+        let fake = Fake::new(vec![c]);
+        let s = spec("bind", "/srv/backups/baldur", "/backups", "");
+        rt().block_on(apply_with(&fake, 110, &s, classify(&s).unwrap()))
+            .unwrap();
+        assert_eq!(
+            fake.calls(),
+            [
+                r#"put [("digest", "0123456789abcdef0123456789abcdef01234567"), ("mp2", "/srv/backups/baldur,mp=/backups,backup=0")]"#
+            ]
+        );
+    }
+
+    #[test]
     fn bind_matching_with_extras_is_a_no_op() {
         let c = ct_conf(
             &[("mp3", Some("/srv/a,backup=0,mp=/mnt/b"), None, false)],

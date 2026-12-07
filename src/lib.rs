@@ -17,6 +17,7 @@ pub mod guest_file;
 pub mod guest_label;
 pub mod guest_migration;
 pub mod guest_mount;
+pub mod guest_mounts;
 pub mod guest_standard;
 pub mod host_workloads;
 pub mod lxc_guest;
