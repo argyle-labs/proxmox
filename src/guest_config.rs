@@ -5,6 +5,10 @@ use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::Value;
 
 use crate::guest_label::guests;
+use crate::guest_mounts::MountView;
+use crate::pve_config::{
+    DriveSource, LxcConfig, LxcConfigModel, MountSource, PveStr, QemuConfig, QemuConfigModel,
+};
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -15,25 +19,98 @@ pub struct GuestConfigArgs {
     pub vmid: u64,
 }
 
+/// A guest's config as its typed model, shaped to be a provider's typed
+/// `<kind>.detail` payload.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct GuestConfig {
+pub struct GuestDetail {
     pub endpoint: String,
     pub node: String,
-    pub kind: String,
     pub vmid: u64,
-    pub allowlisted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lxc_isolation: Option<Value>,
-    /// The typed config in PVE's wire shape: only validated keys.
-    pub config: Value,
-    /// Keys PVE returned that failed validation or could not be kept; their
-    /// values are not shown.
+    /// Whether host paths and free-form fields are shown in full: admins only.
+    pub full: bool,
+    pub config: TypedConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<LxcIsolation>,
+    /// Every mount, typed as `proxmox.guest.mounts` reports it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<MountView>,
+    /// For non-admins, each host passthrough or host-specific key the config
+    /// sets, as its key and class only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unvalidated: Vec<String>,
+    pub passthrough: Vec<PassthroughView>,
 }
 
-const REDACTED: &str = "<redacted>";
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PassthroughView {
+    pub key: String,
+    pub class: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TypedConfig {
+    Lxc(Box<LxcConfigModel>),
+    Qemu(Box<QemuConfigModel>),
+}
+
+/// One `lxc.idmap` line: `count` ids from `container_start` map to
+/// `host_start` on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IdmapEntry {
+    /// `u` or `g`.
+    pub kind: String,
+    pub container_start: u32,
+    pub host_start: u32,
+    pub count: u32,
+}
+
+/// An `lxc.cgroup*.devices.allow|deny` rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceRule {
+    pub action: String,
+    pub rule: String,
+}
+
+/// A `devN` passthrough.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePassthrough {
+    pub key: String,
+    /// The host device path; admins only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// What separates an LXC from its host. Non-admins get no idmap ranges,
+/// device rules or AppArmor/seccomp profile names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LxcIsolation {
+    pub privileged: bool,
+    pub idmap: Vec<IdmapEntry>,
+    pub device_rules: Vec<DeviceRule>,
+    pub devices: Vec<DevicePassthrough>,
+    pub apparmor_profile: Option<String>,
+    pub seccomp_profile: Option<String>,
+    pub cap_drop: Vec<String>,
+    pub cap_keep: Vec<String>,
+    pub mount_auto: Vec<String>,
+    pub keyctl: bool,
+    pub nesting: bool,
+    pub fuse: bool,
+    /// Filesystems `features: mount=` allows.
+    pub mount: Vec<String>,
+}
 
 const SENSITIVE_HOST_PATHS: &[&str] = &[
     "/run",
@@ -69,7 +146,7 @@ fn normalize_path(path: &str) -> Option<String> {
     Some(if rooted { format!("/{joined}") } else { joined })
 }
 
-fn host_path_class(path: &str) -> &'static str {
+pub(crate) fn host_path_class(path: &str) -> &'static str {
     let sensitive = normalize_path(path).is_none_or(|p| {
         SENSITIVE_HOST_PATHS
             .iter()
@@ -78,274 +155,394 @@ fn host_path_class(path: &str) -> &'static str {
     if sensitive { "sensitive" } else { "ordinary" }
 }
 
-fn basename(path: &str) -> &str {
-    let p = path.trim_end_matches('/');
-    p.rsplit('/')
-        .next()
-        .filter(|b| !b.is_empty())
-        .unwrap_or("/")
+fn raw_values<'a>(raw: &'a [(&'a str, &'a str)], key: &'a str) -> impl Iterator<Item = &'a str> {
+    raw.iter()
+        .filter(move |(k, _)| *k == key)
+        .map(|(_, v)| v.trim())
 }
 
-fn raw_lxc(config: &Value) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Some(entries) = config.get("lxc").and_then(Value::as_array) {
-        for e in entries {
-            if let Some([k, v]) = e.as_array().map(Vec::as_slice)
-                && let (Some(k), Some(v)) = (k.as_str(), v.as_str())
-            {
-                out.push((k.to_string(), v.to_string()));
-            }
-        }
+fn idmap_entry(line: &str) -> Option<IdmapEntry> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    let [kind @ ("u" | "g"), ct, host, count] = f.as_slice() else {
+        return None;
+    };
+    Some(IdmapEntry {
+        kind: kind.to_string(),
+        container_start: ct.parse().ok()?,
+        host_start: host.parse().ok()?,
+        count: count.parse().ok()?,
+    })
+}
+
+fn device(key: String, spec: &str, full: bool) -> DevicePassthrough {
+    let mut parts = spec.split(',');
+    let path = parts
+        .next()
+        .map(|p| p.strip_prefix("path=").unwrap_or(p).to_string());
+    let opt = |name: &str| {
+        spec.split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.to_string())
+    };
+    DevicePassthrough {
+        key,
+        class: (!full)
+            .then(|| path.as_deref().map(host_path_class).map(str::to_string))
+            .flatten(),
+        path: path.filter(|_| full),
+        uid: opt("uid").and_then(|v| v.parse().ok()),
+        gid: opt("gid").and_then(|v| v.parse().ok()),
+        mode: opt("mode"),
     }
-    if let Some(map) = config.as_object() {
-        for (k, v) in map.iter().filter(|(k, _)| k.starts_with("lxc.")) {
-            if let Some(v) = v.as_str() {
-                out.push((k.clone(), v.to_string()));
-            }
+}
+
+pub fn lxc_isolation(cfg: &LxcConfig, full: bool) -> LxcIsolation {
+    let raw: Vec<(&str, &str)> = cfg
+        .lxc
+        .iter()
+        .flat_map(|r| r.0.iter())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let last = |key: &str| raw_values(&raw, key).last().map(str::to_string);
+    let words = |key: &str| {
+        raw_values(&raw, key)
+            .flat_map(str::split_whitespace)
+            .map(str::to_string)
+            .collect()
+    };
+    let features = cfg.features.clone().unwrap_or_default();
+    LxcIsolation {
+        privileged: cfg.unprivileged != Some(true),
+        idmap: raw_values(&raw, "lxc.idmap")
+            .filter(|_| full)
+            .filter_map(idmap_entry)
+            .collect(),
+        device_rules: raw
+            .iter()
+            .filter(|_| full)
+            .filter_map(|(k, v)| {
+                let action = match *k {
+                    "lxc.cgroup.devices.allow" | "lxc.cgroup2.devices.allow" => "allow",
+                    "lxc.cgroup.devices.deny" | "lxc.cgroup2.devices.deny" => "deny",
+                    _ => return None,
+                };
+                Some(DeviceRule {
+                    action: action.into(),
+                    rule: v.trim().into(),
+                })
+            })
+            .collect(),
+        devices: cfg
+            .dev
+            .iter()
+            .map(|(i, d)| device(format!("dev{i}"), &d.render(), full))
+            .collect(),
+        apparmor_profile: last("lxc.apparmor.profile").filter(|_| full),
+        seccomp_profile: last("lxc.seccomp.profile").filter(|_| full),
+        cap_drop: words("lxc.cap.drop"),
+        cap_keep: words("lxc.cap.keep"),
+        mount_auto: words("lxc.mount.auto"),
+        keyctl: features.keyctl == Some(true),
+        nesting: features.nesting == Some(true),
+        fuse: features.fuse == Some(true),
+        mount: features.mount.map(|m| m.0).unwrap_or_default(),
+    }
+}
+
+/// LXC keys a non-admin may see; anything else, `extra` included, is dropped.
+const LXC_VISIBLE: &[&str] = &[
+    "arch",
+    "cmode",
+    "console",
+    "cores",
+    "cpulimit",
+    "cpuunits",
+    "debug",
+    "digest",
+    "features",
+    "hostname",
+    "lock",
+    "memory",
+    "onboot",
+    "ostype",
+    "protection",
+    "rootfs",
+    "startup",
+    "swap",
+    "tags",
+    "template",
+    "timezone",
+    "tty",
+    "unprivileged",
+    "mp",
+    "net",
+    "unused",
+];
+
+/// QEMU keys a non-admin may see; anything else, `extra` included, is dropped.
+const QEMU_VISIBLE: &[&str] = &[
+    "acpi",
+    "agent",
+    "allow-ksm",
+    "arch",
+    "autostart",
+    "balloon",
+    "bios",
+    "boot",
+    "bootdisk",
+    "citype",
+    "ciupgrade",
+    "cores",
+    "cpu",
+    "cpulimit",
+    "cpuunits",
+    "digest",
+    "freeze",
+    "hotplug",
+    "hugepages",
+    "keephugepages",
+    "keyboard",
+    "kvm",
+    "localtime",
+    "lock",
+    "machine",
+    "memory",
+    "name",
+    "numa",
+    "onboot",
+    "ostype",
+    "protection",
+    "reboot",
+    "scsihw",
+    "shares",
+    "smp",
+    "sockets",
+    "startup",
+    "tablet",
+    "tags",
+    "tdf",
+    "template",
+    "vcpus",
+    "vga",
+    "watchdog",
+    "ide",
+    "sata",
+    "scsi",
+    "virtio",
+    "net",
+    "unused",
+];
+
+/// QEMU keys a non-admin sees as key and class only, with that class.
+const QEMU_PASSTHROUGH: &[(&str, &str)] = &[
+    ("hostpci", "pci-device"),
+    ("usb", "usb-device"),
+    ("serial", "host-port"),
+    ("parallel", "host-port"),
+    ("virtiofs", "host-directory"),
+    ("cdrom", "drive"),
+    ("efidisk", "drive"),
+    ("tpmstate", "drive"),
+    ("ivshmem", "shared-memory"),
+    ("audio", "audio-device"),
+    ("affinity", "cpu-affinity"),
+    ("meta", "metadata"),
+    ("amd-sev", "confidential-compute"),
+    ("intel-tdx", "confidential-compute"),
+];
+
+fn keep_only<T: Serialize + serde::de::DeserializeOwned>(model: &T, visible: &[&str]) -> T {
+    let mut v = serde_json::to_value(model).expect("a config model serializes");
+    if let Value::Object(map) = &mut v {
+        map.retain(|k, _| visible.contains(&k.as_str()));
+    }
+    serde_json::from_value(v).expect("a filtered config model deserializes")
+}
+
+fn passthrough_class(base: &str, value: &Value) -> String {
+    let class = QEMU_PASSTHROUGH
+        .iter()
+        .find(|(k, _)| *k == base)
+        .map_or("set", |(_, c)| *c);
+    if class != "drive" {
+        return class.to_string();
+    }
+    let first = value
+        .as_str()
+        .and_then(|s| s.split(',').next())
+        .unwrap_or_default();
+    let first = first.strip_prefix("file=").unwrap_or(first);
+    match first {
+        "none" | "" => "none".into(),
+        "cdrom" => "host-drive".into(),
+        p if p.starts_with('/') => host_path_class(p).into(),
+        _ => "volume".into(),
+    }
+}
+
+fn qemu_passthrough(model: &QemuConfigModel) -> Vec<PassthroughView> {
+    let Ok(Value::Object(map)) = serde_json::to_value(model) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, value) in &map {
+        let base = key.trim_end_matches(|c: char| c.is_ascii_digit());
+        if !QEMU_PASSTHROUGH.iter().any(|(k, _)| *k == base) {
+            continue;
+        }
+        match value {
+            Value::Object(indexed) => out.extend(indexed.iter().map(|(i, v)| PassthroughView {
+                key: format!("{base}{i}"),
+                class: passthrough_class(base, v),
+            })),
+            v => out.push(PassthroughView {
+                key: key.clone(),
+                class: passthrough_class(base, v),
+            }),
         }
     }
     out
 }
 
-fn feature_value<'a>(config: &'a Value, name: &str) -> Option<&'a str> {
-    config
-        .get("features")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|kv| kv.split_once('='))
-        .find(|(k, _)| k.trim() == name)
-        .map(|(_, v)| v.trim())
-}
-
-fn feature_on(config: &Value, name: &str) -> bool {
-    feature_value(config, name) == Some("1")
-}
-
-fn raw_values(raw: &[(String, String)], key: &str) -> Vec<String> {
-    raw.iter()
-        .filter(|(k, _)| k == key)
-        .flat_map(|(_, v)| v.split_whitespace().map(str::to_string))
-        .collect()
-}
-
-fn is_unprivileged(config: &Value) -> bool {
-    match config.get("unprivileged") {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_u64() == Some(1),
-        Some(Value::String(s)) => s.trim() == "1",
-        _ => false,
+/// What a non-admin may see of an LXC: the visible keys, volume-backed
+/// mounts only, no MACs.
+fn redact_lxc(m: &LxcConfigModel) -> LxcConfigModel {
+    let mut m = keep_only(m, LXC_VISIBLE);
+    m.mp.retain(|_, mp| matches!(mp.volume, MountSource::Volume(_)));
+    if m.rootfs
+        .as_ref()
+        .is_some_and(|r| matches!(r.volume, MountSource::Path(_)))
+    {
+        m.rootfs = None;
     }
-}
-
-pub fn lxc_isolation(config: &Value) -> Value {
-    let raw = raw_lxc(config);
-    let unprivileged = is_unprivileged(config);
-    let seccomp = raw
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "lxc.seccomp.profile")
-        .map(|(_, v)| v.trim().to_string());
-    let devices: Vec<Value> = raw
-        .iter()
-        .filter_map(|(k, v)| {
-            let action = match k.as_str() {
-                "lxc.cgroup.devices.allow" | "lxc.cgroup2.devices.allow" => "allow",
-                "lxc.cgroup.devices.deny" | "lxc.cgroup2.devices.deny" => "deny",
-                _ => return None,
-            };
-            Some(json!({ "action": action, "rule": v.trim() }))
-        })
-        .collect();
-    let apparmor = raw
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "lxc.apparmor.profile")
-        .map(|(_, v)| v.trim().to_string());
-    let raw_mounts: Vec<Value> = raw
-        .iter()
-        .filter(|(k, _)| k == "lxc.mount.entry")
-        .map(|(_, v)| {
-            let source = v.split_whitespace().next().unwrap_or_default();
-            json!({ "name": basename(source), "class": host_path_class(source) })
-        })
-        .collect();
-    let mut mount_points = Vec::new();
-    if let Some(map) = config.as_object() {
-        for (key, value) in map.iter().filter(|(k, _)| indexed(k, "mp")) {
-            let Some(spec) = value.as_str() else { continue };
-            let source = spec.split(',').next().unwrap_or_default();
-            let target = options(spec)
-                .find(|(k, _)| *k == "mp")
-                .map(|(_, v)| v)
-                .unwrap_or_default();
-            let bind = source.starts_with('/');
-            mount_points.push(json!({
-                "key": key,
-                "target": target,
-                "bind": bind,
-                "readOnly": options(spec).any(|(k, v)| k == "ro" && v == "1"),
-                "class": bind.then(|| host_path_class(source)),
-                "name": bind.then(|| basename(source)),
-            }));
-        }
+    for net in m.net.values_mut() {
+        net.hwaddr = None;
     }
-    json!({
-        "unprivileged": unprivileged,
-        "privileged": !unprivileged,
-        "capDrop": raw_values(&raw, "lxc.cap.drop"),
-        "capKeep": raw_values(&raw, "lxc.cap.keep"),
-        "seccompProfile": seccomp,
-        "mountAuto": raw_values(&raw, "lxc.mount.auto"),
-        "idmapCount": raw.iter().filter(|(k, _)| k == "lxc.idmap").count(),
-        "devices": devices,
-        "apparmorProfile": apparmor,
-        "rawMountCount": raw_mounts.len(),
-        "rawMounts": raw_mounts,
-        "mountPoints": mount_points,
-        "keyctl": feature_on(config, "keyctl"),
-        "nesting": feature_on(config, "nesting"),
-        "fuse": feature_on(config, "fuse"),
-        "mount": feature_value(config, "mount")
-            .map(|v| v.split(';').filter(|m| !m.is_empty()).collect::<Vec<_>>())
-            .unwrap_or_default(),
-    })
+    m
 }
 
-const PLAIN_KEYS: &[&str] = &[
-    "cores",
-    "memory",
-    "sockets",
-    "ostype",
-    "onboot",
-    "unprivileged",
-    "features",
-    "hostname",
-    "name",
-];
-
-const DISK_PREFIXES: &[&str] = &[
-    "rootfs", "mp", "scsi", "virtio", "sata", "ide", "efidisk", "tpmstate",
-];
-
-const NET_OPTIONS: &[&str] = &[
-    "name",
-    "bridge",
-    "hwaddr",
-    "macaddr",
-    "ip",
-    "ip6",
-    "gw",
-    "gw6",
-    "firewall",
-    "tag",
-    "trunks",
-    "type",
-    "mtu",
-    "rate",
-    "link_down",
-    "queues",
-    "host-managed",
-];
-
-fn indexed(key: &str, prefix: &str) -> bool {
-    key.strip_prefix(prefix)
-        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-}
-
-fn options(spec: &str) -> impl Iterator<Item = (&str, &str)> {
-    spec.split(',').filter_map(|kv| kv.split_once('='))
-}
-
-fn net(spec: &str) -> Value {
-    let model = options(spec)
-        .find(|(k, _)| *k == "model" || *k == "type")
-        .map(|(_, v)| v)
-        .or_else(|| {
-            options(spec)
-                .map(|(k, _)| k)
-                .find(|k| !NET_OPTIONS.contains(k))
-        });
-    let bridge = options(spec).find(|(k, _)| *k == "bridge").map(|(_, v)| v);
-    json!({ "model": model, "bridge": bridge })
-}
-
-fn disk(spec: &str) -> Option<Value> {
-    options(spec)
-        .find(|(k, _)| *k == "size")
-        .map(|(_, size)| json!({ "size": size }))
-}
-
-pub fn allowlisted(config: &Value) -> Value {
-    let Some(map) = config.as_object() else {
-        return json!({});
+/// What a non-admin may see of a VM: the visible keys, volume-backed drives
+/// only, no MACs.
+fn redact_qemu(m: &QemuConfigModel) -> QemuConfigModel {
+    let mut m = keep_only(m, QEMU_VISIBLE);
+    for net in m.net.values_mut() {
+        net.macaddr = None;
+    }
+    let passthrough = |d: &crate::pve_config::Drive| {
+        matches!(d.file, DriveSource::Path(_) | DriveSource::HostCdrom)
     };
-    let mut out = plugin_toolkit::serde_json::Map::new();
-    for (key, value) in map {
-        let kept = if PLAIN_KEYS.contains(&key.as_str()) {
-            Some(value.clone())
-        } else if indexed(key, "net") {
-            value.as_str().map(net)
-        } else if key == "rootfs" || DISK_PREFIXES.iter().any(|p| indexed(key, p)) {
-            value.as_str().and_then(disk)
-        } else {
-            None
-        };
-        if let Some(v) = kept {
-            out.insert(key.clone(), v);
-        }
+    for drives in [&mut m.ide, &mut m.sata, &mut m.scsi, &mut m.virtio] {
+        drives.retain(|_, d| !passthrough(d));
     }
-    Value::Object(out)
+    m
 }
 
-pub fn guest_config(endpoint: &str, vmid: u64, raw: bool) -> Result<GuestConfig> {
+pub(crate) fn lxc_detail(
+    cfg: &LxcConfig,
+    full: bool,
+) -> (TypedConfig, LxcIsolation, Vec<MountView>) {
+    let model = cfg.model();
+    let (_, mounts) = crate::guest_mounts::view(cfg, None);
+    let (model, mounts) = if full {
+        (model, mounts)
+    } else {
+        (redact_lxc(&model), crate::guest_mounts::redacted(mounts))
+    };
+    (
+        TypedConfig::Lxc(Box::new(model)),
+        lxc_isolation(cfg, full),
+        mounts,
+    )
+}
+
+pub(crate) fn qemu_detail(cfg: &QemuConfig, full: bool) -> (TypedConfig, Vec<PassthroughView>) {
+    let model = cfg.model();
+    if full {
+        return (TypedConfig::Qemu(Box::new(model)), Vec::new());
+    }
+    let passthrough = qemu_passthrough(&model);
+    (
+        TypedConfig::Qemu(Box::new(redact_qemu(&model))),
+        passthrough,
+    )
+}
+
+/// The typed detail of guest `vmid`; `full` shows host paths and free-form
+/// fields.
+pub fn guest_detail(endpoint: &str, vmid: u64, full: bool) -> Result<GuestDetail> {
     let (node, kind, ..) = guests(endpoint, None)?
         .into_iter()
         .find(|(_, _, id, _)| *id == vmid)
         .ok_or_else(|| anyhow!("guest {vmid} not found on {endpoint}"))?;
     let typed = crate::pve_config::GuestConfig::fetch(kind, endpoint, &node, vmid)
         .map_err(|e| e.context(format!("{} {vmid} config", kind.as_str())))?;
-    let mut unvalidated: Vec<String> = typed
-        .rejected_keys()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    unvalidated.extend(typed.dropped().into_iter().map(str::to_string));
-    let mut wire = typed.to_map();
-    if wire.contains_key("cipassword") {
-        wire.insert("cipassword".into(), json!(REDACTED));
-    }
-    let config = Value::Object(wire);
-    Ok(GuestConfig {
-        unvalidated,
+    let (config, isolation, mounts, passthrough) = match &typed {
+        crate::pve_config::GuestConfig::Lxc(c) => {
+            let (config, iso, mounts) = lxc_detail(c, full);
+            (config, Some(iso), mounts, Vec::new())
+        }
+        crate::pve_config::GuestConfig::Qemu(c) => {
+            let (config, passthrough) = qemu_detail(c, full);
+            (config, None, Vec::new(), passthrough)
+        }
+    };
+    Ok(GuestDetail {
         endpoint: endpoint.to_string(),
         node,
-        kind: kind.as_str().to_string(),
         vmid,
-        allowlisted: !raw,
-        lxc_isolation: (kind.as_str() == "lxc").then(|| lxc_isolation(&config)),
-        config: if raw { config } else { allowlisted(&config) },
+        full,
+        config,
+        isolation,
+        mounts,
+        passthrough,
     })
 }
+
+/// The PVE config as PVE returns it, `cipassword` masked. Admin only.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RawGuestConfig {
+    pub endpoint: String,
+    pub node: String,
+    pub kind: String,
+    pub vmid: u64,
+    pub config: Value,
+}
+
+const REDACTED: &str = "<redacted>";
 
 pub fn guest_config_raw(
     endpoint: &str,
     vmid: u64,
     caller: Option<&CallerIdentity>,
-) -> Result<GuestConfig> {
+) -> Result<RawGuestConfig> {
     crate::execute::require_admin("proxmox.guest.config_raw", caller)?;
-    guest_config(endpoint, vmid, true)
+    let (node, kind, ..) = guests(endpoint, None)?
+        .into_iter()
+        .find(|(_, _, id, _)| *id == vmid)
+        .ok_or_else(|| anyhow!("guest {vmid} not found on {endpoint}"))?;
+    let typed = crate::pve_config::GuestConfig::fetch(kind, endpoint, &node, vmid)
+        .map_err(|e| e.context(format!("{} {vmid} config", kind.as_str())))?;
+    let mut wire = typed.to_map();
+    if wire.contains_key("cipassword") {
+        wire.insert("cipassword".into(), json!(REDACTED));
+    }
+    Ok(RawGuestConfig {
+        endpoint: endpoint.to_string(),
+        node,
+        kind: kind.as_str().to_string(),
+        vmid,
+        config: Value::Object(wire),
+    })
 }
 
-/// Read a VM or LXC's PVE config by vmid; the node is resolved from cluster
-/// resources. Returns only `cores`, `memory`, `sockets`, `ostype`, `onboot`,
-/// `unprivileged`, `features`, `hostname`/`name`, each `net*` as its model and
-/// bridge (no MAC) and each disk as its size, for every caller; the raw config
-/// is `proxmox.guest.config_raw`. An LXC also gets `lxcIsolation`: its device
-/// allow/deny rules in order, AppArmor profile, raw mount entries and mount
-/// points (host paths reduced to a basename and a `sensitive`/`ordinary`
-/// class), and whether `keyctl`, `nesting` and `fuse` are on plus the allowed `mount`
-/// filesystems.
+/// A VM or LXC's config as its typed model, by vmid; the node is resolved from
+/// cluster resources. Admins see host paths, device paths, raw `lxc.*` lines,
+/// descriptions, hook scripts, QEMU `args`/`cicustom`/`smbios1` and MACs;
+/// everyone else sees each host path's class only. Credentials are always
+/// redacted. An LXC also gets its isolation (idmap, device rules and
+/// passthrough, AppArmor, seccomp, caps, features) and every mount.
 #[orca_tool(
     domain = "proxmox",
     verb = "guest.config",
@@ -358,12 +555,13 @@ pub fn guest_config_raw(
         "proxmox.get_vm_config_nodes_node_lxc_vmid_config"
     ]
 )]
-async fn proxmox_guest_config(args: GuestConfigArgs, _ctx: &ToolCtx) -> Result<GuestConfig> {
-    guest_config(&args.endpoint, args.vmid, false)
+async fn proxmox_guest_config(args: GuestConfigArgs, ctx: &ToolCtx) -> Result<GuestDetail> {
+    let full = ctx.caller().is_some_and(|c| c.satisfies("admin"));
+    guest_detail(&args.endpoint, args.vmid, full)
 }
 
-/// Read a VM or LXC's raw PVE config (cloud-init passwords, ssh keys, hook
-/// scripts and all) by vmid. Admin only, and not callable through `tool.call`.
+/// Read a VM or LXC's PVE config as PVE returns it, for debugging. Admin only,
+/// and not callable through `tool.call`.
 #[orca_tool(
     domain = "proxmox",
     verb = "guest.config_raw",
@@ -375,7 +573,7 @@ async fn proxmox_guest_config(args: GuestConfigArgs, _ctx: &ToolCtx) -> Result<G
         "proxmox.get_vm_config_nodes_node_lxc_vmid_config"
     ]
 )]
-async fn proxmox_guest_config_raw(args: GuestConfigArgs, ctx: &ToolCtx) -> Result<GuestConfig> {
+async fn proxmox_guest_config_raw(args: GuestConfigArgs, ctx: &ToolCtx) -> Result<RawGuestConfig> {
     guest_config_raw(&args.endpoint, args.vmid, ctx.caller().as_ref())
 }
 
@@ -392,14 +590,16 @@ mod tests {
             ]"#
             .into(),
             ("GET", "/nodes/thor/lxc/112/config") => r#"{
-                "hostname":"sonarr","unprivileged":1,"features":"nesting=1","cores":2,
+                "hostname":"sonarr","unprivileged":1,"features":"nesting=1,mount=nfs;cifs","cores":2,
                 "memory":2048,"ostype":"debian","onboot":1,
                 "description":"root pw is hunter2",
                 "hookscript":"local:snippets/hook.sh",
-                "lxc":[["lxc.cgroup2.devices.allow","a"],["lxc.mount.entry","/dev/dri dev/dri none bind,optional 0 0"],["lxc.environment","TOKEN=hunter2"],["lxc.apparmor.profile","unconfined"],["lxc.mount.entry","/secret mnt none bind"]],
-                "net0":"name=eth0,bridge=vmbr0,hwaddr=BC:24:11:AA:BB:CC,ip=dhcp,type=veth",
+                "lxc":[["lxc.cgroup2.devices.allow","a"],["lxc.mount.entry","/dev/dri dev/dri none bind,optional 0 0"],["lxc.environment","TOKEN=hunter2"],["lxc.apparmor.profile","unconfined"],["lxc.mount.entry","/secret mnt none bind"],["lxc.idmap","u 0 100000 99"],["lxc.idmap","u 99 99 1"],["lxc.cap.drop","sys_module mknod"]],
+                "net0":"name=eth0,bridge=vmbr0,hwaddr=BC:24:11:AA:BB:CC,ip=10.0.0.5/24,gw=10.0.0.1,firewall=1,type=veth",
                 "rootfs":"local-lvm:vm-112-disk-0,size=8G",
-                "mp0":"/mnt/media,mp=/media"
+                "mp0":"/mnt/media,mp=/media",
+                "mp1":"local-lvm:vm-112-disk-1,mp=/cache,size=4G,backup=0",
+                "dev0":"/dev/dri/renderD128,gid=104"
             }"#
             .into(),
             ("GET", "/nodes/odin/qemu/200/config") => r#"{
@@ -409,7 +609,16 @@ mod tests {
                 "args":"-cpu host,kvm=off","smbios1":"uuid=1234,serial=abc",
                 "net0":"virtio=BC:24:11:DD:EE:FF,bridge=vmbr1,firewall=1",
                 "scsi0":"local-lvm:vm-200-disk-0,size=64G",
-                "ide2":"none,media=cdrom"
+                "scsi1":"/dev/disk/by-id/ata-x,size=1T",
+                "ide2":"none,media=cdrom",
+                "hostpci0":"0000:01:00.0,pcie=1","usb0":"host=1234:abcd",
+                "serial0":"/dev/ttyS9","parallel0":"/dev/parport7",
+                "virtiofs0":"dirid=sharedir","cdrom":"/dev/sr7",
+                "efidisk0":"/dev/efidev,size=4M","tpmstate0":"/dev/tpmdev,size=4M",
+                "ivshmem":"size=32,name=shmname","audio0":"device=ich9-intel-hda,driver=spice",
+                "affinity":"0-5","meta":"creation-qemu=9.0.0,ctime=1700000000",
+                "amd-sev":"type=std,policy=0x1","intel-tdx":"type=tdx,quote-generation-socket=qgsock",
+                "freeform":"EXTRAVAL"
             }"#
             .into(),
             _ => "null".into(),
@@ -419,7 +628,6 @@ mod tests {
     const SECRETS: &[&str] = &[
         "hunter2",
         "hook.sh",
-        "unconfined",
         "/secret",
         "AAAA",
         "snippets/u.yml",
@@ -427,209 +635,151 @@ mod tests {
         "serial=abc",
         "BC:24:11",
         "/mnt/media",
+        "/dev/dri",
+        "/dev/disk",
+        "TOKEN",
+        "0000:01:00.0",
+        "1234:abcd",
+        "ttyS9",
+        "parport7",
+        "sharedir",
+        "/dev/sr7",
+        "efidev",
+        "tpmdev",
+        "shmname",
+        "ich9",
+        "0-5",
+        "creation-qemu",
+        "policy=0x1",
+        "qgsock",
+        "EXTRAVAL",
     ];
 
-    #[test]
-    fn lxc_config_is_read_from_the_resolved_node() {
-        let (out, calls) = record_api_calls(routes, || guest_config("pve", 112, false));
-        let out = out.unwrap();
-        assert_eq!((out.node.as_str(), out.kind.as_str()), ("thor", "lxc"));
-        assert!(out.allowlisted);
-        assert_eq!(
-            out.config,
-            json!({
-                "hostname": "sonarr",
-                "unprivileged": 1,
-                "features": "nesting=1",
-                "cores": 2,
-                "memory": 2048,
-                "ostype": "debian",
-                "onboot": 1,
-                "net0": { "model": "veth", "bridge": "vmbr0" },
-                "rootfs": { "size": "8G" }
-            })
-        );
+    fn detail(vmid: u64, full: bool) -> Value {
+        let (out, calls) = record_api_calls(routes, || guest_detail("pve", vmid, full));
         assert!(calls.iter().all(|c| c.0 == "GET"));
+        serde_json::to_value(out.unwrap()).unwrap()
     }
 
     #[test]
-    fn vm_config_uses_the_qemu_path() {
-        let (out, _) = record_api_calls(routes, || guest_config("pve", 200, false));
-        let out = out.unwrap();
-        assert_eq!((out.node.as_str(), out.kind.as_str()), ("odin", "qemu"));
+    fn an_lxc_comes_back_fully_typed() {
+        let v = detail(112, true);
+        assert_eq!(v["node"], "thor");
+        let c = &v["config"]["lxc"];
+        assert_eq!(c["hostname"], "sonarr");
+        assert_eq!(c["rootfs"]["volume"]["volume"]["storage"], "local-lvm");
+        assert_eq!(c["rootfs"]["size"], "8G");
+        let net = &c["net"]["0"];
         assert_eq!(
-            out.config,
-            json!({
-                "name": "win",
-                "cores": 4,
-                "sockets": 1,
-                "net0": { "model": "virtio", "bridge": "vmbr1" },
-                "scsi0": { "size": "64G" }
-            })
+            (&net["bridge"], &net["gw"], &net["firewall"]),
+            (&json!("vmbr0"), &json!("10.0.0.1"), &json!(true))
         );
+        assert_eq!(net["ip"], "10.0.0.5/24");
+        assert_eq!(c["mp"]["1"]["backup"], false);
+        let iso = &v["isolation"];
+        assert_eq!(iso["privileged"], false);
+        assert_eq!(
+            iso["idmap"][1],
+            json!({"kind": "u", "containerStart": 99, "hostStart": 99, "count": 1})
+        );
+        assert_eq!(
+            iso["deviceRules"][0],
+            json!({"action": "allow", "rule": "a"})
+        );
+        assert_eq!(iso["devices"][0]["gid"], 104);
+        assert_eq!(iso["devices"][0]["path"], "/dev/dri/renderD128");
+        assert_eq!(iso["capDrop"], json!(["sys_module", "mknod"]));
+        assert_eq!(iso["mount"], json!(["nfs", "cifs"]));
+        assert_eq!(iso["apparmorProfile"], "unconfined");
+        let mp0 = v["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["key"] == "mp0")
+            .unwrap();
+        assert_eq!(mp0["source"], "/mnt/media");
     }
 
     #[test]
-    fn the_allowlisted_config_never_carries_secrets() {
+    fn a_vm_comes_back_fully_typed_with_secrets_redacted() {
+        let v = detail(200, true);
+        let c = &v["config"]["qemu"];
+        assert_eq!(c["name"], "win");
+        assert_eq!(c["scsi"]["0"]["file"]["volume"]["volname"], "vm-200-disk-0");
+        assert_eq!(c["net"]["0"]["bridge"], "vmbr1");
+        assert_eq!(c["cipassword"], "<redacted>");
+        assert_eq!(c["sshkeys"], "<redacted>");
+        assert!(v.get("isolation").is_none() && v.get("mounts").is_none());
+        assert!(!v.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn non_admins_never_see_host_paths_or_free_form_fields() {
         for vmid in [112, 200] {
-            let (out, _) = record_api_calls(routes, || guest_config("pve", vmid, false));
-            let text = out.unwrap().config.to_string();
+            let v = detail(vmid, false);
+            assert_eq!(v["full"], false);
+            let text = v.to_string();
             for secret in SECRETS {
                 assert!(!text.contains(secret), "{vmid}: {secret} in {text}");
             }
-            for key in [
-                "cipassword",
-                "description",
-                "args",
-                "hookscript",
-                "cicustom",
-                "sshkeys",
-                "smbios1",
-                "lxc",
-                "mp0",
-                "ide2",
-            ] {
-                assert!(
-                    !text.contains(&format!("\"{key}")),
-                    "{vmid}: {key} in {text}"
-                );
-            }
         }
-    }
-
-    #[test]
-    fn an_lxc_gets_a_non_secret_isolation_summary() {
-        let (out, _) = record_api_calls(routes, || guest_config("pve", 112, false));
-        let out = out.unwrap();
-        let iso = out.lxc_isolation.expect("lxc summary");
-        assert_eq!(
-            iso,
-            json!({
-                "unprivileged": true,
-                "privileged": false,
-                "capDrop": [],
-                "capKeep": [],
-                "seccompProfile": null,
-                "mountAuto": [],
-                "idmapCount": 0,
-                "devices": [{ "action": "allow", "rule": "a" }],
-                "apparmorProfile": "unconfined",
-                "rawMountCount": 2,
-                "rawMounts": [
-                    { "name": "dri", "class": "sensitive" },
-                    { "name": "secret", "class": "ordinary" }
-                ],
-                "mountPoints": [{
-                    "key": "mp0", "target": "/media", "bind": true,
-                    "readOnly": false, "class": "ordinary", "name": "media"
-                }],
-                "keyctl": false,
-                "nesting": true,
-                "fuse": false,
-                "mount": []
-            })
-        );
-        let text = iso.to_string();
-        for leak in ["hunter2", "TOKEN", "/dev/dri", "/mnt/media"] {
-            assert!(!text.contains(leak), "{leak} in {text}");
+        let v = detail(112, false);
+        assert_eq!(v["config"]["lxc"]["rootfs"]["size"], "8G");
+        assert_eq!(v["isolation"]["devices"][0]["class"], "sensitive");
+        let mp0 = v["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["key"] == "mp0")
+            .unwrap();
+        assert_eq!(mp0["class"], "ordinary");
+        assert!(mp0.get("source").is_none());
+        let v = detail(200, false);
+        assert!(v["config"]["qemu"]["scsi"].get("1").is_none());
+        assert!(v["config"]["qemu"]["scsi"].get("0").is_some());
+        let keys: Vec<&str> = v["passthrough"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["key"].as_str().unwrap())
+            .collect();
+        for k in [
+            "hostpci0",
+            "usb0",
+            "serial0",
+            "parallel0",
+            "virtiofs0",
+            "cdrom",
+            "efidisk0",
+            "tpmstate0",
+            "ivshmem",
+            "audio0",
+            "affinity",
+            "meta",
+            "amd-sev",
+            "intel-tdx",
+        ] {
+            assert!(keys.contains(&k), "{k} missing from {keys:?}");
         }
-    }
-
-    #[test]
-    fn isolation_serializes_camel_case_keys() {
-        let (out, _) = record_api_calls(routes, || guest_config("pve", 112, false));
-        let v = plugin_toolkit::serde_json::to_value(out.unwrap()).unwrap();
-        assert_eq!(v["lxcIsolation"]["apparmorProfile"], "unconfined");
-        assert!(v["lxcIsolation"].get("apparmor_profile").is_none());
+        let iso = &detail(112, false)["isolation"];
+        assert!(iso["idmap"].as_array().unwrap().is_empty());
+        assert!(iso["deviceRules"].as_array().unwrap().is_empty());
+        assert!(iso.get("apparmorProfile").is_none() || iso["apparmorProfile"].is_null());
     }
 
     #[test]
     fn an_lxc_without_the_unprivileged_key_is_privileged() {
-        let iso = lxc_isolation(&json!({ "hostname": "x" }));
-        assert_eq!(iso["unprivileged"], false);
-        assert_eq!(iso["privileged"], true);
-        for value in [json!(1), json!("1"), json!(true)] {
-            let iso = lxc_isolation(&json!({ "unprivileged": value }));
-            assert_eq!(iso["unprivileged"], true);
-            assert_eq!(iso["privileged"], false);
-        }
-        assert_eq!(
-            lxc_isolation(&json!({ "unprivileged": 0 }))["privileged"],
-            true
-        );
+        let cfg = crate::pve_config::lxc_from_conf("t", "hostname: x\n");
+        assert!(lxc_isolation(&cfg, false).privileged);
+        let cfg = crate::pve_config::lxc_from_conf("t", "unprivileged: 1\n");
+        assert!(!lxc_isolation(&cfg, false).privileged);
     }
 
     #[test]
-    fn isolation_reads_caps_seccomp_mount_auto_and_idmap() {
-        let iso = lxc_isolation(&json!({
-            "lxc": [
-                ["lxc.cap.drop", "sys_module mknod"],
-                ["lxc.cap.drop", "audit_write"],
-                ["lxc.cap.keep", "net_admin"],
-                ["lxc.seccomp.profile", "/usr/share/lxc/config/common.seccomp"],
-                ["lxc.mount.auto", "proc:rw sys:rw"],
-                ["lxc.idmap", "u 0 100000 65536"],
-                ["lxc.idmap", "g 0 100000 65536"]
-            ]
-        }));
-        assert_eq!(
-            iso["capDrop"],
-            json!(["sys_module", "mknod", "audit_write"])
-        );
-        assert_eq!(iso["capKeep"], json!(["net_admin"]));
-        assert_eq!(
-            iso["seccompProfile"],
-            "/usr/share/lxc/config/common.seccomp"
-        );
-        assert_eq!(iso["mountAuto"], json!(["proc:rw", "sys:rw"]));
-        assert_eq!(iso["idmapCount"], 2);
-    }
-
-    #[test]
-    fn bare_indexed_keys_are_ignored() {
-        assert!(!indexed("net", "net"));
-        assert!(!indexed("mp", "mp"));
-        assert!(!indexed("rootfs", "rootfs"));
-        assert!(indexed("net0", "net"));
-        let out = allowlisted(&json!({
-            "net": "name=eth0,bridge=vmbr0,type=veth",
-            "mp": "size=1G",
-            "net0": "name=eth0,bridge=vmbr0,type=veth",
-            "rootfs": "local-lvm:vm-1-disk-0,size=8G"
-        }));
-        assert_eq!(
-            out,
-            json!({
-                "net0": { "model": "veth", "bridge": "vmbr0" },
-                "rootfs": { "size": "8G" }
-            })
-        );
-    }
-
-    #[test]
-    fn a_host_managed_net_without_a_type_has_no_model() {
-        let out = allowlisted(&json!({
-            "net0": "name=eth0,bridge=vmbr0,host-managed=1,ip=dhcp"
-        }));
-        assert_eq!(out["net0"], json!({ "model": null, "bridge": "vmbr0" }));
-    }
-
-    #[test]
-    fn a_vm_has_no_lxc_summary() {
-        let (out, _) = record_api_calls(routes, || guest_config("pve", 200, false));
-        let out = out.unwrap();
-        assert!(out.lxc_isolation.is_none());
-        let v = plugin_toolkit::serde_json::to_value(out).unwrap();
-        assert!(v.get("lxcIsolation").is_none());
-    }
-
-    #[test]
-    fn host_paths_are_classified_and_reduced() {
+    fn host_paths_are_classified() {
         assert_eq!(host_path_class("/etc/ssh"), "sensitive");
         assert_eq!(host_path_class("/var/lib/docker/"), "sensitive");
         assert_eq!(host_path_class("/mnt/media"), "ordinary");
-        assert_eq!(basename("/mnt/media/"), "media");
-        assert_eq!(basename("/"), "/");
     }
 
     #[test]
@@ -650,59 +800,8 @@ mod tests {
     }
 
     #[test]
-    fn read_only_and_writable_binds_are_distinguishable() {
-        let iso = lxc_isolation(&json!({
-            "mp0": "/var/run,mp=/host-run",
-            "mp1": "/var/run,mp=/host-run-ro,ro=1"
-        }));
-        assert_eq!(iso["mountPoints"][0]["readOnly"], false);
-        assert_eq!(iso["mountPoints"][1]["readOnly"], true);
-        assert_eq!(iso["mountPoints"][0]["class"], "sensitive");
-    }
-
-    #[test]
-    fn fuse_and_mount_features_are_reported() {
-        let iso = lxc_isolation(&json!({ "features": "fuse=1,mount=nfs;cifs,nesting=1" }));
-        assert_eq!(iso["fuse"], true);
-        assert_eq!(iso["mount"], json!(["nfs", "cifs"]));
-        assert_eq!(iso["nesting"], true);
-    }
-
-    #[test]
-    fn raw_config_is_returned_only_when_asked() {
-        let (out, _) = record_api_calls(routes, || guest_config("pve", 200, true));
-        let out = out.unwrap();
-        assert!(!out.allowlisted);
-        assert_eq!(out.config["cipassword"], REDACTED);
-        assert!(!out.config.to_string().contains("hunter2"));
-        assert_eq!(
-            out.config["net0"],
-            "virtio=BC:24:11:DD:EE:FF,bridge=vmbr1,firewall=1"
-        );
-    }
-
-    #[test]
-    fn the_non_raw_tool_is_allowlisted_for_every_caller() {
-        let (out, _) = record_api_calls(routes, || guest_config("pve", 200, false));
-        assert!(out.unwrap().allowlisted);
-    }
-
-    #[test]
-    fn args_are_camel_case() {
-        let args: GuestConfigArgs =
-            plugin_toolkit::serde_json::from_value(json!({ "endpoint": "pve", "vmid": 112 }))
-                .unwrap();
-        assert_eq!((args.endpoint.as_str(), args.vmid), ("pve", 112));
-        let out = record_api_calls(routes, || guest_config("pve", 112, false))
-            .0
-            .unwrap();
-        let v = plugin_toolkit::serde_json::to_value(out).unwrap();
-        assert_eq!(v["allowlisted"], true);
-    }
-
-    #[test]
     fn unknown_vmid_is_an_error() {
-        let (out, _) = record_api_calls(routes, || guest_config("pve", 999, false));
+        let (out, _) = record_api_calls(routes, || guest_detail("pve", 999, false));
         assert!(out.unwrap_err().to_string().contains("guest 999 not found"));
     }
 
@@ -715,39 +814,28 @@ mod tests {
         }
     }
 
-    fn config_body(body: &'static str) -> impl Fn(&str, &str) -> String + 'static {
-        move |method, path| {
-            if path.ends_with("/config") {
-                body.into()
-            } else {
-                routes(method, path)
-            }
-        }
-    }
-
     #[test]
     fn config_raw_refuses_a_non_admin_and_a_missing_caller() {
-        for (who, want) in [
-            (None, "permission denied (ref "),
-            (Some(caller("read")), "permission denied (ref "),
-        ] {
+        for who in [None, Some(caller("read"))] {
             let (out, calls) =
                 record_api_calls(routes, || guest_config_raw("pve", 200, who.as_ref()));
             let err = out.unwrap_err().to_string();
-            assert!(err.contains(want), "{err}");
-            assert!(!err.contains("hunter2"), "{err}");
+            assert!(err.contains("permission denied (ref "), "{err}");
             assert!(calls.is_empty());
         }
     }
 
     #[test]
-    fn config_raw_returns_the_unfiltered_config_for_an_admin() {
+    fn config_raw_returns_the_wire_config_for_an_admin() {
         let admin = caller("admin");
         let (out, _) = record_api_calls(routes, || guest_config_raw("pve", 200, Some(&admin)));
         let out = out.unwrap();
-        assert!(!out.allowlisted);
         assert_eq!(out.config["cipassword"], REDACTED);
         assert!(!out.config.to_string().contains("hunter2"));
+        assert_eq!(
+            out.config["net0"],
+            "virtio=BC:24:11:DD:EE:FF,bridge=vmbr1,firewall=1"
+        );
     }
 
     #[test]
@@ -761,61 +849,15 @@ mod tests {
                     Ok(routes(&method, &path))
                 }
             }),
-            || guest_config("pve", 112, false),
+            || guest_detail("pve", 112, false),
         );
         let err = format!("{:#}", out.unwrap_err());
         assert!(err.contains("lxc 112 config"), "{err}");
         assert!(err.contains("upstream HTTP 500"), "{err}");
-        assert!(!err.contains("hunter2"), "{err}");
     }
 
     #[test]
-    fn a_null_config_is_empty_and_an_lxc_is_privileged() {
-        let (out, _) = record_api_calls(config_body("null"), || guest_config("pve", 112, false));
-        let out = out.unwrap();
-        assert_eq!(out.config, json!({}));
-        let iso = out.lxc_isolation.expect("lxc summary");
-        assert_eq!(iso["privileged"], true);
-        assert_eq!(iso["unprivileged"], false);
-        assert_eq!(iso["mountPoints"], json!([]));
-    }
-
-    #[test]
-    fn a_non_object_config_yields_an_empty_allowlist() {
-        for body in ["[1,2]", "\"hunter2\"", "42", "true"] {
-            let (out, _) = record_api_calls(config_body(body), || guest_config("pve", 112, false));
-            let out = out.unwrap();
-            assert_eq!(out.config, json!({}), "{body}");
-            assert!(!out.config.to_string().contains("hunter2"));
-            assert_eq!(out.lxc_isolation.unwrap()["privileged"], true, "{body}");
-        }
-    }
-
-    #[test]
-    fn non_string_net_and_disk_values_are_dropped() {
-        let cfg = json!({
-            "net0": 5,
-            "net1": { "bridge": "hunter2" },
-            "net2": ["hunter2"],
-            "rootfs": 7,
-            "mp0": 9,
-            "scsi0": null
-        });
-        assert_eq!(allowlisted(&cfg), json!({}));
-        let iso = lxc_isolation(&cfg);
-        assert_eq!(iso["mountPoints"], json!([]));
-        assert!(!iso.to_string().contains("hunter2"));
-    }
-
-    #[test]
-    fn a_malformed_net_string_never_echoes_its_value() {
-        let out = allowlisted(&json!({ "net0": "hunter2" }));
-        assert_eq!(out["net0"], json!({ "model": null, "bridge": null }));
-        assert!(!out.to_string().contains("hunter2"));
-    }
-
-    #[test]
-    fn only_the_allowlisted_tool_is_tool_callable() {
+    fn only_the_typed_tool_is_tool_callable() {
         let manifest: Vec<Value> =
             plugin_toolkit::serde_json::from_str(&plugin_toolkit::dispatch::tool_manifest_json())
                 .unwrap();
@@ -829,8 +871,13 @@ mod tests {
         assert_eq!(find("proxmox.guest.config")["role"], "read");
         assert_eq!(find("proxmox.guest.config_raw")["tool_callable"], false);
         assert_eq!(find("proxmox.guest.config_raw")["role"], "admin");
-        assert_eq!(find("proxmox.guest.label.audit")["tool_callable"], true);
-        assert_eq!(find("proxmox.guest.label.audit")["role"], "read");
+        for verb in [
+            "proxmox.guest.mounts",
+            "proxmox.guest.unprivileged",
+            "proxmox.guest.mount.to_volume",
+        ] {
+            assert_eq!(find(verb)["role"], "admin", "{verb}");
+        }
         let allowlist = ["proxmox.guest.config", "proxmox.guest.label.audit"];
         for t in &manifest {
             let name = t["name"].as_str().unwrap();

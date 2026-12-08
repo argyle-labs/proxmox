@@ -33,6 +33,33 @@ pub trait PveStr: Sized {
     fn render(&self) -> String;
 }
 
+/// The typed model serializes these as their PVE string form.
+macro_rules! string_model {
+    ($($t:ty),+ $(,)?) => {$(
+        impl Serialize for $t {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(&PveStr::render(self))
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $t {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(d)?;
+                <$t as PveStr>::parse_str(&s).map_err(serde::de::Error::custom)
+            }
+        }
+
+        impl schemars::JsonSchema for $t {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                stringify!($t).into()
+            }
+            fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                String::json_schema(generator)
+            }
+        }
+    )+};
+}
+
 macro_rules! json_via_str {
     ($($t:ty),+ $(,)?) => {$(
         impl PveValue for $t {
@@ -156,6 +183,8 @@ macro_rules! validated_str {
                 f.write_str(&self.0)
             }
         }
+
+        string_model!($name);
     };
 }
 
@@ -208,6 +237,19 @@ validated_str!(
     }
 );
 
+impl AbsPath {
+    /// Whether the path is `/dev` or under it, as written or as it resolves
+    /// on this host.
+    pub fn is_device(&self) -> bool {
+        let under_dev = |p: &str| p == "/dev" || p.starts_with("/dev/");
+        under_dev(self.as_str())
+            || std::fs::canonicalize(self.as_str())
+                .ok()
+                .and_then(|r| r.to_str().map(under_dev))
+                .unwrap_or(false)
+    }
+}
+
 validated_str!(
     /// The guest notes field; the only value allowed to span lines.
     Description,
@@ -243,6 +285,28 @@ pub struct Secret(Text);
 impl Secret {
     pub fn expose(&self) -> &str {
         self.0.as_str()
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str("<redacted>")
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::parse_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+impl schemars::JsonSchema for Secret {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Secret".into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
     }
 }
 
@@ -430,7 +494,9 @@ fn is_prop_key(s: &str) -> bool {
 
 /// `storage:volname`; volname is `[A-Za-z0-9._+-]` components joined by `/`,
 /// none of them empty, `.` or `..`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
 pub struct VolumeId {
     storage: StorageId,
     volname: String,
@@ -499,6 +565,7 @@ macro_rules! pve_enum {
         }
 
         json_via_str!($name);
+        string_model!($name);
     };
 }
 
@@ -641,6 +708,8 @@ impl PveStr for u16 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropText(String);
 
+string_model!(PropText, IpConfig);
+
 impl PveStr for PropText {
     fn parse_str(s: &str) -> Result<Self, Invalid> {
         if s.len() > 4096 || s.chars().any(char::is_control) {
@@ -711,7 +780,7 @@ impl PveStr for IpAddr {
 }
 
 /// `;`-separated VLAN ids.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Trunks(pub Vec<u16>);
 
 impl PveStr for Trunks {
@@ -731,7 +800,7 @@ impl PveStr for Trunks {
 }
 
 /// `;`-separated mount options; may be empty (`mountoptions=`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MountOptions(pub Vec<MountOption>);
 
 impl PveStr for MountOptions {
@@ -752,7 +821,7 @@ impl PveStr for MountOptions {
 }
 
 /// `;`-separated filesystem types in `features: mount=`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FsTypes(pub Vec<String>);
 
 impl PveStr for FsTypes {
@@ -773,7 +842,8 @@ impl PveStr for FsTypes {
 }
 
 /// Where an LXC mount point's data lives.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub enum MountSource {
     Volume(VolumeId),
     /// Bind mount or device.
@@ -797,7 +867,7 @@ impl PveStr for MountSource {
 }
 
 /// LXC `rootfs` and `mp[n]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MountPoint {
     pub volume: MountSource,
     pub mp: Option<GuestPath>,
@@ -881,7 +951,7 @@ impl PveStr for MountPoint {
 }
 
 /// LXC `net[n]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LxcNet {
     pub name: Option<Iface>,
     pub bridge: Option<Iface>,
@@ -964,7 +1034,7 @@ impl PveStr for LxcNet {
 }
 
 /// LXC `features`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Features {
     pub fuse: Option<bool>,
     pub keyctl: Option<bool>,
@@ -1010,7 +1080,8 @@ impl PveStr for Features {
 }
 
 /// What backs a QEMU drive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub enum DriveSource {
     /// `none`: an empty CD-ROM drive.
     Empty,
@@ -1041,7 +1112,7 @@ impl PveStr for DriveSource {
 }
 
 /// QEMU `scsi[n]` / `virtio[n]` / `sata[n]` / `ide[n]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Drive {
     pub file: DriveSource,
     pub media: Option<Media>,
@@ -1053,7 +1124,7 @@ pub struct Drive {
     pub ro: Option<bool>,
     pub ssd: Option<bool>,
     /// Remaining allowlisted drive options, each a [`Token`].
-    pub other: BTreeMap<&'static str, Token>,
+    pub other: BTreeMap<String, Token>,
 }
 
 const DRIVE_KEYS: &[&str] = &[
@@ -1136,7 +1207,7 @@ impl PveStr for Drive {
                 "ro" => d.ro = Some(prop_bool(v)?),
                 "ssd" => d.ssd = Some(prop_bool(v)?),
                 _ => {
-                    d.other.insert(k, Token::parse_str(v)?);
+                    d.other.insert(k.to_string(), Token::parse_str(v)?);
                 }
             }
         }
@@ -1144,7 +1215,11 @@ impl PveStr for Drive {
         Ok(d)
     }
     fn render(&self) -> String {
-        let mut rest: Vec<_> = self.other.iter().map(|(k, v)| (*k, v.render())).collect();
+        let mut rest: Vec<_> = self
+            .other
+            .iter()
+            .filter_map(|(k, v)| Some((*DRIVE_KEYS.iter().find(|d| *d == k)?, v.render())))
+            .collect();
         push(&mut rest, "media", &self.media);
         push(&mut rest, "size", &self.size);
         push(&mut rest, "discard", &self.discard);
@@ -1158,7 +1233,7 @@ impl PveStr for Drive {
 }
 
 /// QEMU `net[n]`: `<model>=<mac>` or `model=<model>`, plus options.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QemuNet {
     pub model: NicModel,
     pub macaddr: Option<Mac>,
@@ -1264,7 +1339,7 @@ impl PveStr for QemuNet {
 }
 
 /// QEMU `agent`: `[enabled=]<bool>` plus options; PVE may send a bare int.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Agent {
     pub enabled: bool,
     pub freeze_fs: Option<bool>,
@@ -1313,7 +1388,7 @@ impl PveStr for Agent {
 }
 
 /// QEMU `memory`: `[current=]<MiB>`; older PVE sends a bare int.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QemuMemory {
     pub current: u64,
 }
@@ -1334,7 +1409,7 @@ json_via_str!(QemuMemory, Agent);
 json_via_prop!(MountPoint, LxcNet, Features, Drive, QemuNet);
 
 /// LXC `lxc`: raw `lxc.*` config lines as `[key, value]` pairs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LxcRaw(pub Vec<(LxcRawKey, Text)>);
 
 validated_str!(
@@ -1386,7 +1461,7 @@ impl PveValue for LxcRaw {
 // ── Unknown keys ───────────────────────────────────────────────────────────
 
 /// Value of a key the schema does not know. A closed set: nothing nests.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum ExtraValue {
     Str(Text),
     Int(i64),
@@ -1422,7 +1497,7 @@ impl PveValue for ExtraValue {
 }
 
 /// Keys outside the schema, name-validated (`^[a-z][a-z0-9_-]{0,63}$`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Extra(BTreeMap<String, ExtraValue>);
 
 impl Extra {
@@ -1530,7 +1605,7 @@ fn index_of(key: &str, prefix: &str, max: u16) -> Option<u16> {
 
 macro_rules! guest_config {
     (
-        $(#[$m:meta])* $name:ident {
+        $(#[$m:meta])* $name:ident / $model:ident {
             $($key:literal => $field:ident : $ty:ty,)*
         }
         indexed {
@@ -1599,6 +1674,22 @@ macro_rules! guest_config {
                 self.rejected.is_empty() && self.dropped.is_empty() && self.extra.is_empty()
             }
 
+            /// Refuse a config that is not fully typed, naming the keys: a key
+            /// dropped from both a plan and its read-back would compare equal.
+            pub fn require_fully_typed(&self, what: &str) -> anyhow::Result<()> {
+                if self.is_fully_typed() {
+                    return Ok(());
+                }
+                let bad: Vec<&str> = self
+                    .rejected
+                    .keys()
+                    .chain(self.dropped.iter())
+                    .chain(self.extra.0.keys())
+                    .map(String::as_str)
+                    .collect();
+                anyhow::bail!("{what} config keys are not fully typed ({}); refusing to plan from them", bad.join(", "))
+            }
+
             /// The PVE wire shape; `rejected` values are gone and not re-emitted.
             pub fn to_map(&self) -> Map<String, Value> {
                 let mut map = Map::new();
@@ -1621,6 +1712,38 @@ macro_rules! guest_config {
             }
         }
 
+        /// The typed model of [`
+        #[doc = stringify!($name)]
+        /// `]: every known key with its typed value, indexed keys by index,
+        /// unknown keys as `extra`, and the names of keys that failed validation.
+        #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+        pub struct $model {
+            $(#[serde(rename = $key, default, skip_serializing_if = "Option::is_none")]
+            pub $field: Option<$ty>,)*
+            $(#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+            pub $ifield: BTreeMap<u16, $ity>,)*
+            #[serde(default, skip_serializing_if = "Extra::is_empty")]
+            pub extra: Extra,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub unvalidated: Vec<String>,
+        }
+
+        impl $name {
+            pub fn model(&self) -> $model {
+                $model {
+                    $($field: self.$field.clone(),)*
+                    $($ifield: self.$ifield.clone(),)*
+                    extra: self.extra.clone(),
+                    unvalidated: self
+                        .rejected
+                        .keys()
+                        .cloned()
+                        .chain(self.dropped.iter().cloned())
+                        .collect(),
+                }
+            }
+        }
+
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 self.to_map().serialize(s)
@@ -1637,7 +1760,7 @@ const MAX_IDE: u16 = 4;
 
 guest_config!(
     /// `GET /nodes/{node}/lxc/{vmid}/config`.
-    LxcConfig {
+    LxcConfig / LxcConfigModel {
         "arch" => arch: LxcArch,
         "cmode" => cmode: Cmode,
         "console" => console: bool,
@@ -1679,7 +1802,7 @@ guest_config!(
 
 guest_config!(
     /// `GET /nodes/{node}/qemu/{vmid}/config`.
-    QemuConfig {
+    QemuConfig / QemuConfigModel {
         "acpi" => acpi: bool,
         "affinity" => affinity: PropText,
         "agent" => agent: Agent,
@@ -1914,6 +2037,13 @@ impl GuestConfig {
             }
         };
         Ok(Self::from_map_ctx(kind, &ctx, &map))
+    }
+
+    pub fn require_fully_typed(&self, what: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Lxc(c) => c.require_fully_typed(what),
+            Self::Qemu(c) => c.require_fully_typed(what),
+        }
     }
 
     /// Whether every key was typed and kept.
@@ -2664,6 +2794,8 @@ macro_rules! cluster_prop {
         #[derive(Debug, Clone, Default, PartialEq, Eq)]
         pub struct $name(BTreeMap<&'static str, String>);
 
+        string_model!($name);
+
         impl $name {
             const KEYS: &'static [&'static str] = &[$($k),+];
 
@@ -2753,7 +2885,7 @@ json_via_str!(Token);
 
 guest_config!(
     /// `GET /cluster/options` (datacenter.cfg).
-    ClusterOptions {
+    ClusterOptions / ClusterOptionsModel {
         "bwlimit" => bwlimit: BwLimit,
         "consent-text" => consent_text: Description,
         "console" => console: ConsoleViewer,

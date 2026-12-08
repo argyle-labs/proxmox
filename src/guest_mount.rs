@@ -757,11 +757,9 @@ impl CtConf {
 /// Build a [`CtConf`] from the `data` of `GET .../config` and `GET .../pending`.
 fn parse_ct_conf(config: &Value, pending: &Value) -> Result<CtConf, String> {
     let config = LxcConfig::from_map(config.as_object().ok_or("CT config is not an object")?);
-    if let Some(why) = config.rejected.get("lxc") {
-        return Err(format!(
-            "CT config raw lxc entries failed validation: {why}"
-        ));
-    }
+    config
+        .require_fully_typed("CT")
+        .map_err(|e| format!("{e:#}"))?;
     let digest = config.digest.ok_or("CT config has no valid digest")?;
     let raw_entries = config
         .lxc
@@ -1802,6 +1800,29 @@ mod tests {
             fake.calls(),
             [
                 r#"put [("digest", "0123456789abcdef0123456789abcdef01234567"), ("mp3", "/srv/new,mp=/mnt/b,backup=0,ro=1"), ("delete", "mp5")]"#
+            ]
+        );
+    }
+
+    #[test]
+    fn narrowing_a_share_source_rewrites_the_same_slot_to_the_subfolder() {
+        let c = ct_conf(
+            &[(
+                "mp2",
+                Some("/srv/backups,mp=/backups,backup=0"),
+                None,
+                false,
+            )],
+            &[],
+        );
+        let fake = Fake::new(vec![c]);
+        let s = spec("bind", "/srv/backups/baldur", "/backups", "");
+        rt().block_on(apply_with(&fake, 110, &s, classify(&s).unwrap()))
+            .unwrap();
+        assert_eq!(
+            fake.calls(),
+            [
+                r#"put [("digest", "0123456789abcdef0123456789abcdef01234567"), ("mp2", "/srv/backups/baldur,mp=/backups,backup=0")]"#
             ]
         );
     }

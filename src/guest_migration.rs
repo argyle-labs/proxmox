@@ -379,16 +379,7 @@ fn read(endpoint: &str, cluster: Option<&str>, located: &[Located], vmid: u64) -
         .clone();
     let typed = GuestConfig::fetch(kind, endpoint, &node, vmid)
         .map_err(|e| e.context(format!("{} {vmid} config", kind.as_str())))?;
-    if !typed.is_fully_typed() {
-        let mut bad: Vec<&str> = typed.rejected_keys();
-        bad.extend(typed.dropped());
-        bad.extend(typed.extra().keys());
-        bail!(
-            "{} {vmid} config keys are not fully typed ({}); refusing to plan a carry-over from them",
-            kind.as_str(),
-            bad.join(", ")
-        );
-    }
+    typed.require_fully_typed(&format!("{} {vmid}", kind.as_str()))?;
     let wire = typed.to_map();
     let cfg = string_map(&wire);
     let guest = MigrationGuest {
