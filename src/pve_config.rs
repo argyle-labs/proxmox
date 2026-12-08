@@ -237,6 +237,19 @@ validated_str!(
     }
 );
 
+impl AbsPath {
+    /// Whether the path is `/dev` or under it, as written or as it resolves
+    /// on this host.
+    pub fn is_device(&self) -> bool {
+        let under_dev = |p: &str| p == "/dev" || p.starts_with("/dev/");
+        under_dev(self.as_str())
+            || std::fs::canonicalize(self.as_str())
+                .ok()
+                .and_then(|r| r.to_str().map(under_dev))
+                .unwrap_or(false)
+    }
+}
+
 validated_str!(
     /// The guest notes field; the only value allowed to span lines.
     Description,

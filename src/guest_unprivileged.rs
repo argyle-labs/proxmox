@@ -171,6 +171,9 @@ pub fn plan(
     bind_check: &dyn Fn(&AbsPath) -> Result<(), String>,
 ) -> Result<UnprivilegedPlan> {
     cfg.require_fully_typed(&format!("CT {vmid}"))?;
+    if cfg.digest.is_none() {
+        bail!("CT {vmid} config has no digest; refusing to plan without one");
+    }
     let already_unprivileged = cfg.unprivileged == Some(true);
     let applied: Vec<String> = PVE_DEFAULT_IDMAP.iter().map(|s| s.to_string()).collect();
     let idmap_gap = (idmap != applied.as_slice()).then(|| {
@@ -192,7 +195,7 @@ pub fn plan(
         .mp
         .iter()
         .filter_map(|(i, m)| match &m.volume {
-            MountSource::Path(p) if p.as_str().starts_with("/dev/") => {
+            MountSource::Path(p) if p.is_device() => {
                 dangerous.push(Gap {
                     item: format!("mp{i}"),
                     why: format!("device bind {p} is carried over unchecked by the bind roots"),
@@ -459,7 +462,8 @@ async fn prepare<I: ConvertIo>(io: &I, plan: &UnprivilegedPlan, caller: &str) ->
         bail!("CT {vmid} did not stop");
     }
     audit(caller, vmid, "stop", "stopped");
-    if io.digest().await? != plan.digest {
+    let now = io.digest().await?;
+    if now.is_none() || now != plan.digest {
         bail!("CT {vmid} config changed since the plan; plan again");
     }
     let archive = io.backup().await.context("backup failed")?;
@@ -997,14 +1001,31 @@ mod tests {
 
     #[test]
     fn a_dev_bind_is_dangerous() {
-        let cfg = crate::pve_config::lxc_from_conf("t", "mp0: /dev/sdb1,mp=/data\n");
-        let p = plan(1, "n", &cfg, &fleet(), &under_srv).unwrap();
-        assert_eq!(p.dangerous[0].item, "mp0");
+        for src in ["/dev/sdb1", "/dev"] {
+            let conf = format!("digest: {}\nmp0: {src},mp=/data\n", "0".repeat(40));
+            let cfg = crate::pve_config::lxc_from_conf("t", &conf);
+            let p = plan(1, "n", &cfg, &fleet(), &under_srv).unwrap();
+            assert_eq!(p.dangerous[0].item, "mp0", "{src}");
+        }
+    }
+
+    #[test]
+    fn a_config_without_a_digest_is_refused() {
+        let cfg = crate::pve_config::lxc_from_conf("t", "arch: amd64\n");
+        assert!(plan(1, "n", &cfg, &fleet(), &under_srv).is_err());
+        let fake = Fake {
+            digest: None,
+            ..Default::default()
+        };
+        assert!(run(&fake).is_err());
     }
 
     #[test]
     fn the_pve_default_idmap_on_a_clean_ct_has_no_gaps() {
-        let cfg = crate::pve_config::lxc_from_conf("t", "arch: amd64\nmp0: /srv/a,mp=/a\n");
+        let cfg = crate::pve_config::lxc_from_conf(
+            "t",
+            "digest: 0123456789abcdef0123456789abcdef01234567\narch: amd64\nmp0: /srv/a,mp=/a\n",
+        );
         let default: Vec<String> = PVE_DEFAULT_IDMAP.iter().map(|s| s.to_string()).collect();
         let p = plan(1, "n", &cfg, &default, &under_srv).unwrap();
         assert!(p.idmap_gap.is_none() && p.dangerous.is_empty());
@@ -1029,7 +1050,10 @@ mod tests {
 
     #[test]
     fn an_unprivileged_ct_has_nothing_to_do() {
-        let cfg = crate::pve_config::lxc_from_conf("t", "unprivileged: 1\n");
+        let cfg = crate::pve_config::lxc_from_conf(
+            "t",
+            "digest: 0123456789abcdef0123456789abcdef01234567\nunprivileged: 1\n",
+        );
         let p = plan(1, "n", &cfg, &fleet(), &under_srv).unwrap();
         assert!(p.already_unprivileged && p.steps.is_empty());
     }

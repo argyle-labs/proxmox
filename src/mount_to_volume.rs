@@ -51,7 +51,7 @@ pub fn plan(
     let MountSource::Path(old) = &current.volume else {
         bail!("CT {vmid} {key} is already a volume");
     };
-    if old.as_str().starts_with("/dev/") {
+    if old.is_device() {
         bail!("CT {vmid} {key} is a device, not a host directory");
     }
     if size_gib == 0 {
@@ -284,6 +284,7 @@ async fn proxmox_guest_mount_to_volume(
         vmid: args.vmid,
     };
     let (cfg, digest) = io.conf().await?;
+    cfg.require_fully_typed(&format!("CT {}", args.vmid))?;
     let p = plan(
         args.vmid,
         &cfg,
