@@ -1661,6 +1661,22 @@ macro_rules! guest_config {
                 self.rejected.is_empty() && self.dropped.is_empty() && self.extra.is_empty()
             }
 
+            /// Refuse a config that is not fully typed, naming the keys: a key
+            /// dropped from both a plan and its read-back would compare equal.
+            pub fn require_fully_typed(&self, what: &str) -> anyhow::Result<()> {
+                if self.is_fully_typed() {
+                    return Ok(());
+                }
+                let bad: Vec<&str> = self
+                    .rejected
+                    .keys()
+                    .chain(self.dropped.iter())
+                    .chain(self.extra.0.keys())
+                    .map(String::as_str)
+                    .collect();
+                anyhow::bail!("{what} config keys are not fully typed ({}); refusing to plan from them", bad.join(", "))
+            }
+
             /// The PVE wire shape; `rejected` values are gone and not re-emitted.
             pub fn to_map(&self) -> Map<String, Value> {
                 let mut map = Map::new();
@@ -2008,6 +2024,13 @@ impl GuestConfig {
             }
         };
         Ok(Self::from_map_ctx(kind, &ctx, &map))
+    }
+
+    pub fn require_fully_typed(&self, what: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Lxc(c) => c.require_fully_typed(what),
+            Self::Qemu(c) => c.require_fully_typed(what),
+        }
     }
 
     /// Whether every key was typed and kept.

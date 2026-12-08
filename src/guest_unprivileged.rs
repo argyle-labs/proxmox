@@ -139,6 +139,9 @@ pub struct UnprivilegedPlan {
     pub raw_keys: Vec<RawKey>,
     pub carried: Carried,
     pub steps: Vec<String>,
+    /// sha256 of everything above; execution must echo it as `planDigest`,
+    /// so an accepted item covers exactly the value the dry run showed.
+    pub plan_digest: String,
 }
 
 fn raw_key_gap(key: &str, value: &str) -> Option<String> {
@@ -166,7 +169,8 @@ pub fn plan(
     cfg: &LxcConfig,
     idmap: &[String],
     bind_check: &dyn Fn(&AbsPath) -> Result<(), String>,
-) -> UnprivilegedPlan {
+) -> Result<UnprivilegedPlan> {
+    cfg.require_fully_typed(&format!("CT {vmid}"))?;
     let already_unprivileged = cfg.unprivileged == Some(true);
     let applied: Vec<String> = PVE_DEFAULT_IDMAP.iter().map(|s| s.to_string()).collect();
     let idmap_gap = (idmap != applied.as_slice()).then(|| {
@@ -188,7 +192,14 @@ pub fn plan(
         .mp
         .iter()
         .filter_map(|(i, m)| match &m.volume {
-            MountSource::Path(p) if !p.as_str().starts_with("/dev/") => Some(HostBind {
+            MountSource::Path(p) if p.as_str().starts_with("/dev/") => {
+                dangerous.push(Gap {
+                    item: format!("mp{i}"),
+                    why: format!("device bind {p} is carried over unchecked by the bind roots"),
+                });
+                None
+            }
+            MountSource::Path(p) => Some(HostBind {
                 key: format!("mp{i}"),
                 source: p.to_string(),
                 target: m.mp.as_ref().map(|t| t.to_string()).unwrap_or_default(),
@@ -247,10 +258,11 @@ pub fn plan(
             ),
             "refuse unless the restored lxc.*, mpN and devN match the plan".into(),
             format!("start CT {vmid} and wait for it to run"),
+            "leave the CT in the power state it started in".into(),
             "on any failure after the backup, stop the CT and restore the original archive".into(),
         ]
     };
-    UnprivilegedPlan {
+    let mut plan = UnprivilegedPlan {
         vmid,
         node: node.to_string(),
         digest: cfg.digest.as_ref().map(PveStr::render),
@@ -266,16 +278,27 @@ pub fn plan(
         raw_keys,
         carried: Carried::of(cfg),
         steps,
-    }
+        plan_digest: String::new(),
+    };
+    plan.plan_digest = plugin_toolkit::hash::sha256_hex(&serde_json::to_vec(&plan)?);
+    Ok(plan)
 }
 
 /// Refused unless every gap in `plan` is accepted: the idmap gap by flag,
 /// each dangerous item by name.
 pub fn check_accepted(
     plan: &UnprivilegedPlan,
+    plan_digest: Option<&str>,
     idmap_gap: bool,
     dangerous: &[String],
 ) -> Result<()> {
+    if plan_digest != Some(plan.plan_digest.as_str()) {
+        bail!(
+            "CT {} plan is now {}; dry-run again and pass that as planDigest",
+            plan.vmid,
+            plan.plan_digest
+        );
+    }
     if let Some(gap) = &plan.idmap_gap
         && !idmap_gap
     {
@@ -309,6 +332,8 @@ pub struct Archive {
 
 /// The PVE calls a conversion makes.
 pub(crate) trait ConvertIo {
+    /// Whether the CT runs now.
+    async fn is_running(&self) -> Result<bool>;
     /// Ask the CT to stop; a stopped CT is left alone.
     async fn stop(&self) -> Result<()>;
     /// Whether the CT reports stopped within the wait.
@@ -316,6 +341,7 @@ pub(crate) trait ConvertIo {
     async fn digest(&self) -> Result<Option<String>>;
     async fn backup(&self) -> Result<Archive>;
     async fn protect(&self, volid: &str, on: bool) -> Result<()>;
+    async fn protected(&self, volid: &str) -> Result<bool>;
     /// Restore `archive` over the CT; `convert` carries the unprivileged
     /// `features`, `None` restores the archive as it was.
     async fn restore(&self, archive: &str, convert: Option<&str>) -> Result<()>;
@@ -342,6 +368,9 @@ pub struct UnprivilegedApplied {
 
 /// What differs between the restored config and the plan, if anything.
 fn restored_mismatch(plan: &UnprivilegedPlan, after: &LxcConfig) -> Option<String> {
+    if let Err(e) = after.require_fully_typed("the restored CT") {
+        return Some(format!("{e:#}"));
+    }
     if after.unprivileged != Some(true) {
         return Some("the restored CT is not unprivileged".into());
     }
@@ -359,16 +388,38 @@ fn restored_mismatch(plan: &UnprivilegedPlan, after: &LxcConfig) -> Option<Strin
     (!diffs.is_empty()).then(|| format!("the restored config differs in {}", diffs.join(", ")))
 }
 
-async fn restart<I: ConvertIo>(io: &I, caller: &str, vmid: u64) {
-    let outcome = match io.start().await {
-        Ok(()) => "started again; nothing changed".to_string(),
-        Err(e) => format!("start again failed: {e:#}"),
+/// Put the CT back in the power state it started in.
+async fn settle<I: ConvertIo>(io: &I, caller: &str, vmid: u64, was_running: bool) -> Result<()> {
+    let outcome = if was_running {
+        io.start().await.map(|()| "started")
+    } else {
+        match io.stop().await {
+            Ok(()) if io.stopped().await? => Ok("stopped"),
+            Ok(()) => Err(anyhow!("CT {vmid} did not stop")),
+            Err(e) => Err(e),
+        }
     };
-    audit(caller, vmid, "restart", &outcome);
+    audit(
+        caller,
+        vmid,
+        "power",
+        &match &outcome {
+            Ok(s) => format!("{s}, as it was"),
+            Err(e) => format!("restoring the power state failed: {e:#}"),
+        },
+    );
+    outcome.map(drop)
 }
 
-/// Stop the CT, then restore `archive` over it, retrying the restore.
-async fn recover<I: ConvertIo>(io: &I, caller: &str, vmid: u64, archive: &Archive) -> Result<()> {
+/// Stop the CT, restore `archive` over it retrying the restore, then put the
+/// power state back.
+async fn recover<I: ConvertIo>(
+    io: &I,
+    caller: &str,
+    vmid: u64,
+    archive: &Archive,
+    was_running: bool,
+) -> Result<()> {
     io.stop().await?;
     if !io.stopped().await? {
         bail!("CT {vmid} did not stop; not restoring over a running CT");
@@ -384,7 +435,7 @@ async fn recover<I: ConvertIo>(io: &I, caller: &str, vmid: u64, archive: &Archiv
                     "rollback-restore",
                     &format!("ok on attempt {attempt}"),
                 );
-                return io.start().await;
+                return settle(io, caller, vmid, was_running).await;
             }
             Err(e) => {
                 audit(
@@ -400,6 +451,27 @@ async fn recover<I: ConvertIo>(io: &I, caller: &str, vmid: u64, archive: &Archiv
     Err(last.unwrap_or_else(|| anyhow!("no restore attempted")))
 }
 
+/// Everything before the first change: stop, digest check, backup, protect.
+async fn prepare<I: ConvertIo>(io: &I, plan: &UnprivilegedPlan, caller: &str) -> Result<Archive> {
+    let vmid = plan.vmid;
+    io.stop().await?;
+    if !io.stopped().await? {
+        bail!("CT {vmid} did not stop");
+    }
+    audit(caller, vmid, "stop", "stopped");
+    if io.digest().await? != plan.digest {
+        bail!("CT {vmid} config changed since the plan; plan again");
+    }
+    let archive = io.backup().await.context("backup failed")?;
+    audit(caller, vmid, "backup", &archive.volid);
+    io.protect(&archive.volid, true).await?;
+    if !io.protected(&archive.volid).await? {
+        bail!("{} did not come back protected", archive.volid);
+    }
+    audit(caller, vmid, "protect", &archive.volid);
+    Ok(archive)
+}
+
 /// Run `plan` through `io` for `caller`.
 pub(crate) async fn convert<I: ConvertIo>(
     io: &I,
@@ -407,35 +479,30 @@ pub(crate) async fn convert<I: ConvertIo>(
     caller: &str,
 ) -> Result<UnprivilegedApplied> {
     let vmid = plan.vmid;
-    io.stop()
-        .await
-        .inspect_err(|_| audit(caller, vmid, "stop", "failed; nothing changed"))?;
-    if !io.stopped().await? {
-        audit(caller, vmid, "stop", "did not stop; nothing changed");
-        bail!("CT {vmid} did not stop; conversion refused");
-    }
-    audit(caller, vmid, "stop", "stopped");
-    let now = io.digest().await?;
-    if now != plan.digest {
-        audit(caller, vmid, "digest", "changed since the plan; refused");
-        restart(io, caller, vmid).await;
-        bail!("CT {vmid} config changed since the plan; plan again");
-    }
-    let archive = match io.backup().await {
+    let was_running = io.is_running().await.inspect_err(|e| {
+        audit(
+            caller,
+            vmid,
+            "status",
+            &format!("failed: {e:#}; nothing changed"),
+        )
+    })?;
+    let archive = match prepare(io, plan, caller).await {
         Ok(a) => a,
         Err(e) => {
-            audit(caller, vmid, "backup", "failed; refused");
-            restart(io, caller, vmid).await;
-            return Err(e.context(format!("CT {vmid}: backup failed, conversion refused")));
+            audit(
+                caller,
+                vmid,
+                "prepare",
+                &format!("refused: {e:#}; nothing changed"),
+            );
+            let power = match settle(io, caller, vmid, was_running).await {
+                Ok(()) => String::new(),
+                Err(p) => format!("; its power state was not restored: {p:#}"),
+            };
+            return Err(e.context(format!("CT {vmid}: conversion refused{power}")));
         }
     };
-    audit(caller, vmid, "backup", &archive.volid);
-    if let Err(e) = io.protect(&archive.volid, true).await {
-        audit(caller, vmid, "protect", "failed; refused");
-        restart(io, caller, vmid).await;
-        return Err(e.context(format!("CT {vmid}: could not protect {}", archive.volid)));
-    }
-    audit(caller, vmid, "protect", &archive.volid);
     let converted = async {
         io.restore(&archive.path, Some(&plan.features)).await?;
         audit(caller, vmid, "restore-unprivileged", "ok");
@@ -448,6 +515,9 @@ pub(crate) async fn convert<I: ConvertIo>(
             bail!("CT {vmid} is not running after the conversion");
         }
         audit(caller, vmid, "health", "running");
+        if !was_running {
+            settle(io, caller, vmid, false).await?;
+        }
         Ok(())
     }
     .await;
@@ -458,26 +528,28 @@ pub(crate) async fn convert<I: ConvertIo>(
             "convert",
             &format!("failed: {e:#}; rolling back"),
         );
-        return Err(match recover(io, caller, vmid, &archive).await {
-            Ok(()) => {
-                let note = match io.protect(&archive.volid, false).await {
-                    Ok(()) => String::new(),
-                    Err(u) => format!("; {} is still protected: {u:#}", archive.volid),
-                };
-                audit(caller, vmid, "rollback", "restored the original archive");
-                e.context(format!(
-                    "CT {vmid}: restored the original from {}{note}",
-                    archive.volid
-                ))
-            }
-            Err(r) => {
-                audit(caller, vmid, "rollback", &format!("failed: {r:#}"));
-                e.context(format!(
-                    "CT {vmid}: rollback from {} failed: {r:#}; the archive stays protected",
-                    archive.volid
-                ))
-            }
-        });
+        return Err(
+            match recover(io, caller, vmid, &archive, was_running).await {
+                Ok(()) => {
+                    let note = match io.protect(&archive.volid, false).await {
+                        Ok(()) => String::new(),
+                        Err(u) => format!("; {} is still protected: {u:#}", archive.volid),
+                    };
+                    audit(caller, vmid, "rollback", "restored the original archive");
+                    e.context(format!(
+                        "CT {vmid}: restored the original from {}{note}",
+                        archive.volid
+                    ))
+                }
+                Err(r) => {
+                    audit(caller, vmid, "rollback", &format!("failed: {r:#}"));
+                    e.context(format!(
+                        "CT {vmid}: rollback from {} failed: {r:#}; the archive stays protected",
+                        archive.volid
+                    ))
+                }
+            },
+        );
     }
     let warning = io
         .protect(&archive.volid, false)
@@ -542,6 +614,10 @@ impl PveConvert {
 }
 
 impl ConvertIo for PveConvert {
+    async fn is_running(&self) -> Result<bool> {
+        Ok(self.status()? == "running")
+    }
+
     async fn stop(&self) -> Result<()> {
         if self.status()? == "stopped" {
             return Ok(());
@@ -582,10 +658,22 @@ impl ConvertIo for PveConvert {
                 "node": self.node,
                 "storage": self.storage,
                 "volume": volid,
-                "body": { "protected": u8::from(on) },
+                "body": { "protected": on },
             }),
         )
         .map(drop)
+    }
+
+    async fn protected(&self, volid: &str) -> Result<bool> {
+        let info: serde_json::Value = plugin_toolkit::api::call(
+            "proxmox.get_info_nodes_node_storage_storage_content_volume",
+            &self.endpoint,
+            json!({ "node": self.node, "storage": self.storage, "volume": volid }),
+        )?;
+        Ok(
+            matches!(info.get("protected"), Some(serde_json::Value::Bool(true)))
+                || info.get("protected").and_then(|v| v.as_u64()) == Some(1),
+        )
     }
 
     async fn restore(&self, archive: &str, convert: Option<&str>) -> Result<()> {
@@ -668,6 +756,9 @@ pub struct GuestUnprivilegedArgs {
     #[arg(long = "accept-dangerous")]
     #[serde(default)]
     pub accept_dangerous: Vec<String>,
+    /// The `planDigest` of the dry run being executed.
+    #[arg(long)]
+    pub plan_digest: Option<String>,
     #[arg(long)]
     #[serde(default)]
     pub execute: bool,
@@ -696,7 +787,8 @@ fn bind_check_for(endpoint: &str, node: &str) -> impl Fn(&AbsPath) -> Result<(),
 /// `lxc.*`/`mpN`/`devN` match the plan, start and check it runs; any failure
 /// after the backup stops the CT and restores the original. Host-path binds
 /// are never shifted. Executing needs `acceptIdmapGap` when the restore cannot
-/// apply the wanted idmap, and each dangerous item named in `acceptDangerous`.
+/// apply the wanted idmap, each dangerous item named in `acceptDangerous`, and
+/// the dry run's `planDigest`. The CT ends in the power state it started in.
 #[orca_tool(
     domain = "proxmox",
     verb = "guest.unprivileged",
@@ -736,7 +828,7 @@ async fn proxmox_guest_unprivileged(
         &cfg,
         &idmap,
         &bind_check_for(&args.endpoint, &ct.node),
-    );
+    )?;
     if !args.execute || p.already_unprivileged {
         let changes = p
             .steps
@@ -758,7 +850,12 @@ async fn proxmox_guest_unprivileged(
     }
     let caller = ctx.caller();
     crate::execute::authorize_execute(TOOL, caller.as_ref())?;
-    check_accepted(&p, args.accept_idmap_gap, &args.accept_dangerous)?;
+    check_accepted(
+        &p,
+        args.plan_digest.as_deref(),
+        args.accept_idmap_gap,
+        &args.accept_dangerous,
+    )?;
     let storage = match &args.storage {
         Some(s) => s.clone(),
         None => crate::unit_provider::default_backup_storage(&args.endpoint, &ct.node)?,
@@ -811,6 +908,7 @@ mod tests {
             &fleet(),
             &under_srv,
         )
+        .unwrap()
     }
 
     #[test]
@@ -860,27 +958,55 @@ mod tests {
     #[test]
     fn gaps_are_accepted_separately_and_dangerous_ones_by_name() {
         let p = njord_plan();
+        let d = Some(p.plan_digest.as_str());
         assert!(
-            check_accepted(&p, false, &[])
+            check_accepted(&p, d, false, &[])
                 .unwrap_err()
                 .to_string()
                 .contains("acceptIdmapGap")
         );
         let some = vec!["mp0".to_string(), "lxc.apparmor.profile".to_string()];
-        let e = check_accepted(&p, true, &some).unwrap_err().to_string();
+        let e = check_accepted(&p, d, true, &some).unwrap_err().to_string();
         assert!(
             e.contains("lxc.seccomp.profile") && !e.contains("mp0:"),
             "{e}"
         );
         let all: Vec<String> = p.dangerous.iter().map(|g| g.item.clone()).collect();
-        assert!(check_accepted(&p, true, &all).is_ok());
+        assert!(check_accepted(&p, d, true, &all).is_ok());
+        assert!(check_accepted(&p, None, true, &all).is_err());
+        assert!(check_accepted(&p, Some("stale"), true, &all).is_err());
+    }
+
+    #[test]
+    fn the_plan_digest_moves_with_any_accepted_value() {
+        let other = NJORD.replace("unconfined", "lxc-container-default-with-nesting");
+        let cfg = crate::pve_config::lxc_from_conf("t", &other);
+        let moved = plan(115, "frigg", &cfg, &fleet(), &under_srv).unwrap();
+        assert_ne!(moved.plan_digest, njord_plan().plan_digest);
+        assert_eq!(njord_plan().plan_digest, njord_plan().plan_digest);
+    }
+
+    #[test]
+    fn a_config_that_is_not_fully_typed_is_refused() {
+        let tab = format!("{NJORD}lxc.mount.entry: /srv/a\tb srv none bind 0 0\n");
+        let cfg = crate::pve_config::lxc_from_conf("t", &tab);
+        let e = plan(115, "frigg", &cfg, &fleet(), &under_srv).unwrap_err();
+        assert!(e.to_string().contains("not fully typed"), "{e}");
+        assert!(restored_mismatch(&njord_plan(), &cfg).is_some());
+    }
+
+    #[test]
+    fn a_dev_bind_is_dangerous() {
+        let cfg = crate::pve_config::lxc_from_conf("t", "mp0: /dev/sdb1,mp=/data\n");
+        let p = plan(1, "n", &cfg, &fleet(), &under_srv).unwrap();
+        assert_eq!(p.dangerous[0].item, "mp0");
     }
 
     #[test]
     fn the_pve_default_idmap_on_a_clean_ct_has_no_gaps() {
         let cfg = crate::pve_config::lxc_from_conf("t", "arch: amd64\nmp0: /srv/a,mp=/a\n");
         let default: Vec<String> = PVE_DEFAULT_IDMAP.iter().map(|s| s.to_string()).collect();
-        let p = plan(1, "n", &cfg, &default, &under_srv);
+        let p = plan(1, "n", &cfg, &default, &under_srv).unwrap();
         assert!(p.idmap_gap.is_none() && p.dangerous.is_empty());
     }
 
@@ -904,16 +1030,18 @@ mod tests {
     #[test]
     fn an_unprivileged_ct_has_nothing_to_do() {
         let cfg = crate::pve_config::lxc_from_conf("t", "unprivileged: 1\n");
-        let p = plan(1, "n", &cfg, &fleet(), &under_srv);
+        let p = plan(1, "n", &cfg, &fleet(), &under_srv).unwrap();
         assert!(p.already_unprivileged && p.steps.is_empty());
     }
 
     struct Fake {
         calls: Mutex<Vec<String>>,
         fail: Vec<&'static str>,
+        was_running: bool,
         running: bool,
         stops: bool,
         rollback_stops: bool,
+        protected: bool,
         digest: Option<String>,
         restored: String,
     }
@@ -923,9 +1051,11 @@ mod tests {
             Self {
                 calls: Mutex::new(Vec::new()),
                 fail: Vec::new(),
+                was_running: true,
                 running: true,
                 stops: true,
                 rollback_stops: true,
+                protected: true,
                 digest: njord_plan().digest,
                 restored: NJORD.replace("arch: amd64", "arch: amd64\nunprivileged: 1"),
             }
@@ -946,6 +1076,9 @@ mod tests {
     }
 
     impl ConvertIo for Fake {
+        async fn is_running(&self) -> Result<bool> {
+            self.hit("is_running").map(|()| self.was_running)
+        }
         async fn stop(&self) -> Result<()> {
             self.hit("stop")
         }
@@ -970,6 +1103,9 @@ mod tests {
         }
         async fn protect(&self, _: &str, on: bool) -> Result<()> {
             self.hit(if on { "protect" } else { "unprotect" })
+        }
+        async fn protected(&self, _: &str) -> Result<bool> {
+            self.hit("protected").map(|()| self.protected)
         }
         async fn restore(&self, _: &str, convert: Option<&str>) -> Result<()> {
             self.hit(if convert.is_some() {
@@ -996,10 +1132,22 @@ mod tests {
             .block_on(convert(fake, &njord_plan(), "op"))
     }
 
-    const HEAD: &[&str] = &["stop", "stopped", "digest", "backup", "protect"];
+    const HEAD: &[&str] = &[
+        "is_running",
+        "stop",
+        "stopped",
+        "digest",
+        "backup",
+        "protect",
+        "protected",
+    ];
 
     fn seq(rest: &[&str]) -> Vec<String> {
         HEAD.iter().chain(rest).map(|s| s.to_string()).collect()
+    }
+
+    fn calls(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
@@ -1021,33 +1169,93 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_backup_or_a_moved_digest_changes_nothing_and_restarts() {
+    fn a_ct_that_was_stopped_ends_stopped() {
         let fake = Fake {
-            fail: vec!["backup"],
+            was_running: false,
             ..Default::default()
         };
-        assert!(run(&fake).unwrap_err().to_string().contains("refused"));
+        run(&fake).unwrap();
         assert_eq!(
             fake.calls(),
-            ["stop", "stopped", "digest", "backup", "start"]
+            seq(&[
+                "restore-unprivileged",
+                "config",
+                "start",
+                "running",
+                "stop",
+                "stopped",
+                "unprotect"
+            ])
         );
-        let fake = Fake {
-            digest: Some("other".into()),
-            ..Default::default()
-        };
-        assert!(
-            run(&fake)
-                .unwrap_err()
-                .to_string()
-                .contains("changed since the plan")
-        );
-        assert_eq!(fake.calls(), ["stop", "stopped", "digest", "start"]);
-        let fake = Fake {
-            stops: false,
-            ..Default::default()
-        };
-        run(&fake).unwrap_err();
-        assert_eq!(fake.calls(), ["stop", "stopped"]);
+    }
+
+    #[test]
+    fn every_refusal_before_the_change_restores_the_power_state() {
+        let cases: Vec<(Fake, &[&str])> = vec![
+            (
+                Fake {
+                    fail: vec!["backup"],
+                    ..Default::default()
+                },
+                &["is_running", "stop", "stopped", "digest", "backup", "start"],
+            ),
+            (
+                Fake {
+                    digest: Some("other".into()),
+                    ..Default::default()
+                },
+                &["is_running", "stop", "stopped", "digest", "start"],
+            ),
+            (
+                Fake {
+                    fail: vec!["digest"],
+                    ..Default::default()
+                },
+                &["is_running", "stop", "stopped", "digest", "start"],
+            ),
+            (
+                Fake {
+                    fail: vec!["stopped"],
+                    ..Default::default()
+                },
+                &["is_running", "stop", "stopped", "start"],
+            ),
+            (
+                Fake {
+                    stops: false,
+                    ..Default::default()
+                },
+                &["is_running", "stop", "stopped", "start"],
+            ),
+            (
+                Fake {
+                    protected: false,
+                    ..Default::default()
+                },
+                &[
+                    "is_running",
+                    "stop",
+                    "stopped",
+                    "digest",
+                    "backup",
+                    "protect",
+                    "protected",
+                    "start",
+                ],
+            ),
+            (
+                Fake {
+                    fail: vec!["digest"],
+                    was_running: false,
+                    ..Default::default()
+                },
+                &["is_running", "stop", "stopped", "digest", "stop", "stopped"],
+            ),
+        ];
+        for (fake, want) in cases {
+            assert!(run(&fake).unwrap_err().to_string().contains("refused"));
+            assert_eq!(fake.calls(), calls(want));
+        }
     }
 
     #[test]

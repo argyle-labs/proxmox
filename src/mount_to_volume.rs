@@ -84,6 +84,7 @@ pub fn plan(
 pub(crate) trait ToVolumeIo {
     async fn conf(&self) -> Result<(LxcConfig, Digest)>;
     async fn put(&self, digest: &Digest, key: &str, value: &str) -> Result<()>;
+    async fn running(&self) -> Result<bool>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -141,6 +142,20 @@ pub(crate) async fn swap<I: ToVolumeIo>(
         .conf()
         .await
         .inspect_err(|e| audit(caller, p.vmid, &p.key, "verify", &format!("failed: {e:#}")))?;
+    if io.running().await? {
+        audit(
+            caller,
+            p.vmid,
+            &p.key,
+            "verify",
+            "failed: the CT started during the swap",
+        );
+        bail!(
+            "CT {} started during the swap, so the read config may hold it pending; check {} by hand",
+            p.vmid,
+            p.key
+        );
+    }
     let index: u16 = p.key[2..].parse()?;
     let slot = after.mp.get(&index);
     if let Some(diff) = slot_mismatch(p, slot) {
@@ -203,6 +218,10 @@ impl ToVolumeIo for PveToVolume {
             (key.to_string(), value.to_string()),
         ];
         crate::backup::put_form(&http, &url, &pairs).await
+    }
+
+    async fn running(&self) -> Result<bool> {
+        Ok(crate::lxc_guest::find_ct(&self.endpoint, self.vmid)?.running)
     }
 }
 
@@ -342,6 +361,7 @@ mod tests {
     struct Fake {
         after: String,
         puts: Mutex<Vec<String>>,
+        started: bool,
     }
 
     impl ToVolumeIo for Fake {
@@ -357,14 +377,22 @@ mod tests {
                 .push(format!("{} {key}={value}", d.render()));
             Ok(())
         }
+        async fn running(&self) -> Result<bool> {
+            Ok(self.started)
+        }
     }
 
     fn run(after: &str) -> (Result<ToVolumeApplied>, Vec<String>) {
+        run_with(after, false)
+    }
+
+    fn run_with(after: &str, started: bool) -> (Result<ToVolumeApplied>, Vec<String>) {
         let p = plan(115, &cfg(PLEX), "mp1", "local-lvm", 8, true).unwrap();
         let digest = cfg(PLEX).digest.unwrap();
         let fake = Fake {
             after: after.into(),
             puts: Mutex::new(Vec::new()),
+            started,
         };
         let out = tokio::runtime::Runtime::new()
             .unwrap()
@@ -393,6 +421,16 @@ mod tests {
     fn swap_fails_when_the_slot_is_not_a_volume_afterwards() {
         let (out, _) = run(PLEX);
         assert!(out.unwrap_err().to_string().contains("not a volume"));
+    }
+
+    #[test]
+    fn swap_refuses_to_verify_a_ct_that_started_meanwhile() {
+        let (out, _) = run_with(PLEX, true);
+        assert!(
+            out.unwrap_err()
+                .to_string()
+                .contains("started during the swap")
+        );
     }
 
     #[test]

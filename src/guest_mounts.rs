@@ -224,6 +224,7 @@ async fn proxmox_guest_mounts(args: GuestMountsArgs, ctx: &ToolCtx) -> Result<Gu
         &ct.node,
         args.vmid,
     )?;
+    typed.require_fully_typed(&format!("CT {}", args.vmid))?;
     let crate::pve_config::GuestConfig::Lxc(cfg) = typed else {
         bail!("guest {} is not an LXC", args.vmid);
     };

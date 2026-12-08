@@ -757,11 +757,9 @@ impl CtConf {
 /// Build a [`CtConf`] from the `data` of `GET .../config` and `GET .../pending`.
 fn parse_ct_conf(config: &Value, pending: &Value) -> Result<CtConf, String> {
     let config = LxcConfig::from_map(config.as_object().ok_or("CT config is not an object")?);
-    if let Some(why) = config.rejected.get("lxc") {
-        return Err(format!(
-            "CT config raw lxc entries failed validation: {why}"
-        ));
-    }
+    config
+        .require_fully_typed("CT")
+        .map_err(|e| format!("{e:#}"))?;
     let digest = config.digest.ok_or("CT config has no valid digest")?;
     let raw_entries = config
         .lxc
