@@ -35,6 +35,16 @@ pub struct GuestDetail {
     /// Every mount, typed as `proxmox.guest.mounts` reports it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<MountView>,
+    /// For non-admins, each host passthrough or host-specific key the config
+    /// sets, as its key and class only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passthrough: Vec<PassthroughView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PassthroughView {
+    pub key: String,
+    pub class: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -81,7 +91,8 @@ pub struct DevicePassthrough {
     pub mode: Option<String>,
 }
 
-/// What separates an LXC from its host.
+/// What separates an LXC from its host. Non-admins get no idmap ranges,
+/// device rules or AppArmor/seccomp profile names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LxcIsolation {
@@ -204,10 +215,12 @@ pub fn lxc_isolation(cfg: &LxcConfig, full: bool) -> LxcIsolation {
     LxcIsolation {
         privileged: cfg.unprivileged != Some(true),
         idmap: raw_values(&raw, "lxc.idmap")
+            .filter(|_| full)
             .filter_map(idmap_entry)
             .collect(),
         device_rules: raw
             .iter()
+            .filter(|_| full)
             .filter_map(|(k, v)| {
                 let action = match *k {
                     "lxc.cgroup.devices.allow" | "lxc.cgroup2.devices.allow" => "allow",
@@ -225,8 +238,8 @@ pub fn lxc_isolation(cfg: &LxcConfig, full: bool) -> LxcIsolation {
             .iter()
             .map(|(i, d)| device(format!("dev{i}"), &d.render(), full))
             .collect(),
-        apparmor_profile: last("lxc.apparmor.profile"),
-        seccomp_profile: last("lxc.seccomp.profile"),
+        apparmor_profile: last("lxc.apparmor.profile").filter(|_| full),
+        seccomp_profile: last("lxc.seccomp.profile").filter(|_| full),
         cap_drop: words("lxc.cap.drop"),
         cap_keep: words("lxc.cap.keep"),
         mount_auto: words("lxc.mount.auto"),
@@ -237,13 +250,165 @@ pub fn lxc_isolation(cfg: &LxcConfig, full: bool) -> LxcIsolation {
     }
 }
 
-/// Drop what only an admin may see: host paths, free-form text and MACs.
-fn redact_lxc(m: &mut LxcConfigModel) {
-    m.description = None;
-    m.hookscript = None;
-    m.lxc = None;
-    m.env = None;
-    m.dev.clear();
+/// LXC keys a non-admin may see; anything else, `extra` included, is dropped.
+const LXC_VISIBLE: &[&str] = &[
+    "arch",
+    "cmode",
+    "console",
+    "cores",
+    "cpulimit",
+    "cpuunits",
+    "debug",
+    "digest",
+    "features",
+    "hostname",
+    "lock",
+    "memory",
+    "onboot",
+    "ostype",
+    "protection",
+    "rootfs",
+    "startup",
+    "swap",
+    "tags",
+    "template",
+    "timezone",
+    "tty",
+    "unprivileged",
+    "mp",
+    "net",
+    "unused",
+];
+
+/// QEMU keys a non-admin may see; anything else, `extra` included, is dropped.
+const QEMU_VISIBLE: &[&str] = &[
+    "acpi",
+    "agent",
+    "allow-ksm",
+    "arch",
+    "autostart",
+    "balloon",
+    "bios",
+    "boot",
+    "bootdisk",
+    "citype",
+    "ciupgrade",
+    "cores",
+    "cpu",
+    "cpulimit",
+    "cpuunits",
+    "digest",
+    "freeze",
+    "hotplug",
+    "hugepages",
+    "keephugepages",
+    "keyboard",
+    "kvm",
+    "localtime",
+    "lock",
+    "machine",
+    "memory",
+    "name",
+    "numa",
+    "onboot",
+    "ostype",
+    "protection",
+    "reboot",
+    "scsihw",
+    "shares",
+    "smp",
+    "sockets",
+    "startup",
+    "tablet",
+    "tags",
+    "tdf",
+    "template",
+    "vcpus",
+    "vga",
+    "watchdog",
+    "ide",
+    "sata",
+    "scsi",
+    "virtio",
+    "net",
+    "unused",
+];
+
+/// QEMU keys a non-admin sees as key and class only, with that class.
+const QEMU_PASSTHROUGH: &[(&str, &str)] = &[
+    ("hostpci", "pci-device"),
+    ("usb", "usb-device"),
+    ("serial", "host-port"),
+    ("parallel", "host-port"),
+    ("virtiofs", "host-directory"),
+    ("cdrom", "drive"),
+    ("efidisk", "drive"),
+    ("tpmstate", "drive"),
+    ("ivshmem", "shared-memory"),
+    ("audio", "audio-device"),
+    ("affinity", "cpu-affinity"),
+    ("meta", "metadata"),
+    ("amd-sev", "confidential-compute"),
+    ("intel-tdx", "confidential-compute"),
+];
+
+fn keep_only<T: Serialize + serde::de::DeserializeOwned>(model: &T, visible: &[&str]) -> T {
+    let mut v = serde_json::to_value(model).expect("a config model serializes");
+    if let Value::Object(map) = &mut v {
+        map.retain(|k, _| visible.contains(&k.as_str()));
+    }
+    serde_json::from_value(v).expect("a filtered config model deserializes")
+}
+
+fn passthrough_class(base: &str, value: &Value) -> String {
+    let class = QEMU_PASSTHROUGH
+        .iter()
+        .find(|(k, _)| *k == base)
+        .map_or("set", |(_, c)| *c);
+    if class != "drive" {
+        return class.to_string();
+    }
+    let first = value
+        .as_str()
+        .and_then(|s| s.split(',').next())
+        .unwrap_or_default();
+    let first = first.strip_prefix("file=").unwrap_or(first);
+    match first {
+        "none" | "" => "none".into(),
+        "cdrom" => "host-drive".into(),
+        p if p.starts_with('/') => host_path_class(p).into(),
+        _ => "volume".into(),
+    }
+}
+
+fn qemu_passthrough(model: &QemuConfigModel) -> Vec<PassthroughView> {
+    let Ok(Value::Object(map)) = serde_json::to_value(model) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, value) in &map {
+        let base = key.trim_end_matches(|c: char| c.is_ascii_digit());
+        if !QEMU_PASSTHROUGH.iter().any(|(k, _)| *k == base) {
+            continue;
+        }
+        match value {
+            Value::Object(indexed) => out.extend(indexed.iter().map(|(i, v)| PassthroughView {
+                key: format!("{base}{i}"),
+                class: passthrough_class(base, v),
+            })),
+            v => out.push(PassthroughView {
+                key: key.clone(),
+                class: passthrough_class(base, v),
+            }),
+        }
+    }
+    out
+}
+
+/// What a non-admin may see of an LXC: the visible keys, volume-backed
+/// mounts only, no MACs.
+fn redact_lxc(m: &LxcConfigModel) -> LxcConfigModel {
+    let mut m = keep_only(m, LXC_VISIBLE);
     m.mp.retain(|_, mp| matches!(mp.volume, MountSource::Volume(_)));
     if m.rootfs
         .as_ref()
@@ -254,14 +419,13 @@ fn redact_lxc(m: &mut LxcConfigModel) {
     for net in m.net.values_mut() {
         net.hwaddr = None;
     }
+    m
 }
 
-fn redact_qemu(m: &mut QemuConfigModel) {
-    m.description = None;
-    m.hookscript = None;
-    m.args = None;
-    m.cicustom = None;
-    m.smbios1 = None;
+/// What a non-admin may see of a VM: the visible keys, volume-backed drives
+/// only, no MACs.
+fn redact_qemu(m: &QemuConfigModel) -> QemuConfigModel {
+    let mut m = keep_only(m, QEMU_VISIBLE);
     for net in m.net.values_mut() {
         net.macaddr = None;
     }
@@ -271,22 +435,20 @@ fn redact_qemu(m: &mut QemuConfigModel) {
     for drives in [&mut m.ide, &mut m.sata, &mut m.scsi, &mut m.virtio] {
         drives.retain(|_, d| !passthrough(d));
     }
+    m
 }
 
 pub(crate) fn lxc_detail(
     cfg: &LxcConfig,
     full: bool,
 ) -> (TypedConfig, LxcIsolation, Vec<MountView>) {
-    let mut model = cfg.model();
+    let model = cfg.model();
     let (_, mounts) = crate::guest_mounts::view(cfg, None);
-    let mounts = if full {
-        mounts
+    let (model, mounts) = if full {
+        (model, mounts)
     } else {
-        crate::guest_mounts::redacted(mounts)
+        (redact_lxc(&model), crate::guest_mounts::redacted(mounts))
     };
-    if !full {
-        redact_lxc(&mut model);
-    }
     (
         TypedConfig::Lxc(Box::new(model)),
         lxc_isolation(cfg, full),
@@ -294,12 +456,16 @@ pub(crate) fn lxc_detail(
     )
 }
 
-pub(crate) fn qemu_detail(cfg: &QemuConfig, full: bool) -> TypedConfig {
-    let mut model = cfg.model();
-    if !full {
-        redact_qemu(&mut model);
+pub(crate) fn qemu_detail(cfg: &QemuConfig, full: bool) -> (TypedConfig, Vec<PassthroughView>) {
+    let model = cfg.model();
+    if full {
+        return (TypedConfig::Qemu(Box::new(model)), Vec::new());
     }
-    TypedConfig::Qemu(Box::new(model))
+    let passthrough = qemu_passthrough(&model);
+    (
+        TypedConfig::Qemu(Box::new(redact_qemu(&model))),
+        passthrough,
+    )
 }
 
 /// The typed detail of guest `vmid`; `full` shows host paths and free-form
@@ -311,12 +477,15 @@ pub fn guest_detail(endpoint: &str, vmid: u64, full: bool) -> Result<GuestDetail
         .ok_or_else(|| anyhow!("guest {vmid} not found on {endpoint}"))?;
     let typed = crate::pve_config::GuestConfig::fetch(kind, endpoint, &node, vmid)
         .map_err(|e| e.context(format!("{} {vmid} config", kind.as_str())))?;
-    let (config, isolation, mounts) = match &typed {
+    let (config, isolation, mounts, passthrough) = match &typed {
         crate::pve_config::GuestConfig::Lxc(c) => {
             let (config, iso, mounts) = lxc_detail(c, full);
-            (config, Some(iso), mounts)
+            (config, Some(iso), mounts, Vec::new())
         }
-        crate::pve_config::GuestConfig::Qemu(c) => (qemu_detail(c, full), None, Vec::new()),
+        crate::pve_config::GuestConfig::Qemu(c) => {
+            let (config, passthrough) = qemu_detail(c, full);
+            (config, None, Vec::new(), passthrough)
+        }
     };
     Ok(GuestDetail {
         endpoint: endpoint.to_string(),
@@ -326,6 +495,7 @@ pub fn guest_detail(endpoint: &str, vmid: u64, full: bool) -> Result<GuestDetail
         config,
         isolation,
         mounts,
+        passthrough,
     })
 }
 
@@ -440,7 +610,15 @@ mod tests {
                 "net0":"virtio=BC:24:11:DD:EE:FF,bridge=vmbr1,firewall=1",
                 "scsi0":"local-lvm:vm-200-disk-0,size=64G",
                 "scsi1":"/dev/disk/by-id/ata-x,size=1T",
-                "ide2":"none,media=cdrom"
+                "ide2":"none,media=cdrom",
+                "hostpci0":"0000:01:00.0,pcie=1","usb0":"host=1234:abcd",
+                "serial0":"/dev/ttyS9","parallel0":"/dev/parport7",
+                "virtiofs0":"dirid=sharedir","cdrom":"/dev/sr7",
+                "efidisk0":"/dev/efidev,size=4M","tpmstate0":"/dev/tpmdev,size=4M",
+                "ivshmem":"size=32,name=shmname","audio0":"device=ich9-intel-hda,driver=spice",
+                "affinity":"0-5","meta":"creation-qemu=9.0.0,ctime=1700000000",
+                "amd-sev":"type=std,policy=0x1","intel-tdx":"type=tdx,quote-generation-socket=qgsock",
+                "freeform":"EXTRAVAL"
             }"#
             .into(),
             _ => "null".into(),
@@ -460,6 +638,21 @@ mod tests {
         "/dev/dri",
         "/dev/disk",
         "TOKEN",
+        "0000:01:00.0",
+        "1234:abcd",
+        "ttyS9",
+        "parport7",
+        "sharedir",
+        "/dev/sr7",
+        "efidev",
+        "tpmdev",
+        "shmname",
+        "ich9",
+        "0-5",
+        "creation-qemu",
+        "policy=0x1",
+        "qgsock",
+        "EXTRAVAL",
     ];
 
     fn detail(vmid: u64, full: bool) -> Value {
@@ -544,6 +737,34 @@ mod tests {
         let v = detail(200, false);
         assert!(v["config"]["qemu"]["scsi"].get("1").is_none());
         assert!(v["config"]["qemu"]["scsi"].get("0").is_some());
+        let keys: Vec<&str> = v["passthrough"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["key"].as_str().unwrap())
+            .collect();
+        for k in [
+            "hostpci0",
+            "usb0",
+            "serial0",
+            "parallel0",
+            "virtiofs0",
+            "cdrom",
+            "efidisk0",
+            "tpmstate0",
+            "ivshmem",
+            "audio0",
+            "affinity",
+            "meta",
+            "amd-sev",
+            "intel-tdx",
+        ] {
+            assert!(keys.contains(&k), "{k} missing from {keys:?}");
+        }
+        let iso = &detail(112, false)["isolation"];
+        assert!(iso["idmap"].as_array().unwrap().is_empty());
+        assert!(iso["deviceRules"].as_array().unwrap().is_empty());
+        assert!(iso.get("apparmorProfile").is_none() || iso["apparmorProfile"].is_null());
     }
 
     #[test]

@@ -610,7 +610,7 @@ fn resolve_node(endpoint: &str, kind: GuestKind, vmid: u64) -> Result<String> {
 /// The storage a `backup` writes to when the payload names none: the first
 /// enabled backup-content storage on `node`. Errors (rather than guessing) if the
 /// node exposes no backup storage — a clear signal to configure one or pass it.
-fn default_backup_storage(endpoint: &str, node: &str) -> Result<String> {
+pub(crate) fn default_backup_storage(endpoint: &str, node: &str) -> Result<String> {
     #[derive(serde::Deserialize)]
     struct StorageRow {
         storage: String,

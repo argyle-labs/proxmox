@@ -25,6 +25,9 @@ pub struct ToVolumePlan {
     pub old_source: String,
     /// The `mpN` value written.
     pub new_value: String,
+    pub storage: String,
+    pub read_only: bool,
+    pub backup: bool,
     pub pending: Vec<String>,
 }
 
@@ -70,6 +73,9 @@ pub fn plan(
         target: target.to_string(),
         old_source: old.to_string(),
         new_value: m.render(),
+        storage: storage.to_string(),
+        read_only: current.ro == Some(true),
+        backup,
         pending: vec![PENDING_COPY.to_string()],
     })
 }
@@ -91,8 +97,32 @@ pub struct ToVolumeApplied {
     pub pending: Vec<String>,
 }
 
-fn audit(vmid: u64, key: &str, step: &str, outcome: &str) {
-    tracing::info!(target: "audit", provider = "proxmox", vmid, key, step, outcome, "guest.mount.to_volume");
+fn audit(caller: &str, vmid: u64, key: &str, step: &str, outcome: &str) {
+    tracing::info!(target: "audit", provider = "proxmox", caller, vmid, key, step, outcome, "guest.mount.to_volume");
+}
+
+/// What differs between the slot after the swap and the plan.
+fn slot_mismatch(p: &ToVolumePlan, slot: Option<&MountPoint>) -> Option<String> {
+    let Some(m) = slot else {
+        return Some("the slot is gone".into());
+    };
+    let MountSource::Volume(v) = &m.volume else {
+        return Some("the slot is not a volume".into());
+    };
+    let mut diffs = Vec::new();
+    if v.to_string().split(':').next() != Some(p.storage.as_str()) {
+        diffs.push(format!("storage is not {}", p.storage));
+    }
+    if m.mp.as_ref().map(|t| t.to_string()).as_deref() != Some(p.target.as_str()) {
+        diffs.push(format!("target is not {}", p.target));
+    }
+    if (m.ro == Some(true)) != p.read_only {
+        diffs.push(format!("ro is not {}", u8::from(p.read_only)));
+    }
+    if m.backup.unwrap_or(false) != p.backup {
+        diffs.push(format!("backup is not {}", u8::from(p.backup)));
+    }
+    (!diffs.is_empty()).then(|| format!("{} (volume {v})", diffs.join(", ")))
 }
 
 /// Write the swap under the config digest the plan was made from, then check
@@ -101,27 +131,28 @@ pub(crate) async fn swap<I: ToVolumeIo>(
     io: &I,
     p: &ToVolumePlan,
     digest: &Digest,
+    caller: &str,
 ) -> Result<ToVolumeApplied> {
     io.put(digest, &p.key, &p.new_value)
         .await
-        .inspect_err(|_| audit(p.vmid, &p.key, "swap", "failed"))?;
-    audit(p.vmid, &p.key, "swap", &p.new_value);
-    let (after, _) = io.conf().await?;
+        .inspect_err(|e| audit(caller, p.vmid, &p.key, "swap", &format!("failed: {e:#}")))?;
+    audit(caller, p.vmid, &p.key, "swap", &p.new_value);
+    let (after, _) = io
+        .conf()
+        .await
+        .inspect_err(|e| audit(caller, p.vmid, &p.key, "verify", &format!("failed: {e:#}")))?;
     let index: u16 = p.key[2..].parse()?;
     let slot = after.mp.get(&index);
-    let volume = match slot.map(|m| (&m.volume, m.mp.as_ref().map(|t| t.to_string()))) {
-        Some((MountSource::Volume(v), Some(t))) if t == p.target => v.to_string(),
-        _ => {
-            audit(p.vmid, &p.key, "verify", "failed");
-            bail!(
-                "CT {} {} is not a volume at {} after the swap; check it by hand",
-                p.vmid,
-                p.key,
-                p.target
-            );
-        }
-    };
-    audit(p.vmid, &p.key, "verify", &volume);
+    if let Some(diff) = slot_mismatch(p, slot) {
+        audit(caller, p.vmid, &p.key, "verify", &format!("failed: {diff}"));
+        bail!(
+            "CT {} {} does not match the plan after the swap: {diff}; check it by hand",
+            p.vmid,
+            p.key
+        );
+    }
+    let volume = slot.map(|m| m.volume.render()).unwrap_or_default();
+    audit(caller, p.vmid, &p.key, "verify", &volume);
     Ok(ToVolumeApplied {
         vmid: p.vmid,
         key: p.key.clone(),
@@ -212,11 +243,12 @@ pub struct GuestMountToVolumeArgs {
 /// [MUTATES STATE] Replace a host-path bind `mpN` with a new PVE volume of
 /// `sizeGib` on `storage` at the same target, with `backup` on or off, and
 /// verify the slot. The old host path stays on the host. The data copy waits
-/// on orca's root host seam, so executing needs `acceptEmptyVolume`.
+/// on orca's root host seam, so executing needs `acceptEmptyVolume`. A running
+/// CT is refused: PVE would leave the swap pending until the next start.
 #[orca_tool(
     domain = "proxmox",
     verb = "guest.mount.to_volume",
-    execute_gated = false,
+    execute_gated = true,
     role = "admin"
 )]
 async fn proxmox_guest_mount_to_volume(
@@ -252,11 +284,19 @@ async fn proxmox_guest_mount_to_volume(
             swap: p,
         });
     }
-    crate::execute::authorize_execute(TOOL, ctx.caller().as_ref())?;
+    let caller = ctx.caller();
+    crate::execute::authorize_execute(TOOL, caller.as_ref())?;
     if !args.accept_empty_volume {
         bail!("{PENDING_COPY}; pass acceptEmptyVolume to swap anyway");
     }
-    let applied = swap(&io, &p, &digest).await?;
+    if ct.running {
+        bail!(
+            "CT {} is running; stop it first so the swap applies now, not pending the next start",
+            args.vmid
+        );
+    }
+    let who = caller.map(|c| c.user_id).unwrap_or_default();
+    let applied = swap(&io, &p, &digest, &who).await?;
     Ok(ToVolumeResult {
         swap: p,
         outcome: Change::Applied(applied),
@@ -328,7 +368,7 @@ mod tests {
         };
         let out = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(swap(&fake, &p, &digest));
+            .block_on(swap(&fake, &p, &digest, "op"));
         let puts = fake.puts.lock().unwrap().clone();
         (out, puts)
     }
@@ -353,5 +393,20 @@ mod tests {
     fn swap_fails_when_the_slot_is_not_a_volume_afterwards() {
         let (out, _) = run(PLEX);
         assert!(out.unwrap_err().to_string().contains("not a volume"));
+    }
+
+    #[test]
+    fn swap_names_the_allocated_volume_when_storage_ro_or_backup_differ() {
+        let after = "digest: 1111111111111111111111111111111111111111\n\
+            mp1: other:vm-115-disk-3,mp=/var/lib/plexmediaserver,ro=1\n";
+        let e = run(after).0.unwrap_err().to_string();
+        for want in [
+            "storage is not local-lvm",
+            "ro is not 0",
+            "backup is not 1",
+            "other:vm-115-disk-3",
+        ] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
     }
 }
