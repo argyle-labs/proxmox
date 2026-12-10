@@ -28,6 +28,7 @@ pub mod mount_to_volume;
 pub mod node_state;
 pub mod overallocation;
 pub mod pve_config;
+pub mod remediation;
 pub mod responses;
 pub mod shm_trap;
 pub mod stale_snapshots;

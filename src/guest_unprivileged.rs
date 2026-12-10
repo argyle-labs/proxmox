@@ -569,6 +569,23 @@ pub(crate) async fn convert<I: ConvertIo>(
     })
 }
 
+/// The operator's `pct restore` steps when no `root@pam` password is stored,
+/// as orca manual-steps JSON.
+fn root_steps(
+    endpoint: &str,
+    vmid: u64,
+    storage: &str,
+    archive: Option<&str>,
+    convert: Option<&str>,
+) -> String {
+    let mut steps =
+        crate::remediation::restore_steps(endpoint, &vmid.to_string(), storage, archive, convert);
+    steps["type"] = json!("manual");
+    format!(
+        "CT {vmid}: restoring needs root@pam and no root password is stored; run the steps: {steps}"
+    )
+}
+
 /// The real conversion for one CT. Restores run as `root@pam`, which bind
 /// mounts need.
 struct PveConvert {
@@ -681,9 +698,21 @@ impl ConvertIo for PveConvert {
     }
 
     async fn restore(&self, archive: &str, convert: Option<&str>) -> Result<()> {
-        let http = crate::guest_mount::root_client(&self.endpoint, &self.cfg)
+        let Some(http) = crate::guest_mount::root_client(&self.endpoint, &self.cfg)
             .await
-            .map_err(|e| anyhow!("{e}"))?;
+            .map_err(|e| anyhow!("{e}"))?
+        else {
+            bail!(
+                "{}",
+                root_steps(
+                    &self.endpoint,
+                    self.vmid,
+                    &self.storage,
+                    Some(archive),
+                    convert
+                )
+            );
+        };
         let url = format!(
             "{}/nodes/{}/lxc",
             self.cfg.base_url.trim_end_matches('/'),
@@ -864,6 +893,12 @@ async fn proxmox_guest_unprivileged(
         Some(s) => s.clone(),
         None => crate::unit_provider::default_backup_storage(&args.endpoint, &ct.node)?,
     };
+    if !crate::guest_mount::root_password_stored(&args.endpoint).map_err(|e| anyhow!("{e}"))? {
+        bail!(
+            "{}",
+            root_steps(&args.endpoint, args.vmid, &storage, None, Some(&p.features))
+        );
+    }
     let io = PveConvert {
         cfg: crate::tools::resolve_config(&args.endpoint).await?,
         endpoint: args.endpoint.clone(),

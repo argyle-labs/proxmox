@@ -67,6 +67,8 @@ Every VM and LXC across every enabled endpoint is a **unit** (`kind = vm` or `lx
 | `proxmox.action` | lifecycle action (`start`/`stop`/`shutdown`/`reboot`) on a VM or LXC *(role: admin)* |
 | `proxmox.host_logs` | fetch a node's systemd journal over HTTPS (mirrors `journalctl`) |
 | `proxmox.access_bootstrap` | mint/rotate a least-privilege `orca@pve!orca` token via the PVE `/access` API + store it in the secrets domain (see [docs/tokens.md](docs/tokens.md)) |
+| `proxmox.access_coverage` | compare the privileges the plugin's operations use (`ORCA_OPS_PRIVS`) with what the endpoint's token holds; each gap comes back as an orca action item with the `sudo /usr/sbin/pveum` grants for both `orca@pve` and its token |
+| `proxmox.upstream_remediation` | read-only hook orca core calls when Proxmox refuses an api-surface call: a missing privilege becomes the grant commands, a root-only setting the `pct set` / `qm set` command (see below) |
 | `proxmox.thin.audit` | per guest disk on LVM-thin storage: discard active / staged for next start / missing (with the exact value the fix writes), and thin allocation vs in-guest usage for running LXC root filesystems |
 | `proxmox.thin.enable_discard` | set `mountoptions=discard` (LXC) / `discard=on` (VM disk) on a guest's thin disks *(role: admin; dry-run unless `execute: true`; staged until the guest's next start)* |
 | `proxmox.backup_job.list` | scheduled vzdump jobs (`/cluster/backup`): schedule, storage, guest selection, mode, compress, notes template, retention |
@@ -108,6 +110,8 @@ The `pve-node-state` kind has one slot per node (node-scoped API reads; root-onl
 
 - `src/lib.rs` — config, error types, PVE fetch helpers.
 - `src/tools.rs` — endpoint registry (`endpoint_resource!`) + node/cluster inspection + `proxmox.action` + `host_logs`.
+- **Migrating an existing install: root password optional.** Guest bind mounts (`mpN` with a host path) and root-only create settings no longer sign in as `root@pam`; they come back as `sudo /usr/sbin/pct set …` steps for the operator, kept as orca action items. A mount that used to apply directly now fails with the step; run it on the node, then apply the mount again. The orca secret `proxmox.<endpoint>.root_password` is optional: with it, replacing a bind mount point with a volume and converting an LXC from privileged to unprivileged sign in as `root@pam`; without it, they return the `pct set` / `vzdump` + `pct restore` steps to run instead.
+- `src/remediation.rs` — maps Proxmox refusals to orca action items. orca never runs a root command: `Permission check failed (<path>, <priv>)` becomes `sudo /usr/sbin/pveum acl modify <path> --users orca@pve` and `--tokens 'orca@pve!orca'` with the narrowest built-in role; a root-only setting (`keyctl` and other LXC features except nesting, `devN` passthrough, bind mounts, hookscripts) becomes `sudo /usr/sbin/pct set <vmid> --<key> <value>` on a cluster node. A create carrying root-only settings creates the guest without them and returns the command as `actionRequired`.
 - `src/access.rs` — `proxmox.access_bootstrap`: least-privilege identity via the `/access` REST API.
 - `src/thin_discard.rs` — `proxmox.thin.{audit,enable_discard}`: LVM-thin discard drift + allocation divergence.
 - `src/unit_provider.rs` — the five-verb `vm` + `lxc` surface.

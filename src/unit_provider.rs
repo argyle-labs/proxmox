@@ -405,6 +405,14 @@ pub struct ProvisionResponse {
     /// Proxmox task UPID for the async operation, when returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upid: Option<String>,
+    /// Root-only settings left out of the create: the operator's follow-up
+    /// steps, which orca keeps as a pending action item.
+    #[serde(
+        default,
+        rename = "actionRequired",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub action_required: Option<serde_json::Value>,
 }
 
 /// Optional payload for `Update { action: "backup" }`. Every field defaults, so
@@ -1104,13 +1112,14 @@ impl ProxmoxUnitProvider {
         let cluster = crate::cluster::fetch_cluster_status(&p.endpoint)
             .ok()
             .and_then(|s| s.name);
-        let upid = provision(&cfg, &p, kind, vmid, cluster.as_deref()).await?;
+        let (upid, action_required) = provision(&cfg, &p, kind, vmid, cluster.as_deref()).await?;
         Ok(ProvisionResponse {
             endpoint: p.endpoint.clone(),
             node: p.node.clone(),
             kind: kind_str(kind).to_string(),
             vmid,
             upid,
+            action_required,
         })
     }
 
@@ -1468,11 +1477,33 @@ fn create_labels(
     map
 }
 
-fn needs_root_pam(p: &ProvisionPayload) -> bool {
-    let features = p.features.as_ref().is_some_and(|f| {
-        f.keyctl.is_some() || f.fuse.is_some() || f.mknod.is_some() || f.mount.is_some()
-    });
-    features || p.hookscript.is_some() || p.mounts.iter().any(|m| m.volume.starts_with('/'))
+/// Remove the settings only root@pam may set and that may follow the create
+/// (root-only features, host bind mounts) and return them, so the guest is
+/// created with the runtime token and the operator applies them afterwards.
+/// Nesting stays in the create.
+fn take_root_only(body: &mut serde_json::Map<String, serde_json::Value>) -> Vec<(String, String)> {
+    let mut taken = Vec::new();
+    if let Some(serde_json::Value::String(features)) = body.get("features").cloned() {
+        let (anyone, root) = crate::remediation::split_lxc_features(&features);
+        if root.is_some() {
+            match anyone {
+                Some(kept) => body.insert("features".into(), json!(kept)),
+                None => body.remove("features"),
+            };
+            taken.push(("features".to_string(), features));
+        }
+    }
+    let root_keys: Vec<String> = body
+        .iter()
+        .filter(|(k, v)| k.starts_with("mp") && v.as_str().is_some_and(|m| m.starts_with('/')))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in root_keys {
+        if let Some(v) = body.remove(&k) {
+            taken.push((k, v.as_str().unwrap_or_default().to_string()));
+        }
+    }
+    taken
 }
 
 fn upid_of(data: serde_json::Value) -> Result<String> {
@@ -1484,26 +1515,47 @@ fn upid_of(data: serde_json::Value) -> Result<String> {
     }
 }
 
-/// Build the typed create body from the typed payload and POST it.
+/// Build the typed create body from the typed payload and POST it with the
+/// runtime token. Root-only LXC settings are left out and come back as the
+/// operator's follow-up steps.
 async fn provision(
     cfg: &crate::Config,
     p: &ProvisionPayload,
     kind: GuestKind,
     vmid: u64,
     cluster: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, Option<serde_json::Value>)> {
     let on_node = crate::bind_host::prove_node(&p.node);
     let mut map = create_body(p, kind, vmid, &|src| bind_on_target_node(p, &on_node, src))?;
     map.extend(create_labels(p, kind, vmid, cluster));
+    let mut follow_up = None;
     let upid = match kind {
         GuestKind::Lxc => {
-            let http = if needs_root_pam(p) {
-                crate::guest_mount::root_client(&p.endpoint, cfg)
-                    .await
-                    .map_err(|e| anyhow!("lxc create: {e}"))?
-            } else {
-                cfg.build_reqwest_client()?
-            };
+            if map.contains_key("hookscript") {
+                return Err(plugin_toolkit::remediation::blocked(
+                    "proxmox.root_only_setting",
+                    format!("lxc create {vmid}: only root@pam can set a hookscript"),
+                    plugin_toolkit::remediation::ManualSteps::new(
+                        "a hookscript is root-only and runs at every start, so orca does not create the guest without it",
+                    )
+                    .step(
+                        "Drop the hookscript or create the guest as root",
+                        "Remove hookscript from the request, or create this guest on the node as root.",
+                    ),
+                ));
+            }
+            let root_only = take_root_only(&mut map);
+            if !root_only.is_empty() {
+                let mut steps = crate::remediation::root_only_steps(
+                    &p.endpoint,
+                    true,
+                    &vmid.to_string(),
+                    &root_only,
+                );
+                steps["type"] = json!("manual");
+                follow_up = Some(steps);
+            }
+            let http = cfg.build_reqwest_client()?;
             let url = format!(
                 "{}/nodes/{}/lxc",
                 cfg.base_url.trim_end_matches('/'),
@@ -1523,7 +1575,7 @@ async fn provision(
         .context("qemu create")?,
     };
     // PVE returns the task UPID as the response body string; empty → None.
-    Ok(if upid.is_empty() { None } else { Some(upid) })
+    Ok((if upid.is_empty() { None } else { Some(upid) }, follow_up))
 }
 
 // ── declarations ─────────────────────────────────────────────────────────────
@@ -2197,32 +2249,55 @@ mod tests {
     }
 
     #[test]
-    fn root_pam_only_for_privileged_lxc_fields() {
+    fn root_only_lxc_settings_leave_the_create_body() {
         let base = || -> ProvisionPayload {
-            serde_json::from_str(r#"{"endpoint":"e","node":"n","kind":"lxc","ostemplate":"t"}"#)
-                .unwrap()
+            serde_json::from_str(
+                r#"{"endpoint":"e","node":"n","kind":"lxc","ostemplate":"local:vztmpl/t.tar.zst"}"#,
+            )
+            .unwrap()
         };
-        assert!(!needs_root_pam(&base()));
+        let taken = |p: &ProvisionPayload| {
+            let mut body = create_body(p, GuestKind::Lxc, 140, &test_bind).unwrap();
+            let t = take_root_only(&mut body);
+            (body, t)
+        };
+        assert!(taken(&base()).1.is_empty());
         let mut p = base();
         p.features = Some(LxcFeatures {
             nesting: Some(true),
             ..Default::default()
         });
-        assert!(!needs_root_pam(&p));
+        assert!(taken(&p).1.is_empty());
         p.features.as_mut().unwrap().keyctl = Some(true);
-        assert!(needs_root_pam(&p));
+        let (body, t) = taken(&p);
+        assert_eq!(body["features"], "nesting=1");
+        assert_eq!(
+            t,
+            vec![("features".to_string(), "keyctl=1,nesting=1".to_string())]
+        );
         let mut p = base();
         p.hookscript = Some("local:snippets/h.sh".into());
-        assert!(needs_root_pam(&p));
+        let (body, t) = taken(&p);
+        assert!(body.get("hookscript").is_some());
+        assert!(t.is_empty());
         let mut p = base();
         p.mounts = vec![LxcMount {
             volume: "local-lvm:8".into(),
             mp: "/data".into(),
             ..Default::default()
         }];
-        assert!(!needs_root_pam(&p));
+        assert!(taken(&p).1.is_empty());
         p.mounts[0].volume = "/mnt/data".into();
-        assert!(needs_root_pam(&p));
+        let (body, t) = taken(&p);
+        assert!(body.get("mp0").is_none());
+        assert_eq!(t[0].0, "mp0");
+        let steps = crate::remediation::root_only_steps("e", true, "140", &t);
+        assert!(
+            steps["steps"][0]["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("sudo /usr/sbin/pct set 140 --mp0 '/mnt/data")
+        );
     }
 
     #[test]

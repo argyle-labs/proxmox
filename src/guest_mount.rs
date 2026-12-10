@@ -16,8 +16,13 @@
 //! `config` + `pending`, read with the endpoint's token. Mount points are set
 //! with `PUT /nodes/{node}/lxc/{vmid}/config` guarded by the config `digest`.
 //! PVE allows a bind `mpN` only to `root@pam` and refuses API tokens
-//! (`check_ct_modify_config_perm`), so that call authenticates with a `root@pam`
-//! ticket whose password is the orca secret `proxmox.<endpoint>.root_password`.
+//! (`check_ct_modify_config_perm`). orca never acts as root, so a bind change
+//! fails with the `pct set` command the operator runs on the node (orca's
+//! manual-steps JSON); re-applying the mount afterwards finds it present.
+//! The optional orca secret `proxmox.<endpoint>.root_password` lets
+//! [`root_client`] sign in as `root@pam` for replacing a bind `mpN` with a
+//! volume and for the unprivileged-conversion restore; without it those return
+//! the `pct` steps instead.
 //! A change PVE cannot hotplug lands in `[pve:pending]` and is reported as
 //! pending a restart.
 //!
@@ -42,7 +47,6 @@ use crate::{Config, GuestKind};
 /// Invoke-name prefix for this domain's ops (`proxmox.__guest_mount.*`).
 pub const GM_PREFIX: &str = "proxmox.__guest_mount";
 const PROVIDER: &str = "proxmox";
-/// The only PVE user allowed to set a bind `mpN`.
 const ROOT_USER: &str = "root@pam";
 /// orca core's settings table and the key holding this host's system id.
 const SETTINGS_TABLE: &str = "settings";
@@ -943,20 +947,32 @@ impl PveIo {
             plugin_toolkit::progenitor_client::encode_path(&self.node)
         )
     }
-
-    async fn root_client(&self) -> Result<reqwest::Client, String> {
-        root_client(&self.endpoint, &self.cfg).await
-    }
 }
 
-/// A client carrying a fresh `root@pam` ticket and its CSRF token.
-pub(crate) async fn root_client(endpoint: &str, cfg: &Config) -> Result<reqwest::Client, String> {
-    refuse_insecure_root(endpoint, cfg.insecure)?;
+/// The stored `root@pam` password for `endpoint`; `None` when unset or empty.
+fn stored_root_password(endpoint: &str) -> Result<Option<String>, String> {
     let name = root_password_secret(endpoint)?;
-    let stored = plugin_toolkit::secrets::get(&name)
+    Ok(plugin_toolkit::secrets::get(&name)
         .map_err(|e| format!("read secret '{name}': {e:#}"))?
-        .map(|s| s.expose_secret().clone());
-    let password = require_root_password(endpoint, stored)?;
+        .map(|s| s.expose_secret().clone())
+        .filter(|p| !p.is_empty()))
+}
+
+pub(crate) fn root_password_stored(endpoint: &str) -> Result<bool, String> {
+    stored_root_password(endpoint).map(|p| p.is_some())
+}
+
+/// A client carrying a fresh `root@pam` ticket and its CSRF token, or `None`
+/// when no root password is stored: root is optional, and callers fall back to
+/// returning the steps for the operator.
+pub(crate) async fn root_client(
+    endpoint: &str,
+    cfg: &Config,
+) -> Result<Option<reqwest::Client>, String> {
+    let Some(password) = stored_root_password(endpoint)? else {
+        return Ok(None);
+    };
+    refuse_insecure_root(endpoint, cfg.insecure)?;
     let anon = plugin_toolkit::api_client::ApiClientBuilder::new()
         .build()
         .map_err(|e| format!("http client: {e:#}"))?;
@@ -977,6 +993,7 @@ pub(crate) async fn root_client(endpoint: &str, cfg: &Config) -> Result<reqwest:
         .header("cookie", format!("PVEAuthCookie={ticket}"))
         .and_then(|b| b.header("csrfpreventiontoken", csrf))
         .and_then(|b| b.build())
+        .map(Some)
         .map_err(|e| format!("http client: {e:#}"))
 }
 
@@ -996,18 +1013,11 @@ impl GuestMountIo for PveIo {
     async fn set_mps(
         &self,
         vmid: u64,
-        digest: &Digest,
+        _digest: &Digest,
         set: Option<(&str, &str)>,
         delete: &[String],
     ) -> Result<(), String> {
-        let http = self.root_client().await?;
-        crate::backup::put_form(
-            &http,
-            &format!("{}/config", self.ct_url(vmid)),
-            &config_put_pairs(digest, set, delete),
-        )
-        .await
-        .map_err(|e| format!("CT {vmid} config: {e:#}"))
+        Err(bind_mount_steps(&self.endpoint, vmid, set, delete))
     }
 
     async fn placements(&self) -> Result<Vec<Placement>, String> {
@@ -1156,7 +1166,6 @@ mod placement_db {
     }
 }
 
-/// The `root@pam` password must not cross an unverified TLS link, and the HTTP
 /// client has no certificate pinning, so an `insecure` endpoint is refused.
 fn refuse_insecure_root(endpoint: &str, insecure: bool) -> Result<(), String> {
     if insecure {
@@ -1180,7 +1189,7 @@ fn root_session(
     let tfa = || {
         format!(
             "{ROOT_USER} has two-factor enabled on endpoint '{endpoint}'; orca cannot complete \
-             a two-factor login, so bind mount points cannot be set through this endpoint"
+             a two-factor login, so it cannot act as root through this endpoint"
         )
     };
     match (ticket, csrf) {
@@ -1199,29 +1208,28 @@ pub(crate) fn root_password_secret(endpoint: &str) -> Result<String, String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-fn require_root_password(endpoint: &str, stored: Option<String>) -> Result<String, String> {
-    stored.filter(|p| !p.is_empty()).ok_or_else(|| {
-        format!(
-            "bind mount points need a {ROOT_USER} ticket: PVE refuses bind mpN to API tokens. \
-             Store the {ROOT_USER} password for endpoint '{endpoint}' as the orca secret '{}'.",
-            root_password_secret(endpoint).unwrap_or_else(|e| e)
-        )
-    })
-}
-
-fn config_put_pairs(
-    digest: &Digest,
+/// The refusal for a bind `mpN` change: the `pct set` the operator runs as
+/// root on the node, as orca manual-steps JSON.
+fn bind_mount_steps(
+    endpoint: &str,
+    vmid: u64,
     set: Option<(&str, &str)>,
     delete: &[String],
-) -> Vec<(String, String)> {
-    let mut pairs = vec![("digest".to_string(), digest.render())];
-    if let Some((k, v)) = set {
-        pairs.push((k.to_string(), v.to_string()));
-    }
+) -> String {
+    let mut settings: Vec<(String, String)> = set
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into_iter()
+        .collect();
     if !delete.is_empty() {
-        pairs.push(("delete".to_string(), delete.join(",")));
+        settings.push(("delete".to_string(), delete.join(",")));
     }
-    pairs
+    let mut steps =
+        crate::remediation::root_only_steps(endpoint, true, &vmid.to_string(), &settings);
+    steps["type"] = serde_json::json!("manual");
+    format!(
+        "CT {vmid}: bind mount points need root@pam, which orca does not use; run the step, \
+         then apply the mount again: {steps}"
+    )
 }
 
 /// Whether a [`get_data`] error is PVE saying the CT does not exist: 404, or
@@ -1440,7 +1448,12 @@ mod tests {
             set: Option<(&str, &str)>,
             delete: &[String],
         ) -> Result<(), String> {
-            self.log(format!("put {:?}", config_put_pairs(digest, set, delete)));
+            let mut pairs = vec![("digest".to_string(), digest.to_string())];
+            pairs.extend(set.map(|(k, v)| (k.to_string(), v.to_string())));
+            if !delete.is_empty() {
+                pairs.push(("delete".to_string(), delete.join(",")));
+            }
+            self.log(format!("put {pairs:?}"));
             self.set_err.clone().map_or(Ok(()), Err)
         }
 
@@ -1912,31 +1925,29 @@ mod tests {
     }
 
     #[test]
-    fn root_auth_without_a_password_names_the_secret() {
-        for stored in [None, Some(String::new())] {
-            let err = require_root_password("pve1", stored).unwrap_err();
-            assert!(err.contains("root@pam"), "{err}");
-            assert!(err.contains("API tokens"), "{err}");
-            assert!(err.contains("'proxmox.pve1.root_password'"), "{err}");
-        }
+    fn root_password_secret_is_scoped_to_the_endpoint() {
         assert_eq!(
-            require_root_password("pve1", Some("pw".to_string())).unwrap(),
-            "pw"
+            root_password_secret("pve1").unwrap(),
+            "proxmox.pve1.root_password"
         );
     }
 
     #[test]
-    fn config_put_carries_digest_set_and_delete() {
-        let d = Digest::parse_str("0123456789abcdef0123456789abcdef01234567").unwrap();
-        assert_eq!(
-            config_put_pairs(&d, Some(("mp1", "/a,mp=/b")), &["mp3".to_string()]),
-            [
-                ("digest".to_string(), d.to_string()),
-                ("mp1".to_string(), "/a,mp=/b".to_string()),
-                ("delete".to_string(), "mp3".to_string()),
-            ]
+    fn bind_change_returns_the_pct_set_step() {
+        let err = bind_mount_steps(
+            "pve1",
+            110,
+            Some(("mp1", "/srv/a,mp=/mnt/a")),
+            &["mp3".to_string()],
         );
-        assert_eq!(config_put_pairs(&d, None, &[]).len(), 1);
+        assert!(err.contains("root@pam"), "{err}");
+        let json = &err[err.find('{').unwrap()..];
+        let v: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(v["type"], "manual");
+        assert_eq!(
+            v["steps"][0]["command"],
+            "sudo /usr/sbin/pct set 110 --mp1 '/srv/a,mp=/mnt/a' --delete 'mp3'"
+        );
     }
 
     // ── staged network shares ───────────────────────────────────────────────

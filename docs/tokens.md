@@ -72,27 +72,38 @@ plugin a root token first. The `OrcaOps` privilege set below is verbatim from
 `ORCA_OPS_PRIVS` in `src/access.rs`; keep the two in sync.
 
 ```sh
-# OrcaOps: full guest lifecycle (audit, power, console, config, allocate/clone/
-# backup, datastore space) but NO User.Modify / Permissions.Modify / Realm.* —
-# a leaked runtime token cannot create users or escalate.
-pveum role add OrcaOps -privs "VM.Audit VM.PowerMgmt VM.Console \
+# OrcaOps: every privilege the plugin's runtime operations check (guest
+# lifecycle, config, guest agent, NICs on SDN bridges, backup jobs, host logs)
+# but NO User.Modify / Permissions.Modify / Realm.* — a leaked runtime token
+# cannot create users or escalate.
+sudo /usr/sbin/pveum role add OrcaOps -privs "VM.Audit VM.PowerMgmt VM.Console \
   VM.Config.Disk VM.Config.CPU VM.Config.Memory VM.Config.Network \
-  VM.Config.Options VM.Config.Cloudinit VM.Allocate VM.Clone VM.Backup \
+  VM.Config.Options VM.Config.Cloudinit VM.Config.CDROM VM.Config.HWType \
+  VM.Allocate VM.Clone VM.Backup VM.GuestAgent.Audit VM.GuestAgent.Unrestricted \
   Datastore.Audit Datastore.AllocateSpace Datastore.AllocateTemplate \
-  Sys.Audit Sys.Console Pool.Audit"
+  Sys.Audit Sys.Console Sys.Syslog Sys.Modify Pool.Audit SDN.Audit SDN.Use Mapping.Audit"
 
 # a token-only user in the PVE realm
-pveum user add orca@pve
+sudo /usr/sbin/pveum user add orca@pve
 
 # grant the role at the root path (or scope to a pool/node for tighter blast radius)
-pveum acl modify / --users orca@pve --roles OrcaOps
+sudo /usr/sbin/pveum acl modify / --users orca@pve --roles OrcaOps
 
 # the token, privilege-separated: its ACL is intersected with the user's
-pveum user token add orca@pve orca --privsep 1 --comment 'orca runtime' --output-format json
+sudo /usr/sbin/pveum user token add orca@pve orca --privsep 1 --comment 'orca runtime' --output-format json
 
 # privsep tokens start with NO privileges of their own — grant the role to the token id too
-pveum acl modify / --tokens 'orca@pve!orca' --roles OrcaOps
+sudo /usr/sbin/pveum acl modify / --tokens 'orca@pve!orca' --roles OrcaOps
 ```
+
+A privilege-separated token only gets privileges its user also has, so every
+grant goes to both `orca@pve` and `orca@pve!orca`. `pveum` is not on a non-root
+user's `PATH`: run it as `sudo /usr/sbin/pveum`.
+
+`orca proxmox.access_coverage --endpoint <cluster>` compares `OrcaOps` with what
+the token actually holds (`/access/permissions` at `/` and `/sdn/zones`) and
+returns the `pveum` commands that close each gap as a pending orca action item;
+marking it done re-runs the check.
 
 On a **cluster**, users / roles / ACLs / tokens live in the shared config
 (`/etc/pve`), so run this once on any member node and it applies fleet-wide.

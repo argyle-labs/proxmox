@@ -202,11 +202,26 @@ impl ToVolumeIo for PveToVolume {
         }
     }
 
-    /// Volume `mpN` writes need `root@pam`, as bind writes do.
+    /// Replacing a bind `mpN` needs `root@pam`; without a stored root password
+    /// the operator gets the `pct set` step.
     async fn put(&self, digest: &Digest, key: &str, value: &str) -> Result<()> {
-        let http = crate::guest_mount::root_client(&self.endpoint, &self.cfg)
+        let Some(http) = crate::guest_mount::root_client(&self.endpoint, &self.cfg)
             .await
-            .map_err(|e| anyhow!("{e}"))?;
+            .map_err(|e| anyhow!("{e}"))?
+        else {
+            let mut steps = crate::remediation::root_only_steps(
+                &self.endpoint,
+                true,
+                &self.vmid.to_string(),
+                &[(key.to_string(), value.to_string())],
+            );
+            steps["type"] = json!("manual");
+            bail!(
+                "CT {}: replacing a bind mount point needs root@pam and no root password is \
+                 stored; run the step: {steps}",
+                self.vmid
+            );
+        };
         let url = format!(
             "{}/nodes/{}/lxc/{}/config",
             self.cfg.base_url.trim_end_matches('/'),
