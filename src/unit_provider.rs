@@ -1515,9 +1515,10 @@ fn upid_of(data: serde_json::Value) -> Result<String> {
     }
 }
 
-/// Build the typed create body from the typed payload and POST it with the
-/// runtime token. Root-only LXC settings are left out and come back as the
-/// operator's follow-up steps.
+/// Build the typed create body from the typed payload and POST it. Root-only
+/// LXC settings go through a `root@pam` session when a root password is
+/// stored; otherwise they are left out and come back as the operator's
+/// follow-up steps (a hookscript refuses the create).
 async fn provision(
     cfg: &crate::Config,
     p: &ProvisionPayload,
@@ -1531,31 +1532,45 @@ async fn provision(
     let mut follow_up = None;
     let upid = match kind {
         GuestKind::Lxc => {
-            if map.contains_key("hookscript") {
-                return Err(plugin_toolkit::remediation::blocked(
-                    "proxmox.root_only_setting",
-                    format!("lxc create {vmid}: only root@pam can set a hookscript"),
-                    plugin_toolkit::remediation::ManualSteps::new(
-                        "a hookscript is root-only and runs at every start, so orca does not create the guest without it",
-                    )
-                    .step(
-                        "Drop the hookscript or create the guest as root",
-                        "Remove hookscript from the request, or create this guest on the node as root.",
-                    ),
-                ));
-            }
-            let root_only = take_root_only(&mut map);
-            if !root_only.is_empty() {
-                let mut steps = crate::remediation::root_only_steps(
-                    &p.endpoint,
-                    true,
-                    &vmid.to_string(),
-                    &root_only,
-                );
-                steps["type"] = json!("manual");
-                follow_up = Some(steps);
-            }
-            let http = cfg.build_reqwest_client()?;
+            let needs_root =
+                map.contains_key("hookscript") || !take_root_only(&mut map.clone()).is_empty();
+            let root = if needs_root {
+                crate::guest_mount::root_client(&p.endpoint, cfg)
+                    .await
+                    .map_err(|e| anyhow!("lxc create: {e}"))?
+            } else {
+                None
+            };
+            let http = match root {
+                Some(http) => http,
+                None => {
+                    if map.contains_key("hookscript") {
+                        return Err(plugin_toolkit::remediation::blocked(
+                        "proxmox.root_only_setting",
+                        format!("lxc create {vmid}: only root@pam can set a hookscript"),
+                        plugin_toolkit::remediation::ManualSteps::new(
+                            "a hookscript is root-only and runs at every start, so orca does not create the guest without it",
+                        )
+                        .step(
+                            "Drop the hookscript or create the guest as root",
+                            "Remove hookscript from the request, or create this guest on the node as root.",
+                        ),
+                    ));
+                    }
+                    let root_only = take_root_only(&mut map);
+                    if !root_only.is_empty() {
+                        let mut steps = crate::remediation::root_only_steps(
+                            &p.endpoint,
+                            true,
+                            &vmid.to_string(),
+                            &root_only,
+                        );
+                        steps["type"] = json!("manual");
+                        follow_up = Some(steps);
+                    }
+                    cfg.build_reqwest_client()?
+                }
+            };
             let url = format!(
                 "{}/nodes/{}/lxc",
                 cfg.base_url.trim_end_matches('/'),

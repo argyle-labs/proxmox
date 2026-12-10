@@ -447,6 +447,9 @@ async fn recover<I: ConvertIo>(
                     "rollback-restore",
                     &format!("attempt {attempt} failed: {e:#}"),
                 );
+                if e.is::<crate::remediation::RootUnavailable>() {
+                    return Err(e);
+                }
                 last = Some(e);
             }
         }
@@ -526,6 +529,18 @@ pub(crate) async fn convert<I: ConvertIo>(
     }
     .await;
     if let Err(e) = converted {
+        if let Some(no_root) = e.downcast_ref::<crate::remediation::RootUnavailable>() {
+            audit(
+                caller,
+                vmid,
+                "convert",
+                "no root session; CT stopped and unchanged",
+            );
+            bail!(
+                "CT {vmid} is stopped and unchanged; {} stays protected. {no_root}",
+                archive.volid
+            );
+        }
         audit(
             caller,
             vmid,
@@ -569,30 +584,37 @@ pub(crate) async fn convert<I: ConvertIo>(
     })
 }
 
-/// The operator's `pct restore` steps when no `root@pam` password is stored,
-/// as orca manual-steps JSON.
+/// The operator's backup and `pct restore` steps for a restore without root.
 fn root_steps(
     endpoint: &str,
     vmid: u64,
-    storage: &str,
+    backup_storage: &str,
     archive: Option<&str>,
+    restore_storage: &str,
     convert: Option<&str>,
-) -> String {
-    let mut steps =
-        crate::remediation::restore_steps(endpoint, &vmid.to_string(), storage, archive, convert);
-    steps["type"] = json!("manual");
-    format!(
-        "CT {vmid}: restoring needs root@pam and no root password is stored; run the steps: {steps}"
+) -> crate::remediation::RootUnavailable {
+    crate::remediation::RootUnavailable::new(
+        format!("CT {vmid}: restore"),
+        crate::remediation::restore_steps(
+            endpoint,
+            &vmid.to_string(),
+            backup_storage,
+            archive,
+            restore_storage,
+            convert,
+        ),
     )
 }
 
 /// The real conversion for one CT. Restores run as `root@pam`, which bind
-/// mounts need.
+/// mounts need, onto `rootfs_storage`: without a `storage` PVE puts every
+/// restored volume on `local`.
 struct PveConvert {
     endpoint: String,
     node: String,
     vmid: u64,
     storage: String,
+    rootfs_storage: String,
     cfg: crate::Config,
 }
 
@@ -702,16 +724,15 @@ impl ConvertIo for PveConvert {
             .await
             .map_err(|e| anyhow!("{e}"))?
         else {
-            bail!(
-                "{}",
-                root_steps(
-                    &self.endpoint,
-                    self.vmid,
-                    &self.storage,
-                    Some(archive),
-                    convert
-                )
-            );
+            return Err(root_steps(
+                &self.endpoint,
+                self.vmid,
+                &self.storage,
+                Some(archive),
+                &self.rootfs_storage,
+                convert,
+            )
+            .into());
         };
         let url = format!(
             "{}/nodes/{}/lxc",
@@ -723,6 +744,7 @@ impl ConvertIo for PveConvert {
             ("ostemplate".to_string(), archive.to_string()),
             ("restore".to_string(), "1".to_string()),
             ("force".to_string(), "1".to_string()),
+            ("storage".to_string(), self.rootfs_storage.clone()),
         ];
         if let Some(features) = convert {
             pairs.push(("unprivileged".into(), "1".into()));
@@ -893,18 +915,33 @@ async fn proxmox_guest_unprivileged(
         Some(s) => s.clone(),
         None => crate::unit_provider::default_backup_storage(&args.endpoint, &ct.node)?,
     };
-    if !crate::guest_mount::root_password_stored(&args.endpoint).map_err(|e| anyhow!("{e}"))? {
-        bail!(
-            "{}",
-            root_steps(&args.endpoint, args.vmid, &storage, None, Some(&p.features))
-        );
+    let rootfs_storage = match cfg.rootfs.as_ref().map(|m| &m.volume) {
+        Some(MountSource::Volume(v)) => v.storage().to_string(),
+        _ => bail!("CT {} rootfs is not a storage volume", args.vmid),
+    };
+    let pve = crate::tools::resolve_config(&args.endpoint).await?;
+    if crate::guest_mount::root_client(&args.endpoint, &pve)
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+        .is_none()
+    {
+        return Err(root_steps(
+            &args.endpoint,
+            args.vmid,
+            &storage,
+            None,
+            &rootfs_storage,
+            Some(&p.features),
+        )
+        .into());
     }
     let io = PveConvert {
-        cfg: crate::tools::resolve_config(&args.endpoint).await?,
+        cfg: pve,
         endpoint: args.endpoint.clone(),
         node: ct.node.clone(),
         vmid: args.vmid,
         storage,
+        rootfs_storage,
     };
     let who = caller.map(|c| c.user_id).unwrap_or_default();
     let applied = convert(&io, &p, &who).await?;
@@ -1103,6 +1140,7 @@ mod tests {
         protected: bool,
         digest: Option<String>,
         restored: String,
+        no_root: bool,
     }
 
     impl Default for Fake {
@@ -1117,6 +1155,7 @@ mod tests {
                 protected: true,
                 digest: njord_plan().digest,
                 restored: NJORD.replace("arch: amd64", "arch: amd64\nunprivileged: 1"),
+                no_root: false,
             }
         }
     }
@@ -1166,12 +1205,18 @@ mod tests {
         async fn protected(&self, _: &str) -> Result<bool> {
             self.hit("protected").map(|()| self.protected)
         }
-        async fn restore(&self, _: &str, convert: Option<&str>) -> Result<()> {
+        async fn restore(&self, archive: &str, convert: Option<&str>) -> Result<()> {
             self.hit(if convert.is_some() {
                 "restore-unprivileged"
             } else {
                 "restore-original"
-            })
+            })?;
+            if self.no_root {
+                return Err(
+                    root_steps("pve", 115, "b", Some(archive), "local-lvm", convert).into(),
+                );
+            }
+            Ok(())
         }
         async fn config(&self) -> Result<LxcConfig> {
             self.hit("config")
@@ -1361,6 +1406,19 @@ mod tests {
         ];
         want.extend(["restore-original"; RECOVERY_ATTEMPTS]);
         assert_eq!(fake.calls(), seq(&want));
+    }
+
+    #[test]
+    fn a_restore_without_root_stops_unchanged_with_one_set_of_steps() {
+        let fake = Fake {
+            no_root: true,
+            ..Default::default()
+        };
+        let e = format!("{:#}", run(&fake).unwrap_err());
+        assert!(e.contains("stopped and unchanged"), "{e}");
+        assert_eq!(e.matches("\"steps\"").count(), 1, "{e}");
+        assert!(e.contains("--storage 'local-lvm'"), "{e}");
+        assert_eq!(fake.calls(), seq(&["restore-unprivileged"]));
     }
 
     #[test]
