@@ -226,7 +226,7 @@ fn valid_archive(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'_' | b'.' | b'-'))
 }
 
-/// Steps restoring CT `vmid` from `archive` onto `restore_storage`: as
+/// Steps restoring CT `vmid` from `archive` with `mounts` (`rootfs`/`mpN`): as
 /// unprivileged with `convert`'s features, or as it was for `None`. Without an
 /// `archive`, the first step is the stop-mode backup to `backup_storage` whose
 /// archive the restore then takes.
@@ -235,12 +235,13 @@ pub fn restore_steps(
     vmid: &str,
     backup_storage: &str,
     archive: Option<&str>,
-    restore_storage: &str,
+    mounts: &[(String, String)],
     convert: Option<&str>,
 ) -> Value {
     let checked = valid_vmid(vmid)
         && valid_name(backup_storage)
-        && valid_name(restore_storage)
+        && !mounts.is_empty()
+        && mounts.iter().all(|(k, _)| valid_key(k))
         && archive.is_none_or(valid_archive)
         && convert.unwrap_or_default().split(',').all(|f| {
             f.is_empty()
@@ -268,10 +269,13 @@ pub fn restore_steps(
             Some("") => " --unprivileged 1".to_string(),
             Some(f) => format!(" --unprivileged 1 --features {}", shell_quote(f)),
         };
+        let mounts: String = mounts
+            .iter()
+            .map(|(k, v)| format!(" --{k} {}", shell_quote(v)))
+            .collect();
         format!(
-            "{PCT} restore {vmid} {} --force 1 --storage {}{flags}",
-            shell_quote(a),
-            shell_quote(restore_storage)
+            "{PCT} restore {vmid} {} --force 1{mounts}{flags}",
+            shell_quote(a)
         )
     });
     let target = archive.map_or("the archive the backup wrote".to_string(), str::to_string);
@@ -515,24 +519,28 @@ mod tests {
 
     #[test]
     fn restore_backs_up_first_without_an_archive() {
-        let v = restore_steps("pve1", "115", "local", None, "lvm", Some("nesting=1"));
+        let mounts = [
+            ("rootfs".to_string(), "lvm:8".to_string()),
+            ("mp0".to_string(), "tank:100,mp=/data".to_string()),
+        ];
+        let v = restore_steps("pve1", "115", "local", None, &mounts, Some("nesting=1"));
         assert_eq!(
             v["steps"][0]["command"],
             "sudo /usr/bin/vzdump 115 --mode stop --storage 'local'"
         );
         assert!(v["steps"][1].get("command").is_none());
         let archive = Some("local:backup/vzdump-lxc-115.tar.zst");
-        let v = restore_steps("pve1", "115", "local", archive, "lvm", Some("nesting=1"));
+        let v = restore_steps("pve1", "115", "local", archive, &mounts, Some("nesting=1"));
         assert_eq!(v["steps"].as_array().unwrap().len(), 1);
         assert_eq!(
             v["steps"][0]["command"],
-            "sudo /usr/sbin/pct restore 115 'local:backup/vzdump-lxc-115.tar.zst' --force 1 --storage 'lvm' --unprivileged 1 --features 'nesting=1'"
+            "sudo /usr/sbin/pct restore 115 'local:backup/vzdump-lxc-115.tar.zst' --force 1 --rootfs 'lvm:8' --mp0 'tank:100,mp=/data' --unprivileged 1 --features 'nesting=1'"
         );
         assert_eq!(
-            restore_steps("pve1", "115", "local", archive, "lvm", None)["steps"][0]["command"],
-            "sudo /usr/sbin/pct restore 115 'local:backup/vzdump-lxc-115.tar.zst' --force 1 --storage 'lvm'"
+            restore_steps("pve1", "115", "local", archive, &mounts, None)["steps"][0]["command"],
+            "sudo /usr/sbin/pct restore 115 'local:backup/vzdump-lxc-115.tar.zst' --force 1 --rootfs 'lvm:8' --mp0 'tank:100,mp=/data'"
         );
-        let v = restore_steps("pve1", "115", "local", Some("a;rm"), "lvm", Some(""));
+        let v = restore_steps("pve1", "115", "local", Some("a;rm"), &mounts, Some(""));
         assert!(v["steps"][0].get("command").is_none());
     }
     const CREATE: &str = "proxmox.post_create_vm_nodes_node_lxc";

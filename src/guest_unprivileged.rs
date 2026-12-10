@@ -15,7 +15,7 @@ use plugin_toolkit::contract::plan::PlannedChange;
 use plugin_toolkit::prelude::*;
 
 use crate::execute::Change;
-use crate::pve_config::{AbsPath, LxcConfig, MountSource, PveStr, StorageId};
+use crate::pve_config::{AbsPath, LxcConfig, MountPoint, MountSource, PveStr, StorageId, VolumeId};
 
 /// The baldur/freyr mapping: container uid 99 and gid 100 pass through to the
 /// host, everything else shifts by 100000.
@@ -93,24 +93,64 @@ pub struct Gap {
     pub why: String,
 }
 
-/// The `lxc.*`, `mpN` and `devN` lines the restored config must carry.
+/// The `lxc.*`, `rootfs`, `mpN` and `devN` lines the restored config must
+/// carry. Volumes are compared as [`restore_spec`]s: a restore allocates new
+/// volumes, so the volume name may change but the storage and size must not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Carried {
     pub lxc: Vec<(String, String)>,
+    pub rootfs: Option<String>,
     pub mp: BTreeMap<u16, String>,
     pub dev: BTreeMap<u16, String>,
 }
 
+/// A GiB count for a PVE size (`8G`, `512M`, bare bytes), as PVE's
+/// `storage:<GiB>` allocation syntax takes it.
+fn size_gib(size: &str) -> Option<String> {
+    let (digits, unit) = match size.as_bytes().last()? {
+        b'K' => (&size[..size.len() - 1], 2f64.powi(-20)),
+        b'M' => (&size[..size.len() - 1], 2f64.powi(-10)),
+        b'G' => (&size[..size.len() - 1], 1.0),
+        b'T' => (&size[..size.len() - 1], 1024.0),
+        _ => (size, 2f64.powi(-30)),
+    };
+    let gib = digits.parse::<f64>().ok()? * unit;
+    (gib > 0.0 && gib.is_finite()).then(|| gib.to_string())
+}
+
+/// The mount as the restore recreates it: a volume becomes `storage:<GiB>` on
+/// its own storage, since without an explicit mount PVE restores every volume
+/// onto one storage; a host path stays as it is.
+pub fn restore_spec(m: &MountPoint) -> Result<String, String> {
+    let MountSource::Volume(v) = &m.volume else {
+        return Ok(m.render());
+    };
+    let gib = m
+        .size
+        .as_ref()
+        .and_then(|s| size_gib(s.as_str()))
+        .ok_or_else(|| format!("volume {} has no usable size", v.render()))?;
+    let mut spec = m.clone();
+    spec.volume = MountSource::Volume(
+        VolumeId::parse_str(&format!("{}:{gib}", v.storage()))
+            .map_err(|why| format!("volume {}: {why}", v.render()))?,
+    );
+    spec.size = None;
+    Ok(spec.render())
+}
+
 impl Carried {
     pub fn of(cfg: &LxcConfig) -> Self {
+        let spec = |m: &MountPoint| restore_spec(m).unwrap_or_else(|_| m.render());
         Self {
+            rootfs: cfg.rootfs.as_ref().map(spec),
             lxc: cfg
                 .lxc
                 .iter()
                 .flat_map(|r| r.0.iter())
                 .map(|(k, v)| (k.as_str().to_string(), v.as_str().to_string()))
                 .collect(),
-            mp: cfg.mp.iter().map(|(i, m)| (*i, m.render())).collect(),
+            mp: cfg.mp.iter().map(|(i, m)| (*i, spec(m))).collect(),
             dev: cfg.dev.iter().map(|(i, d)| (*i, d.render())).collect(),
         }
     }
@@ -138,6 +178,8 @@ pub struct UnprivilegedPlan {
     pub host_binds: Vec<HostBind>,
     pub raw_keys: Vec<RawKey>,
     pub carried: Carried,
+    /// The `rootfs` and `mpN` the restore passes, each volume on its own storage.
+    pub restore_mounts: Vec<(String, String)>,
     pub steps: Vec<String>,
     /// sha256 of everything above; execution must echo it as `planDigest`,
     /// so an accepted item covers exactly the value the dry run showed.
@@ -175,6 +217,7 @@ pub fn plan(
         bail!("CT {vmid} config has no digest; refusing to plan without one");
     }
     let already_unprivileged = cfg.unprivileged == Some(true);
+    let restore_mounts = restore_mounts(vmid, cfg)?;
     let applied: Vec<String> = PVE_DEFAULT_IDMAP.iter().map(|s| s.to_string()).collect();
     let idmap_gap = (idmap != applied.as_slice()).then(|| {
         format!(
@@ -256,13 +299,13 @@ pub fn plan(
             format!("back up the stopped CT {vmid}; refuse if it fails"),
             "mark the archive protected until the conversion ends".into(),
             format!(
-                "restore CT {vmid} from it with unprivileged=1, features={}",
+                "restore CT {vmid} from it with unprivileged=1, features={}, each volume on its own storage",
                 features.render()
             ),
-            "refuse unless the restored lxc.*, mpN and devN match the plan".into(),
+            "refuse unless the restored lxc.*, rootfs, mpN and devN match the plan".into(),
             format!("start CT {vmid} and wait for it to run"),
             "leave the CT in the power state it started in".into(),
-            "on any failure after the backup, stop the CT and restore the original archive".into(),
+            "on any failure after the backup, stop the CT, restore the original archive and check it matches the original".into(),
         ]
     };
     let mut plan = UnprivilegedPlan {
@@ -280,11 +323,30 @@ pub fn plan(
         host_binds,
         raw_keys,
         carried: Carried::of(cfg),
+        restore_mounts,
         steps,
         plan_digest: String::new(),
     };
     plan.plan_digest = plugin_toolkit::hash::sha256_hex(&serde_json::to_vec(&plan)?);
     Ok(plan)
+}
+
+/// The `rootfs` and `mpN` mounts the restore recreates; refused when a volume
+/// cannot be mapped back onto its own storage.
+fn restore_mounts(vmid: u64, cfg: &LxcConfig) -> Result<Vec<(String, String)>> {
+    let rootfs = cfg
+        .rootfs
+        .as_ref()
+        .filter(|m| matches!(m.volume, MountSource::Volume(_)))
+        .ok_or_else(|| anyhow!("CT {vmid} rootfs is not a storage volume"))?;
+    std::iter::once(("rootfs".to_string(), rootfs))
+        .chain(cfg.mp.iter().map(|(i, m)| (format!("mp{i}"), m)))
+        .map(|(k, m)| {
+            restore_spec(m)
+                .map(|spec| (k.clone(), spec))
+                .map_err(|why| anyhow!("CT {vmid} {k}: cannot restore it in place: {why}"))
+        })
+        .collect()
 }
 
 /// Refused unless every gap in `plan` is accepted: the idmap gap by flag,
@@ -378,14 +440,21 @@ fn restored_mismatch(plan: &UnprivilegedPlan, after: &LxcConfig) -> Option<Strin
         return Some("the restored CT is not unprivileged".into());
     }
     let got = Carried::of(after);
+    carried_mismatch(&plan.carried, &got)
+}
+
+fn carried_mismatch(want: &Carried, got: &Carried) -> Option<String> {
     let mut diffs = Vec::new();
-    if got.lxc != plan.carried.lxc {
+    if got.lxc != want.lxc {
         diffs.push("lxc.* lines");
     }
-    if got.mp != plan.carried.mp {
+    if got.rootfs != want.rootfs {
+        diffs.push("rootfs");
+    }
+    if got.mp != want.mp {
         diffs.push("mpN mounts");
     }
-    if got.dev != plan.carried.dev {
+    if got.dev != want.dev {
         diffs.push("devN devices");
     }
     (!diffs.is_empty()).then(|| format!("the restored config differs in {}", diffs.join(", ")))
@@ -414,13 +483,14 @@ async fn settle<I: ConvertIo>(io: &I, caller: &str, vmid: u64, was_running: bool
     outcome.map(drop)
 }
 
-/// Stop the CT, restore `archive` over it retrying the restore, then put the
-/// power state back.
+/// Stop the CT, restore `archive` over it retrying the restore, check it
+/// carries `want` again, then put the power state back.
 async fn recover<I: ConvertIo>(
     io: &I,
     caller: &str,
     vmid: u64,
     archive: &Archive,
+    want: &Carried,
     was_running: bool,
 ) -> Result<()> {
     io.stop().await?;
@@ -438,6 +508,11 @@ async fn recover<I: ConvertIo>(
                     "rollback-restore",
                     &format!("ok on attempt {attempt}"),
                 );
+                if let Some(diff) = carried_mismatch(want, &Carried::of(&io.config().await?)) {
+                    audit(caller, vmid, "rollback-verify", &format!("failed: {diff}"));
+                    bail!("CT {vmid} rollback: {diff}");
+                }
+                audit(caller, vmid, "rollback-verify", "matches the original");
                 return settle(io, caller, vmid, was_running).await;
             }
             Err(e) => {
@@ -548,7 +623,7 @@ pub(crate) async fn convert<I: ConvertIo>(
             &format!("failed: {e:#}; rolling back"),
         );
         return Err(
-            match recover(io, caller, vmid, &archive, was_running).await {
+            match recover(io, caller, vmid, &archive, &plan.carried, was_running).await {
                 Ok(()) => {
                     let note = match io.protect(&archive.volid, false).await {
                         Ok(()) => String::new(),
@@ -590,7 +665,7 @@ fn root_steps(
     vmid: u64,
     backup_storage: &str,
     archive: Option<&str>,
-    restore_storage: &str,
+    mounts: &[(String, String)],
     convert: Option<&str>,
 ) -> crate::remediation::RootUnavailable {
     crate::remediation::RootUnavailable::new(
@@ -600,21 +675,20 @@ fn root_steps(
             &vmid.to_string(),
             backup_storage,
             archive,
-            restore_storage,
+            mounts,
             convert,
         ),
     )
 }
 
 /// The real conversion for one CT. Restores run as `root@pam`, which bind
-/// mounts need, onto `rootfs_storage`: without a `storage` PVE puts every
-/// restored volume on `local`.
+/// mounts need, and pass every mount so each volume stays on its own storage.
 struct PveConvert {
     endpoint: String,
     node: String,
     vmid: u64,
     storage: String,
-    rootfs_storage: String,
+    mounts: Vec<(String, String)>,
     cfg: crate::Config,
 }
 
@@ -729,7 +803,7 @@ impl ConvertIo for PveConvert {
                 self.vmid,
                 &self.storage,
                 Some(archive),
-                &self.rootfs_storage,
+                &self.mounts,
                 convert,
             )
             .into());
@@ -744,8 +818,8 @@ impl ConvertIo for PveConvert {
             ("ostemplate".to_string(), archive.to_string()),
             ("restore".to_string(), "1".to_string()),
             ("force".to_string(), "1".to_string()),
-            ("storage".to_string(), self.rootfs_storage.clone()),
         ];
+        pairs.extend(self.mounts.iter().cloned());
         if let Some(features) = convert {
             pairs.push(("unprivileged".into(), "1".into()));
             if !features.is_empty() {
@@ -915,10 +989,6 @@ async fn proxmox_guest_unprivileged(
         Some(s) => s.clone(),
         None => crate::unit_provider::default_backup_storage(&args.endpoint, &ct.node)?,
     };
-    let rootfs_storage = match cfg.rootfs.as_ref().map(|m| &m.volume) {
-        Some(MountSource::Volume(v)) => v.storage().to_string(),
-        _ => bail!("CT {} rootfs is not a storage volume", args.vmid),
-    };
     let pve = crate::tools::resolve_config(&args.endpoint).await?;
     if crate::guest_mount::root_client(&args.endpoint, &pve)
         .await
@@ -930,7 +1000,7 @@ async fn proxmox_guest_unprivileged(
             args.vmid,
             &storage,
             None,
-            &rootfs_storage,
+            &p.restore_mounts,
             Some(&p.features),
         )
         .into());
@@ -941,7 +1011,7 @@ async fn proxmox_guest_unprivileged(
         node: ct.node.clone(),
         vmid: args.vmid,
         storage,
-        rootfs_storage,
+        mounts: p.restore_mounts.clone(),
     };
     let who = caller.map(|c| c.user_id).unwrap_or_default();
     let applied = convert(&io, &p, &who).await?;
@@ -1074,7 +1144,10 @@ mod tests {
     #[test]
     fn a_dev_bind_is_dangerous() {
         for src in ["/dev/sdb1", "/dev"] {
-            let conf = format!("digest: {}\nmp0: {src},mp=/data\n", "0".repeat(40));
+            let conf = format!(
+                "digest: {}\nrootfs: local-lvm:vm-1-disk-0,size=8G\nmp0: {src},mp=/data\n",
+                "0".repeat(40)
+            );
             let cfg = crate::pve_config::lxc_from_conf("t", &conf);
             let p = plan(1, "n", &cfg, &fleet(), &under_srv).unwrap();
             assert_eq!(p.dangerous[0].item, "mp0", "{src}");
@@ -1096,7 +1169,7 @@ mod tests {
     fn the_pve_default_idmap_on_a_clean_ct_has_no_gaps() {
         let cfg = crate::pve_config::lxc_from_conf(
             "t",
-            "digest: 0123456789abcdef0123456789abcdef01234567\narch: amd64\nmp0: /srv/a,mp=/a\n",
+            "digest: 0123456789abcdef0123456789abcdef01234567\narch: amd64\nrootfs: local-lvm:vm-1-disk-0,size=8G\nmp0: /srv/a,mp=/a\n",
         );
         let default: Vec<String> = PVE_DEFAULT_IDMAP.iter().map(|s| s.to_string()).collect();
         let p = plan(1, "n", &cfg, &default, &under_srv).unwrap();
@@ -1124,7 +1197,7 @@ mod tests {
     fn an_unprivileged_ct_has_nothing_to_do() {
         let cfg = crate::pve_config::lxc_from_conf(
             "t",
-            "digest: 0123456789abcdef0123456789abcdef01234567\nunprivileged: 1\n",
+            "digest: 0123456789abcdef0123456789abcdef01234567\nunprivileged: 1\nrootfs: local-lvm:vm-1-disk-0,size=8G\n",
         );
         let p = plan(1, "n", &cfg, &fleet(), &under_srv).unwrap();
         assert!(p.already_unprivileged && p.steps.is_empty());
@@ -1140,6 +1213,7 @@ mod tests {
         protected: bool,
         digest: Option<String>,
         restored: String,
+        rolled_back: String,
         no_root: bool,
     }
 
@@ -1155,6 +1229,7 @@ mod tests {
                 protected: true,
                 digest: njord_plan().digest,
                 restored: NJORD.replace("arch: amd64", "arch: amd64\nunprivileged: 1"),
+                rolled_back: NJORD.to_string(),
                 no_root: false,
             }
         }
@@ -1212,15 +1287,28 @@ mod tests {
                 "restore-original"
             })?;
             if self.no_root {
-                return Err(
-                    root_steps("pve", 115, "b", Some(archive), "local-lvm", convert).into(),
-                );
+                return Err(root_steps(
+                    "pve",
+                    115,
+                    "b",
+                    Some(archive),
+                    &[("rootfs".into(), "local-lvm:8".into())],
+                    convert,
+                )
+                .into());
             }
             Ok(())
         }
         async fn config(&self) -> Result<LxcConfig> {
-            self.hit("config")
-                .map(|()| crate::pve_config::lxc_from_conf("t", &self.restored))
+            let rolled_back = self.calls().last().map(String::as_str) == Some("restore-original");
+            self.hit("config").map(|()| {
+                let conf = if rolled_back {
+                    &self.rolled_back
+                } else {
+                    &self.restored
+                };
+                crate::pve_config::lxc_from_conf("t", conf)
+            })
         }
         async fn start(&self) -> Result<()> {
             self.hit("start")
@@ -1370,7 +1458,7 @@ mod tests {
         };
         let e = run(&fake).unwrap_err();
         assert!(
-            format!("{e:#}").contains("differs in lxc.* lines, mpN mounts, devN devices"),
+            format!("{e:#}").contains("differs in lxc.* lines, rootfs, mpN mounts, devN devices"),
             "{e:#}"
         );
         assert_eq!(
@@ -1381,6 +1469,7 @@ mod tests {
                 "stop",
                 "stopped",
                 "restore-original",
+                "config",
                 "start",
                 "unprotect"
             ])
@@ -1408,6 +1497,77 @@ mod tests {
         assert_eq!(fake.calls(), seq(&want));
     }
 
+    const SPLIT: &str = "arch: amd64\n\
+        digest: 0123456789abcdef0123456789abcdef01234567\n\
+        rootfs: local-lvm:vm-116-disk-0,size=8G\n\
+        mp0: tank:vm-116-disk-1,mp=/data,size=512M,backup=1\n\
+        mp1: /srv/media,mp=/media\n";
+
+    fn split_plan() -> UnprivilegedPlan {
+        let cfg = crate::pve_config::lxc_from_conf("t", SPLIT);
+        plan(116, "frigg", &cfg, &fleet(), &under_srv).unwrap()
+    }
+
+    #[test]
+    fn each_volume_is_restored_onto_its_own_storage() {
+        assert_eq!(
+            split_plan().restore_mounts,
+            [
+                ("rootfs".to_string(), "local-lvm:8".to_string()),
+                ("mp0".to_string(), "tank:0.5,mp=/data,backup=1".to_string()),
+                ("mp1".to_string(), "/srv/media,mp=/media".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_volume_without_a_size_refuses_the_plan() {
+        let cfg = crate::pve_config::lxc_from_conf(
+            "t",
+            &SPLIT.replace(
+                "mp0: tank:vm-116-disk-1,mp=/data,size=512M",
+                "mp0: tank:vm-116-disk-1,mp=/data",
+            ),
+        );
+        let e = format!(
+            "{:#}",
+            plan(116, "frigg", &cfg, &fleet(), &under_srv).unwrap_err()
+        );
+        assert!(e.contains("mp0") && e.contains("no usable size"), "{e}");
+    }
+
+    #[test]
+    fn renamed_volumes_on_the_same_storage_match_but_a_moved_one_does_not() {
+        let p = split_plan();
+        let renamed = format!(
+            "unprivileged: 1\n{}",
+            SPLIT
+                .replace("vm-116-disk-0", "vm-116-disk-3")
+                .replace("vm-116-disk-1", "vm-116-disk-4")
+        );
+        let after = crate::pve_config::lxc_from_conf("t", &renamed);
+        assert_eq!(restored_mismatch(&p, &after), None);
+        let moved = renamed.replace("tank:vm-116-disk-4", "local-lvm:vm-116-disk-4");
+        let after = crate::pve_config::lxc_from_conf("t", &moved);
+        assert!(
+            restored_mismatch(&p, &after)
+                .unwrap()
+                .contains("mpN mounts")
+        );
+    }
+
+    #[test]
+    fn a_rollback_that_moved_a_volume_is_reported() {
+        let fake = Fake {
+            fail: vec!["start"],
+            rolled_back: NJORD.replace("local-lvm:vm-115-disk-0", "tank:vm-115-disk-0"),
+            ..Default::default()
+        };
+        let e = format!("{:#}", run(&fake).unwrap_err());
+        assert!(e.contains("rollback") && e.contains("rootfs"), "{e}");
+        assert!(fake.calls().contains(&"restore-original".to_string()));
+    }
+
     #[test]
     fn a_restore_without_root_stops_unchanged_with_one_set_of_steps() {
         let fake = Fake {
@@ -1417,7 +1577,7 @@ mod tests {
         let e = format!("{:#}", run(&fake).unwrap_err());
         assert!(e.contains("stopped and unchanged"), "{e}");
         assert_eq!(e.matches("\"steps\"").count(), 1, "{e}");
-        assert!(e.contains("--storage 'local-lvm'"), "{e}");
+        assert!(e.contains("--rootfs 'local-lvm:8'"), "{e}");
         assert_eq!(fake.calls(), seq(&["restore-unprivileged"]));
     }
 
