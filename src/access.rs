@@ -27,16 +27,29 @@ use plugin_toolkit::prelude::*;
 use crate::tools::{ProxmoxEndpoint, endpoint_db, token_secret_name};
 use plugin_toolkit::api;
 use plugin_toolkit::serde_json::Value;
+use std::collections::BTreeMap;
 
-/// Least-privilege role granted to the runtime identity. Full guest lifecycle
-/// (create/delete included, per the chosen scope) but no access-management or
-/// realm privileges — see the module tier note. `Sys.Audit`/`Sys.Console` cover
-/// node status + host-log reads; `Datastore.*` cover disk allocation + backup.
+/// Least-privilege role granted to the runtime identity: every privilege the
+/// plugin's runtime operations check (pinned by
+/// `runtime_ops_are_covered_by_the_role_per_apidoc`), but no access-management
+/// or realm privileges — see the module tier note. `SDN.Use` attaches guest
+/// NICs to a bridge; `Sys.Modify` runs cluster backup jobs; `VM.GuestAgent.*`
+/// drive the guest agent.
 pub const ORCA_OPS_PRIVS: &str = "VM.Audit VM.PowerMgmt VM.Console \
 VM.Config.Disk VM.Config.CPU VM.Config.Memory VM.Config.Network \
-VM.Config.Options VM.Config.Cloudinit VM.Allocate VM.Clone VM.Backup \
+VM.Config.Options VM.Config.Cloudinit VM.Config.CDROM VM.Config.HWType \
+VM.Allocate VM.Clone VM.Backup VM.GuestAgent.Audit VM.GuestAgent.Unrestricted \
 Datastore.Audit Datastore.AllocateSpace Datastore.AllocateTemplate \
-Sys.Audit Sys.Console Pool.Audit SDN.Audit Mapping.Audit";
+Sys.Audit Sys.Console Sys.Syslog Sys.Modify Pool.Audit SDN.Audit SDN.Use Mapping.Audit";
+
+/// Where each runtime privilege must hold. `SDN.Use` is checked per bridge
+/// under `/sdn/zones`; everything else at `/` (granted there, propagated).
+pub fn required_path(privilege: &str) -> &'static str {
+    match privilege {
+        "SDN.Use" => "/sdn/zones",
+        _ => "/",
+    }
+}
 
 /// Default identity names. Kept as constants so the bootstrap and any later
 /// rotation/teardown agree on exactly what to look for.
@@ -183,6 +196,8 @@ pub fn delete_token(endpoint: &str, userid: &str, tokenid: &str) -> Result<()> {
 
 // ── Bootstrap orchestrator ──────────────────────────────────────────────────
 
+/// Bootstrap grants `OrcaOps` at `/` (propagated) to both `orca@pve` and its
+/// token: a privilege-separated token only gets what its user also has.
 pub fn bootstrap_orca_identity(endpoint: &str) -> Result<ProvisionedIdentity> {
     ensure_role(endpoint, ORCA_ROLE, ORCA_OPS_PRIVS)?;
     ensure_user(endpoint, ORCA_USER)?;
@@ -302,6 +317,107 @@ async fn proxmox_access_bootstrap(
     })
 }
 
+// ── Tool: proxmox.access_coverage ───────────────────────────────────────────
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct AccessCoverageArgs {
+    /// Registered endpoint whose runtime credential is checked.
+    #[arg(long)]
+    pub endpoint: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AccessGap {
+    pub privilege: String,
+    pub path: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AccessCoverageReport {
+    pub endpoint: String,
+    pub token_id: String,
+    /// Runtime privileges the credential lacks.
+    pub gaps: Vec<AccessGap>,
+    /// The grants that close every gap; orca keeps them as a pending action item.
+    #[serde(rename = "actionRequired", skip_serializing_if = "Option::is_none")]
+    pub action_required: Option<plugin_toolkit::contract::JsonAny>,
+}
+
+/// The privileges in [`ORCA_OPS_PRIVS`] missing from `effective`, a
+/// `/access/permissions` reply (path → privilege → propagate).
+pub fn coverage_gaps(effective: &BTreeMap<String, BTreeMap<String, Value>>) -> Vec<AccessGap> {
+    ORCA_OPS_PRIVS
+        .split_whitespace()
+        .filter(|p| {
+            !effective
+                .get(required_path(p))
+                .is_some_and(|privs| privs.contains_key(*p))
+        })
+        .map(|p| AccessGap {
+            privilege: p.to_string(),
+            path: required_path(p).to_string(),
+        })
+        .collect()
+}
+
+/// Steps closing `gaps`: add the privileges to `OrcaOps`, then grant it at `/`
+/// to the user and the token.
+pub fn coverage_steps(endpoint: &str, token_id: &str, gaps: &[AccessGap]) -> Value {
+    let privs: Vec<&str> = gaps.iter().map(|g| g.privilege.as_str()).collect();
+    let mut steps =
+        crate::remediation::grant_steps(endpoint, token_id, &privs.join(" "), "/", ORCA_ROLE);
+    let role_step = json!({
+        "title": "Add the privileges to the OrcaOps role",
+        "detail": "The runtime role carries every privilege the proxmox plugin uses.",
+        "command": format!(
+            "{} role modify {ORCA_ROLE} --append 1 --privs '{}'",
+            crate::remediation::PVEUM,
+            privs.join(",")
+        ),
+        "host": crate::remediation::node_host(endpoint),
+        "runAs": "a sudoer on that node",
+    });
+    if let Some(list) = steps["steps"].as_array_mut() {
+        list.insert(0, role_step);
+    }
+    steps["type"] = json!("manual");
+    steps["completion"] = json!({
+        "check": { "tool": "proxmox.access_coverage", "args": { "endpoint": endpoint } }
+    });
+    steps
+}
+
+/// Compare the privileges the proxmox plugin's operations use with what the
+/// endpoint's runtime token holds, and return the grant commands for each gap.
+#[orca_tool(domain = "proxmox", verb = "access_coverage", role = "admin")]
+async fn proxmox_access_coverage(
+    args: AccessCoverageArgs,
+    _ctx: &ToolCtx,
+) -> Result<AccessCoverageReport> {
+    let token_id = endpoint_db::get(&args.endpoint)?
+        .with_context(|| format!("proxmox endpoint '{}' not registered", args.endpoint))?
+        .token_id;
+    let mut effective = BTreeMap::new();
+    for path in ["/", "/sdn/zones"] {
+        let reply: BTreeMap<String, BTreeMap<String, Value>> = api::call(
+            "proxmox.get_permissions_access_permissions",
+            &args.endpoint,
+            json!({ "path": path }),
+        )
+        .with_context(|| format!("proxmox access: effective permissions at {path}"))?;
+        effective.extend(reply);
+    }
+    let gaps = coverage_gaps(&effective);
+    let action_required =
+        (!gaps.is_empty()).then(|| coverage_steps(&args.endpoint, &token_id, &gaps).into());
+    Ok(AccessCoverageReport {
+        endpoint: args.endpoint,
+        token_id,
+        gaps,
+        action_required,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +459,96 @@ mod tests {
                 json!({ "body": { "privsep": true } })
             )]
         );
+    }
+
+    #[test]
+    fn coverage_reports_missing_privileges_with_grants_for_user_and_token() {
+        let all: BTreeMap<String, Value> = ORCA_OPS_PRIVS
+            .split_whitespace()
+            .filter(|p| *p != "SDN.Use")
+            .map(|p| (p.to_string(), json!(1)))
+            .collect();
+        let effective = BTreeMap::from([("/".to_string(), all)]);
+        let gaps = coverage_gaps(&effective);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].privilege, "SDN.Use");
+        assert_eq!(gaps[0].path, "/sdn/zones");
+        let steps = coverage_steps("thor", "orca@pve!orca", &gaps);
+        let cmds: Vec<&str> = steps["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![
+                "sudo /usr/sbin/pveum role modify OrcaOps --append 1 --privs 'SDN.Use'",
+                "sudo /usr/sbin/pveum acl modify '/' --users 'orca@pve' --roles 'OrcaOps'",
+                "sudo /usr/sbin/pveum acl modify '/' --tokens 'orca@pve!orca' --roles 'OrcaOps'",
+            ]
+        );
+        assert_eq!(
+            steps["completion"]["check"]["tool"],
+            "proxmox.access_coverage"
+        );
+    }
+
+    #[test]
+    fn runtime_ops_are_covered_by_the_role_per_apidoc() {
+        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/specs/apidoc.js"))
+            .unwrap();
+        let start = raw.find('[').unwrap();
+        let end = raw.find("\n]").unwrap() + 2;
+        let schema: Vec<Value> = plugin_toolkit::serde_json::from_str(&raw[start..end]).unwrap();
+        let mut index = BTreeMap::new();
+        fn walk<'a>(nodes: &'a [Value], index: &mut BTreeMap<String, &'a Value>) {
+            for n in nodes {
+                index.insert(n["path"].as_str().unwrap_or_default().to_string(), n);
+                if let Some(c) = n["children"].as_array() {
+                    walk(c, index);
+                }
+            }
+        }
+        walk(&schema, &mut index);
+        fn privs(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::String(s)
+                    if s.contains('.') && s.starts_with(|c: char| c.is_ascii_uppercase()) =>
+                {
+                    out.push(s.clone())
+                }
+                Value::Array(a) => a.iter().for_each(|x| privs(x, out)),
+                _ => {}
+            }
+        }
+        let source: String = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        let surface: Value = plugin_toolkit::serde_json::from_slice(crate::API_SURFACE).unwrap();
+        let granted: Vec<&str> = ORCA_OPS_PRIVS.split_whitespace().collect();
+        for op in surface["ops"].as_array().unwrap() {
+            let tool = op["tool"].as_str().unwrap();
+            let path = op["path"].as_str().unwrap();
+            if !source.contains(&format!("\"{tool}\"")) || path.starts_with("/access") {
+                continue;
+            }
+            let method = op["method"].as_str().unwrap().to_ascii_uppercase();
+            let Some(node) = index.get(path) else {
+                continue;
+            };
+            let mut needed = Vec::new();
+            privs(&node["info"][&method]["permissions"]["check"], &mut needed);
+            assert!(
+                needed.is_empty() || needed.iter().any(|p| granted.contains(&p.as_str())),
+                "{tool} ({method} {path}) needs one of {needed:?}; ORCA_OPS_PRIVS grants none"
+            );
+        }
+        for p in ["SDN.Use", "VM.Allocate", "Datastore.AllocateSpace"] {
+            assert!(granted.contains(&p), "{p}");
+        }
+        assert!(!granted.contains(&"Permissions.Modify"));
+        assert!(!granted.contains(&"User.Modify"));
     }
 }
