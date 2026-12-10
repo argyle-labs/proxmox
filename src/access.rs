@@ -29,12 +29,6 @@ use plugin_toolkit::api;
 use plugin_toolkit::serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Least-privilege role granted to the runtime identity: every privilege the
-/// plugin's runtime operations check (pinned by
-/// `runtime_ops_are_covered_by_the_role_per_apidoc`), but no access-management
-/// or realm privileges — see the module tier note. `SDN.Use` attaches guest
-/// NICs to a bridge; `Sys.Modify` runs cluster backup jobs; `VM.GuestAgent.*`
-/// drive the guest agent.
 pub const ORCA_OPS_PRIVS: &str = "VM.Audit VM.PowerMgmt VM.Console \
 VM.Config.Disk VM.Config.CPU VM.Config.Memory VM.Config.Network \
 VM.Config.Options VM.Config.Cloudinit VM.Config.CDROM VM.Config.HWType \
@@ -42,8 +36,6 @@ VM.Allocate VM.Clone VM.Backup VM.GuestAgent.Audit VM.GuestAgent.Unrestricted \
 Datastore.Audit Datastore.AllocateSpace Datastore.AllocateTemplate \
 Sys.Audit Sys.Console Sys.Syslog Sys.Modify Pool.Audit SDN.Audit SDN.Use Mapping.Audit";
 
-/// Where each runtime privilege must hold. `SDN.Use` is checked per bridge
-/// under `/sdn/zones`; everything else at `/` (granted there, propagated).
 pub fn required_path(privilege: &str) -> &'static str {
     match privilege {
         "SDN.Use" => "/sdn/zones",
@@ -196,8 +188,6 @@ pub fn delete_token(endpoint: &str, userid: &str, tokenid: &str) -> Result<()> {
 
 // ── Bootstrap orchestrator ──────────────────────────────────────────────────
 
-/// Bootstrap grants `OrcaOps` at `/` (propagated) to both `orca@pve` and its
-/// token: a privilege-separated token only gets what its user also has.
 pub fn bootstrap_orca_identity(endpoint: &str) -> Result<ProvisionedIdentity> {
     ensure_role(endpoint, ORCA_ROLE, ORCA_OPS_PRIVS)?;
     ensure_user(endpoint, ORCA_USER)?;
@@ -317,11 +307,8 @@ async fn proxmox_access_bootstrap(
     })
 }
 
-// ── Tool: proxmox.access_coverage ───────────────────────────────────────────
-
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct AccessCoverageArgs {
-    /// Registered endpoint whose runtime credential is checked.
     #[arg(long)]
     pub endpoint: String,
 }
@@ -336,15 +323,11 @@ pub struct AccessGap {
 pub struct AccessCoverageReport {
     pub endpoint: String,
     pub token_id: String,
-    /// Runtime privileges the credential lacks.
     pub gaps: Vec<AccessGap>,
-    /// The grants that close every gap; orca keeps them as a pending action item.
     #[serde(rename = "actionRequired", skip_serializing_if = "Option::is_none")]
     pub action_required: Option<plugin_toolkit::contract::JsonAny>,
 }
 
-/// The privileges in [`ORCA_OPS_PRIVS`] missing from `effective`, a
-/// `/access/permissions` reply (path → privilege → propagate).
 pub fn coverage_gaps(effective: &BTreeMap<String, BTreeMap<String, Value>>) -> Vec<AccessGap> {
     ORCA_OPS_PRIVS
         .split_whitespace()
@@ -360,8 +343,6 @@ pub fn coverage_gaps(effective: &BTreeMap<String, BTreeMap<String, Value>>) -> V
         .collect()
 }
 
-/// Steps closing `gaps`: add the privileges to `OrcaOps`, then grant it at `/`
-/// to the user and the token.
 pub fn coverage_steps(endpoint: &str, token_id: &str, gaps: &[AccessGap]) -> Value {
     let privs: Vec<&str> = gaps.iter().map(|g| g.privilege.as_str()).collect();
     let mut steps =
@@ -387,8 +368,6 @@ pub fn coverage_steps(endpoint: &str, token_id: &str, gaps: &[AccessGap]) -> Val
     steps
 }
 
-/// Compare the privileges the proxmox plugin's operations use with what the
-/// endpoint's runtime token holds, and return the grant commands for each gap.
 #[orca_tool(domain = "proxmox", verb = "access_coverage", role = "admin")]
 async fn proxmox_access_coverage(
     args: AccessCoverageArgs,

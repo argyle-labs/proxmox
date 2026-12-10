@@ -15,13 +15,6 @@
 //! Container state — mount points and their pending changes — comes from
 //! `config` + `pending`, read with the endpoint's token. Mount points are set
 //! with `PUT /nodes/{node}/lxc/{vmid}/config` guarded by the config `digest`.
-//! PVE allows a bind `mpN` only to `root@pam` and refuses API tokens
-//! (`check_ct_modify_config_perm`). With the optional orca secret
-//! `proxmox.<endpoint>.root_password`, [`root_client`] signs in as `root@pam`
-//! and every root-only call (bind `mpN`, root-only create settings, the volume
-//! swap, the unprivileged-conversion restore) runs as root. Without it, each
-//! fails with the `pct` steps the operator runs on the node (orca's
-//! manual-steps JSON); re-applying the mount afterwards finds it present.
 //! A change PVE cannot hotplug lands in `[pve:pending]` and is reported as
 //! pending a restart.
 //!
@@ -948,7 +941,6 @@ impl PveIo {
     }
 }
 
-/// The stored `root@pam` password for `endpoint`; `None` when unset or empty.
 fn stored_root_password(endpoint: &str) -> Result<Option<String>, String> {
     let name = root_password_secret(endpoint)?;
     Ok(plugin_toolkit::secrets::get(&name)
@@ -957,9 +949,6 @@ fn stored_root_password(endpoint: &str) -> Result<Option<String>, String> {
         .filter(|p| !p.is_empty()))
 }
 
-/// A client carrying a fresh `root@pam` ticket and its CSRF token, or `None`
-/// when no root password is stored: root is optional, and callers fall back to
-/// returning the steps for the operator.
 pub(crate) async fn root_client(
     endpoint: &str,
     cfg: &Config,
@@ -1227,8 +1216,6 @@ fn config_put_pairs(
     pairs
 }
 
-/// The refusal for a bind `mpN` change without root: the `pct set` the
-/// operator runs on the node.
 fn bind_mount_steps(
     endpoint: &str,
     vmid: u64,

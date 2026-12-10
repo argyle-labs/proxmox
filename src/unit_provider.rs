@@ -405,8 +405,6 @@ pub struct ProvisionResponse {
     /// Proxmox task UPID for the async operation, when returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upid: Option<String>,
-    /// Root-only settings left out of the create: the operator's follow-up
-    /// steps, which orca keeps as a pending action item.
     #[serde(
         default,
         rename = "actionRequired",
@@ -1481,7 +1479,6 @@ fn is_host_bind(key: &str, value: &serde_json::Value) -> bool {
     key.starts_with("mp") && value.as_str().is_some_and(|m| m.starts_with('/'))
 }
 
-/// Whether the create body carries anything only root@pam may set.
 fn needs_root(body: &serde_json::Map<String, serde_json::Value>) -> bool {
     body.contains_key("hookscript")
         || body
@@ -1491,10 +1488,6 @@ fn needs_root(body: &serde_json::Map<String, serde_json::Value>) -> bool {
         || body.iter().any(|(k, v)| is_host_bind(k, v))
 }
 
-/// Remove the settings only root@pam may set and that may follow the create
-/// (root-only features, host bind mounts) and return them, so the guest is
-/// created with the runtime token and the operator applies them afterwards.
-/// Nesting stays in the create.
 fn take_root_only(body: &mut serde_json::Map<String, serde_json::Value>) -> Vec<(String, String)> {
     let mut taken = Vec::new();
     if let Some(serde_json::Value::String(features)) = body.get("features").cloned() {
@@ -1529,10 +1522,6 @@ fn upid_of(data: serde_json::Value) -> Result<String> {
     }
 }
 
-/// Build the typed create body from the typed payload and POST it. Root-only
-/// LXC settings go through a `root@pam` session when a root password is
-/// stored; otherwise they are left out and come back as the operator's
-/// follow-up steps (a hookscript refuses the create).
 async fn provision(
     cfg: &crate::Config,
     p: &ProvisionPayload,
