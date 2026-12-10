@@ -105,17 +105,19 @@ pub struct Carried {
 }
 
 /// A GiB count for a PVE size (`8G`, `512M`, bare bytes), as PVE's
-/// `storage:<GiB>` allocation syntax takes it.
+/// `storage:<GiB>` allocation syntax takes it. Rounded up to a whole MiB,
+/// since PVE truncates the allocation to whole MiB and the volume must never
+/// come back smaller; a MiB count over 1024 is an exact binary fraction.
 fn size_gib(size: &str) -> Option<String> {
     let (digits, unit) = match size.as_bytes().last()? {
-        b'K' => (&size[..size.len() - 1], 2f64.powi(-20)),
-        b'M' => (&size[..size.len() - 1], 2f64.powi(-10)),
-        b'G' => (&size[..size.len() - 1], 1.0),
-        b'T' => (&size[..size.len() - 1], 1024.0),
-        _ => (size, 2f64.powi(-30)),
+        b'K' => (&size[..size.len() - 1], 2f64.powi(10)),
+        b'M' => (&size[..size.len() - 1], 2f64.powi(20)),
+        b'G' => (&size[..size.len() - 1], 2f64.powi(30)),
+        b'T' => (&size[..size.len() - 1], 2f64.powi(40)),
+        _ => (size, 1.0),
     };
-    let gib = digits.parse::<f64>().ok()? * unit;
-    (gib > 0.0 && gib.is_finite()).then(|| gib.to_string())
+    let mib = (digits.parse::<f64>().ok()? * unit / 2f64.powi(20)).ceil();
+    (mib > 0.0 && mib.is_finite()).then(|| (mib / 1024.0).to_string())
 }
 
 /// The mount as the restore recreates it: a volume becomes `storage:<GiB>` on
@@ -1518,6 +1520,16 @@ mod tests {
                 ("mp1".to_string(), "/srv/media,mp=/media".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn sizes_round_up_to_a_whole_mib() {
+        assert_eq!(size_gib("8G").as_deref(), Some("8"));
+        assert_eq!(size_gib("512M").as_deref(), Some("0.5"));
+        assert_eq!(size_gib("1536K").as_deref(), Some("0.001953125"));
+        assert_eq!(size_gib("1048577").as_deref(), Some("0.001953125"));
+        assert_eq!(size_gib("1048576").as_deref(), Some("0.0009765625"));
+        assert_eq!(size_gib("0"), None);
     }
 
     #[test]
