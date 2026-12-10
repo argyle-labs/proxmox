@@ -1477,6 +1477,20 @@ fn create_labels(
     map
 }
 
+fn is_host_bind(key: &str, value: &serde_json::Value) -> bool {
+    key.starts_with("mp") && value.as_str().is_some_and(|m| m.starts_with('/'))
+}
+
+/// Whether the create body carries anything only root@pam may set.
+fn needs_root(body: &serde_json::Map<String, serde_json::Value>) -> bool {
+    body.contains_key("hookscript")
+        || body
+            .get("features")
+            .and_then(|f| f.as_str())
+            .is_some_and(|f| crate::remediation::split_lxc_features(f).1.is_some())
+        || body.iter().any(|(k, v)| is_host_bind(k, v))
+}
+
 /// Remove the settings only root@pam may set and that may follow the create
 /// (root-only features, host bind mounts) and return them, so the guest is
 /// created with the runtime token and the operator applies them afterwards.
@@ -1495,7 +1509,7 @@ fn take_root_only(body: &mut serde_json::Map<String, serde_json::Value>) -> Vec<
     }
     let root_keys: Vec<String> = body
         .iter()
-        .filter(|(k, v)| k.starts_with("mp") && v.as_str().is_some_and(|m| m.starts_with('/')))
+        .filter(|(k, v)| is_host_bind(k, v))
         .map(|(k, _)| k.clone())
         .collect();
     for k in root_keys {
@@ -1515,9 +1529,10 @@ fn upid_of(data: serde_json::Value) -> Result<String> {
     }
 }
 
-/// Build the typed create body from the typed payload and POST it with the
-/// runtime token. Root-only LXC settings are left out and come back as the
-/// operator's follow-up steps.
+/// Build the typed create body from the typed payload and POST it. Root-only
+/// LXC settings go through a `root@pam` session when a root password is
+/// stored; otherwise they are left out and come back as the operator's
+/// follow-up steps (a hookscript refuses the create).
 async fn provision(
     cfg: &crate::Config,
     p: &ProvisionPayload,
@@ -1531,31 +1546,43 @@ async fn provision(
     let mut follow_up = None;
     let upid = match kind {
         GuestKind::Lxc => {
-            if map.contains_key("hookscript") {
-                return Err(plugin_toolkit::remediation::blocked(
-                    "proxmox.root_only_setting",
-                    format!("lxc create {vmid}: only root@pam can set a hookscript"),
-                    plugin_toolkit::remediation::ManualSteps::new(
-                        "a hookscript is root-only and runs at every start, so orca does not create the guest without it",
-                    )
-                    .step(
-                        "Drop the hookscript or create the guest as root",
-                        "Remove hookscript from the request, or create this guest on the node as root.",
-                    ),
-                ));
-            }
-            let root_only = take_root_only(&mut map);
-            if !root_only.is_empty() {
-                let mut steps = crate::remediation::root_only_steps(
-                    &p.endpoint,
-                    true,
-                    &vmid.to_string(),
-                    &root_only,
-                );
-                steps["type"] = json!("manual");
-                follow_up = Some(steps);
-            }
-            let http = cfg.build_reqwest_client()?;
+            let root = if needs_root(&map) {
+                crate::guest_mount::root_client(&p.endpoint, cfg)
+                    .await
+                    .map_err(|e| anyhow!("lxc create: {e}"))?
+            } else {
+                None
+            };
+            let http = match root {
+                Some(http) => http,
+                None => {
+                    if map.contains_key("hookscript") {
+                        return Err(plugin_toolkit::remediation::blocked(
+                        "proxmox.root_only_setting",
+                        format!("lxc create {vmid}: only root@pam can set a hookscript"),
+                        plugin_toolkit::remediation::ManualSteps::new(
+                            "a hookscript is root-only and runs at every start, so orca does not create the guest without it",
+                        )
+                        .step(
+                            "Drop the hookscript or create the guest as root",
+                            "Remove hookscript from the request, or create this guest on the node as root.",
+                        ),
+                    ));
+                    }
+                    let root_only = take_root_only(&mut map);
+                    if !root_only.is_empty() {
+                        let mut steps = crate::remediation::root_only_steps(
+                            &p.endpoint,
+                            true,
+                            &vmid.to_string(),
+                            &root_only,
+                        );
+                        steps["type"] = json!("manual");
+                        follow_up = Some(steps);
+                    }
+                    cfg.build_reqwest_client()?
+                }
+            };
             let url = format!(
                 "{}/nodes/{}/lxc",
                 cfg.base_url.trim_end_matches('/'),
@@ -2258,7 +2285,9 @@ mod tests {
         };
         let taken = |p: &ProvisionPayload| {
             let mut body = create_body(p, GuestKind::Lxc, 140, &test_bind).unwrap();
+            let needed = needs_root(&body);
             let t = take_root_only(&mut body);
+            assert_eq!(needed, !t.is_empty() || body.contains_key("hookscript"));
             (body, t)
         };
         assert!(taken(&base()).1.is_empty());

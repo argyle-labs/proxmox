@@ -16,13 +16,12 @@
 //! `config` + `pending`, read with the endpoint's token. Mount points are set
 //! with `PUT /nodes/{node}/lxc/{vmid}/config` guarded by the config `digest`.
 //! PVE allows a bind `mpN` only to `root@pam` and refuses API tokens
-//! (`check_ct_modify_config_perm`). orca never acts as root, so a bind change
-//! fails with the `pct set` command the operator runs on the node (orca's
+//! (`check_ct_modify_config_perm`). With the optional orca secret
+//! `proxmox.<endpoint>.root_password`, [`root_client`] signs in as `root@pam`
+//! and every root-only call (bind `mpN`, root-only create settings, the volume
+//! swap, the unprivileged-conversion restore) runs as root. Without it, each
+//! fails with the `pct` steps the operator runs on the node (orca's
 //! manual-steps JSON); re-applying the mount afterwards finds it present.
-//! The optional orca secret `proxmox.<endpoint>.root_password` lets
-//! [`root_client`] sign in as `root@pam` for replacing a bind `mpN` with a
-//! volume and for the unprivileged-conversion restore; without it those return
-//! the `pct` steps instead.
 //! A change PVE cannot hotplug lands in `[pve:pending]` and is reported as
 //! pending a restart.
 //!
@@ -958,10 +957,6 @@ fn stored_root_password(endpoint: &str) -> Result<Option<String>, String> {
         .filter(|p| !p.is_empty()))
 }
 
-pub(crate) fn root_password_stored(endpoint: &str) -> Result<bool, String> {
-    stored_root_password(endpoint).map(|p| p.is_some())
-}
-
 /// A client carrying a fresh `root@pam` ticket and its CSRF token, or `None`
 /// when no root password is stored: root is optional, and callers fall back to
 /// returning the steps for the operator.
@@ -1013,11 +1008,20 @@ impl GuestMountIo for PveIo {
     async fn set_mps(
         &self,
         vmid: u64,
-        _digest: &Digest,
+        digest: &Digest,
         set: Option<(&str, &str)>,
         delete: &[String],
     ) -> Result<(), String> {
-        Err(bind_mount_steps(&self.endpoint, vmid, set, delete))
+        let Some(http) = root_client(&self.endpoint, &self.cfg).await? else {
+            return Err(bind_mount_steps(&self.endpoint, vmid, set, delete).to_string());
+        };
+        crate::backup::put_form(
+            &http,
+            &format!("{}/config", self.ct_url(vmid)),
+            &config_put_pairs(digest, set, delete),
+        )
+        .await
+        .map_err(|e| format!("CT {vmid} config: {e:#}"))
     }
 
     async fn placements(&self) -> Result<Vec<Placement>, String> {
@@ -1208,14 +1212,29 @@ pub(crate) fn root_password_secret(endpoint: &str) -> Result<String, String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-/// The refusal for a bind `mpN` change: the `pct set` the operator runs as
-/// root on the node, as orca manual-steps JSON.
+fn config_put_pairs(
+    digest: &Digest,
+    set: Option<(&str, &str)>,
+    delete: &[String],
+) -> Vec<(String, String)> {
+    let mut pairs = vec![("digest".to_string(), digest.render())];
+    if let Some((k, v)) = set {
+        pairs.push((k.to_string(), v.to_string()));
+    }
+    if !delete.is_empty() {
+        pairs.push(("delete".to_string(), delete.join(",")));
+    }
+    pairs
+}
+
+/// The refusal for a bind `mpN` change without root: the `pct set` the
+/// operator runs on the node.
 fn bind_mount_steps(
     endpoint: &str,
     vmid: u64,
     set: Option<(&str, &str)>,
     delete: &[String],
-) -> String {
+) -> crate::remediation::RootUnavailable {
     let mut settings: Vec<(String, String)> = set
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .into_iter()
@@ -1223,12 +1242,9 @@ fn bind_mount_steps(
     if !delete.is_empty() {
         settings.push(("delete".to_string(), delete.join(",")));
     }
-    let mut steps =
-        crate::remediation::root_only_steps(endpoint, true, &vmid.to_string(), &settings);
-    steps["type"] = serde_json::json!("manual");
-    format!(
-        "CT {vmid}: bind mount points need root@pam, which orca does not use; run the step, \
-         then apply the mount again: {steps}"
+    crate::remediation::RootUnavailable::new(
+        format!("CT {vmid}: setting bind mount points (apply the mount again afterwards)"),
+        crate::remediation::root_only_steps(endpoint, true, &vmid.to_string(), &settings),
     )
 }
 
@@ -1448,12 +1464,7 @@ mod tests {
             set: Option<(&str, &str)>,
             delete: &[String],
         ) -> Result<(), String> {
-            let mut pairs = vec![("digest".to_string(), digest.to_string())];
-            pairs.extend(set.map(|(k, v)| (k.to_string(), v.to_string())));
-            if !delete.is_empty() {
-                pairs.push(("delete".to_string(), delete.join(",")));
-            }
-            self.log(format!("put {pairs:?}"));
+            self.log(format!("put {:?}", config_put_pairs(digest, set, delete)));
             self.set_err.clone().map_or(Ok(()), Err)
         }
 
@@ -1940,14 +1951,26 @@ mod tests {
             Some(("mp1", "/srv/a,mp=/mnt/a")),
             &["mp3".to_string()],
         );
-        assert!(err.contains("root@pam"), "{err}");
-        let json = &err[err.find('{').unwrap()..];
-        let v: Value = serde_json::from_str(json).unwrap();
-        assert_eq!(v["type"], "manual");
+        assert!(err.to_string().contains("root@pam"), "{err}");
+        assert_eq!(err.steps["type"], "manual");
         assert_eq!(
-            v["steps"][0]["command"],
+            err.steps["steps"][0]["command"],
             "sudo /usr/sbin/pct set 110 --mp1 '/srv/a,mp=/mnt/a' --delete 'mp3'"
         );
+    }
+
+    #[test]
+    fn config_put_carries_digest_set_and_delete() {
+        let d = Digest::parse_str("0123456789abcdef0123456789abcdef01234567").unwrap();
+        assert_eq!(
+            config_put_pairs(&d, Some(("mp1", "/a,mp=/b")), &["mp3".to_string()]),
+            [
+                ("digest".to_string(), d.render()),
+                ("mp1".to_string(), "/a,mp=/b".to_string()),
+                ("delete".to_string(), "mp3".to_string()),
+            ]
+        );
+        assert_eq!(config_put_pairs(&d, None, &[]).len(), 1);
     }
 
     // ── staged network shares ───────────────────────────────────────────────

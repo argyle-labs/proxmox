@@ -144,6 +144,36 @@ pub fn grant_steps(
     })
 }
 
+/// A root-only call made without a `root@pam` session: what was refused and
+/// the orca manual steps the operator runs instead.
+#[derive(Debug)]
+pub struct RootUnavailable {
+    pub what: String,
+    pub steps: Value,
+}
+
+impl RootUnavailable {
+    pub fn new(what: impl Into<String>, mut steps: Value) -> Self {
+        steps["type"] = json!("manual");
+        Self {
+            what: what.into(),
+            steps,
+        }
+    }
+}
+
+impl std::fmt::Display for RootUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: needs {SUPERUSER} and no root password is stored; run the steps: {}",
+            self.what, self.steps
+        )
+    }
+}
+
+impl std::error::Error for RootUnavailable {}
+
 /// The `pct set` / `qm set` command, or `None` when the vmid, a key or a
 /// sensitive value rules it out.
 fn set_command(lxc: bool, vmid: &str, settings: &[(String, String)]) -> Option<String> {
@@ -196,18 +226,22 @@ fn valid_archive(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'_' | b'.' | b'-'))
 }
 
-/// Steps restoring CT `vmid` from `archive`: as unprivileged with `convert`'s
-/// features, or as it was for `None`. Without an `archive`, the first step is
-/// the stop-mode backup to `storage` whose archive the restore then takes.
+/// Steps restoring CT `vmid` from `archive` with `mounts` (`rootfs`/`mpN`): as
+/// unprivileged with `convert`'s features, or as it was for `None`. Without an
+/// `archive`, the first step is the stop-mode backup to `backup_storage` whose
+/// archive the restore then takes.
 pub fn restore_steps(
     endpoint: &str,
     vmid: &str,
-    storage: &str,
+    backup_storage: &str,
     archive: Option<&str>,
+    mounts: &[(String, String)],
     convert: Option<&str>,
 ) -> Value {
     let checked = valid_vmid(vmid)
-        && valid_name(storage)
+        && valid_name(backup_storage)
+        && !mounts.is_empty()
+        && mounts.iter().all(|(k, _)| valid_key(k))
         && archive.is_none_or(valid_archive)
         && convert.unwrap_or_default().split(',').all(|f| {
             f.is_empty()
@@ -219,11 +253,11 @@ pub fn restore_steps(
     if archive.is_none() {
         steps.push(step(
             "Back up the CT",
-            format!("A stop-mode backup of guest {vmid} to {storage}.{note}"),
+            format!("A stop-mode backup of guest {vmid} to {backup_storage}.{note}"),
             checked.then(|| {
                 format!(
                     "{VZDUMP} {vmid} --mode stop --storage {}",
-                    shell_quote(storage)
+                    shell_quote(backup_storage)
                 )
             }),
             endpoint,
@@ -235,7 +269,14 @@ pub fn restore_steps(
             Some("") => " --unprivileged 1".to_string(),
             Some(f) => format!(" --unprivileged 1 --features {}", shell_quote(f)),
         };
-        format!("{PCT} restore {vmid} {} --force 1{flags}", shell_quote(a))
+        let mounts: String = mounts
+            .iter()
+            .map(|(k, v)| format!(" --{k} {}", shell_quote(v)))
+            .collect();
+        format!(
+            "{PCT} restore {vmid} {} --force 1{mounts}{flags}",
+            shell_quote(a)
+        )
     });
     let target = archive.map_or("the archive the backup wrote".to_string(), str::to_string);
     let how = if convert.is_some() {
@@ -288,8 +329,7 @@ fn parse_refusal(body: &str) -> Option<Refusal> {
             setting: setting.to_string(),
         });
     }
-    let lower = body.to_ascii_lowercase();
-    if lower.contains("feature") && lower.contains("root@pam") {
+    if body.contains("changing feature flags") && body.contains("only allowed for root@pam") {
         return Some(Refusal::RootOnly {
             setting: "features".to_string(),
         });
@@ -304,7 +344,7 @@ fn parse_refusal(body: &str) -> Option<Refusal> {
             privilege: privilege.trim().to_string(),
         });
     }
-    if lower.contains("root@pam") || lower.contains("only root") {
+    if body.contains("is only allowed for root@pam") {
         return Some(Refusal::RootOnly {
             setting: "a root-only setting".to_string(),
         });
@@ -479,24 +519,28 @@ mod tests {
 
     #[test]
     fn restore_backs_up_first_without_an_archive() {
-        let v = restore_steps("pve1", "115", "local", None, Some("nesting=1"));
+        let mounts = [
+            ("rootfs".to_string(), "lvm:8".to_string()),
+            ("mp0".to_string(), "tank:100,mp=/data".to_string()),
+        ];
+        let v = restore_steps("pve1", "115", "local", None, &mounts, Some("nesting=1"));
         assert_eq!(
             v["steps"][0]["command"],
             "sudo /usr/bin/vzdump 115 --mode stop --storage 'local'"
         );
         assert!(v["steps"][1].get("command").is_none());
         let archive = Some("local:backup/vzdump-lxc-115.tar.zst");
-        let v = restore_steps("pve1", "115", "local", archive, Some("nesting=1"));
+        let v = restore_steps("pve1", "115", "local", archive, &mounts, Some("nesting=1"));
         assert_eq!(v["steps"].as_array().unwrap().len(), 1);
         assert_eq!(
             v["steps"][0]["command"],
-            "sudo /usr/sbin/pct restore 115 'local:backup/vzdump-lxc-115.tar.zst' --force 1 --unprivileged 1 --features 'nesting=1'"
+            "sudo /usr/sbin/pct restore 115 'local:backup/vzdump-lxc-115.tar.zst' --force 1 --rootfs 'lvm:8' --mp0 'tank:100,mp=/data' --unprivileged 1 --features 'nesting=1'"
         );
         assert_eq!(
-            restore_steps("pve1", "115", "local", archive, None)["steps"][0]["command"],
-            "sudo /usr/sbin/pct restore 115 'local:backup/vzdump-lxc-115.tar.zst' --force 1"
+            restore_steps("pve1", "115", "local", archive, &mounts, None)["steps"][0]["command"],
+            "sudo /usr/sbin/pct restore 115 'local:backup/vzdump-lxc-115.tar.zst' --force 1 --rootfs 'lvm:8' --mp0 'tank:100,mp=/data'"
         );
-        let v = restore_steps("pve1", "115", "local", Some("a;rm"), Some(""));
+        let v = restore_steps("pve1", "115", "local", Some("a;rm"), &mounts, Some(""));
         assert!(v["steps"][0].get("command").is_none());
     }
     const CREATE: &str = "proxmox.post_create_vm_nodes_node_lxc";
@@ -612,11 +656,14 @@ mod tests {
             TOKEN,
             CREATE,
             403,
-            "root@pam only",
+            "configuring device passthrough is only allowed for root@pam",
             &json!({ "vmid": 140 }),
         )
         .unwrap();
         assert!(a["steps"]["steps"][0].get("command").is_none());
+        for body in ["root@pam only", "user root@pam has no feature 'x'"] {
+            assert!(map_upstream("thor", TOKEN, CREATE, 403, body, &json!({})).is_none());
+        }
         let body = "Permission check failed (/sdn/`id`;x, SDN.Use)";
         let a = map_upstream("thor", TOKEN, CREATE, 403, body, &json!({})).unwrap();
         assert!(a["steps"]["steps"][0].get("command").is_none());

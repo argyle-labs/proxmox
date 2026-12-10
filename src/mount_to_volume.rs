@@ -209,18 +209,16 @@ impl ToVolumeIo for PveToVolume {
             .await
             .map_err(|e| anyhow!("{e}"))?
         else {
-            let mut steps = crate::remediation::root_only_steps(
-                &self.endpoint,
-                true,
-                &self.vmid.to_string(),
-                &[(key.to_string(), value.to_string())],
-            );
-            steps["type"] = json!("manual");
-            bail!(
-                "CT {}: replacing a bind mount point needs root@pam and no root password is \
-                 stored; run the step: {steps}",
-                self.vmid
-            );
+            return Err(crate::remediation::RootUnavailable::new(
+                format!("CT {}: replacing bind mount point {key}", self.vmid),
+                crate::remediation::root_only_steps(
+                    &self.endpoint,
+                    true,
+                    &self.vmid.to_string(),
+                    &[(key.to_string(), value.to_string())],
+                ),
+            )
+            .into());
         };
         let url = format!(
             "{}/nodes/{}/lxc/{}/config",
