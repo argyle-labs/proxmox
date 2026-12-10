@@ -202,8 +202,6 @@ impl ToVolumeIo for PveToVolume {
         }
     }
 
-    /// Replacing a bind `mpN` needs `root@pam`; without a stored root password
-    /// the operator gets the `pct set` step.
     async fn put(&self, digest: &Digest, key: &str, value: &str) -> Result<()> {
         let Some(http) = crate::guest_mount::root_client(&self.endpoint, &self.cfg)
             .await

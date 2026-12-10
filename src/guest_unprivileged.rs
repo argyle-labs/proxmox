@@ -93,9 +93,6 @@ pub struct Gap {
     pub why: String,
 }
 
-/// The `lxc.*`, `rootfs`, `mpN` and `devN` lines the restored config must
-/// carry. Volumes are compared as [`restore_spec`]s: a restore allocates new
-/// volumes, so the volume name may change but the storage and size must not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Carried {
     pub lxc: Vec<(String, String)>,
@@ -104,10 +101,6 @@ pub struct Carried {
     pub dev: BTreeMap<u16, String>,
 }
 
-/// A GiB count for a PVE size (`8G`, `512M`, bare bytes), as PVE's
-/// `storage:<GiB>` allocation syntax takes it. Rounded up to a whole MiB,
-/// since PVE truncates the allocation to whole MiB and the volume must never
-/// come back smaller; a MiB count over 1024 is an exact binary fraction.
 fn size_gib(size: &str) -> Option<String> {
     let (digits, unit) = match size.as_bytes().last()? {
         b'K' => (&size[..size.len() - 1], 2f64.powi(10)),
@@ -120,9 +113,6 @@ fn size_gib(size: &str) -> Option<String> {
     (mib > 0.0 && mib.is_finite()).then(|| (mib / 1024.0).to_string())
 }
 
-/// The mount as the restore recreates it: a volume becomes `storage:<GiB>` on
-/// its own storage, since without an explicit mount PVE restores every volume
-/// onto one storage; a host path stays as it is.
 pub fn restore_spec(m: &MountPoint) -> Result<String, String> {
     let MountSource::Volume(v) = &m.volume else {
         return Ok(m.render());
@@ -180,7 +170,6 @@ pub struct UnprivilegedPlan {
     pub host_binds: Vec<HostBind>,
     pub raw_keys: Vec<RawKey>,
     pub carried: Carried,
-    /// The `rootfs` and `mpN` the restore passes, each volume on its own storage.
     pub restore_mounts: Vec<(String, String)>,
     pub steps: Vec<String>,
     /// sha256 of everything above; execution must echo it as `planDigest`,
@@ -333,8 +322,6 @@ pub fn plan(
     Ok(plan)
 }
 
-/// The `rootfs` and `mpN` mounts the restore recreates; refused when a volume
-/// cannot be mapped back onto its own storage.
 fn restore_mounts(vmid: u64, cfg: &LxcConfig) -> Result<Vec<(String, String)>> {
     let rootfs = cfg
         .rootfs
@@ -485,8 +472,6 @@ async fn settle<I: ConvertIo>(io: &I, caller: &str, vmid: u64, was_running: bool
     outcome.map(drop)
 }
 
-/// Stop the CT, restore `archive` over it retrying the restore, check it
-/// carries `want` again, then put the power state back.
 async fn recover<I: ConvertIo>(
     io: &I,
     caller: &str,
@@ -661,7 +646,6 @@ pub(crate) async fn convert<I: ConvertIo>(
     })
 }
 
-/// The operator's backup and `pct restore` steps for a restore without root.
 fn root_steps(
     endpoint: &str,
     vmid: u64,
@@ -683,8 +667,6 @@ fn root_steps(
     )
 }
 
-/// The real conversion for one CT. Restores run as `root@pam`, which bind
-/// mounts need, and pass every mount so each volume stays on its own storage.
 struct PveConvert {
     endpoint: String,
     node: String,

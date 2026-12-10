@@ -1,12 +1,3 @@
-//! What the operator runs when Proxmox refuses orca. A missing privilege is a
-//! grant to both `orca@pve` and its privilege-separated token (a token only
-//! gets what its user also has); a root-only setting is a `pct`/`qm` command
-//! the operator runs. orca never runs root commands itself: every command here
-//! is returned to the operator, run with sudo on a cluster node.
-//!
-//! The JSON matches orca's `ManualSteps` (with `missingAccess` and
-//! `completion`) and the `upstream_remediation` hook reply orca core reads.
-
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::Value;
 
@@ -22,12 +13,10 @@ pub fn node_host(endpoint: &str) -> String {
     format!("any node of the Proxmox cluster behind endpoint '{endpoint}'")
 }
 
-/// The user a token belongs to: `orca@pve!orca` → `orca@pve`.
 pub fn token_user(token_id: &str) -> &str {
     token_id.split_once('!').map_or(token_id, |(user, _)| user)
 }
 
-/// The narrowest built-in PVE role that carries `privilege`.
 pub fn builtin_role(privilege: &str) -> &'static str {
     match privilege {
         "SDN.Use" => "PVESDNUser",
@@ -70,8 +59,6 @@ fn valid_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b'!'))
 }
 
-/// The two ACL grants that give `role` at `path` to the token's user and to
-/// the token itself, or `None` when a value fails validation.
 pub fn grant_commands(path: &str, role: &str, token_id: &str) -> Option<[String; 2]> {
     if !valid_path(path) || !valid_name(role) || !valid_name(token_id) {
         return None;
@@ -104,7 +91,6 @@ fn step(title: &str, detail: String, command: Option<String>, endpoint: &str) ->
 
 const UNCHECKED: &str = " The values Proxmox returned did not pass validation, so orca gives no command; check them by hand.";
 
-/// Steps granting `privilege` at `path` through `role`.
 pub fn grant_steps(
     endpoint: &str,
     token_id: &str,
@@ -144,8 +130,6 @@ pub fn grant_steps(
     })
 }
 
-/// A root-only call made without a `root@pam` session: what was refused and
-/// the orca manual steps the operator runs instead.
 #[derive(Debug)]
 pub struct RootUnavailable {
     pub what: String,
@@ -174,8 +158,6 @@ impl std::fmt::Display for RootUnavailable {
 
 impl std::error::Error for RootUnavailable {}
 
-/// The `pct set` / `qm set` command, or `None` when the vmid, a key or a
-/// sensitive value rules it out.
 fn set_command(lxc: bool, vmid: &str, settings: &[(String, String)]) -> Option<String> {
     if !valid_vmid(vmid)
         || settings.is_empty()
@@ -193,7 +175,6 @@ fn set_command(lxc: bool, vmid: &str, settings: &[(String, String)]) -> Option<S
     Some(format!("{tool} set {vmid}{args}"))
 }
 
-/// Steps applying root-only `settings` to guest `vmid` with `pct set` / `qm set`.
 pub fn root_only_steps(
     endpoint: &str,
     lxc: bool,
@@ -226,10 +207,6 @@ fn valid_archive(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'_' | b'.' | b'-'))
 }
 
-/// Steps restoring CT `vmid` from `archive` with `mounts` (`rootfs`/`mpN`): as
-/// unprivileged with `convert`'s features, or as it was for `None`. Without an
-/// `archive`, the first step is the stop-mode backup to `backup_storage` whose
-/// archive the restore then takes.
 pub fn restore_steps(
     endpoint: &str,
     vmid: &str,
@@ -302,8 +279,6 @@ pub fn restore_steps(
     })
 }
 
-/// LXC features split into what any user with `VM.Config.Options` may set and
-/// the rest, which only root may set. `None` for an empty part.
 pub fn split_lxc_features(features: &str) -> (Option<String>, Option<String>) {
     let (anyone, root): (Vec<&str>, Vec<&str>) = features
         .split(',')
@@ -382,8 +357,6 @@ fn scalar(v: &Value) -> String {
     }
 }
 
-/// Map a Proxmox refusal of `tool` to the hook reply's `action`, or `None`
-/// when the refusal is not about access.
 pub fn map_upstream(
     endpoint: &str,
     token_id: &str,
@@ -441,9 +414,6 @@ pub fn map_upstream(
     }
 }
 
-/// Root-only create settings that may be left out of a create and applied
-/// afterwards. Anything else (unprivileged, firewall, protection, hookscript)
-/// changes what the guest is, so its create is refused instead.
 fn strippable(key: &str) -> bool {
     let indexed = |prefix: &str| {
         key.strip_prefix(prefix)
@@ -452,19 +422,14 @@ fn strippable(key: &str) -> bool {
     key == "features" || indexed("dev") || indexed("mp")
 }
 
-// ── Tool: proxmox.upstream_remediation ──────────────────────────────────────
-
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct UpstreamRemediationArgs {
-    /// The api-surface tool Proxmox refused.
     #[arg(long)]
     pub tool: String,
     #[arg(long)]
     pub status: u16,
-    /// Proxmox's error body.
     #[arg(long)]
     pub body: String,
-    /// The refused call's arguments (JSON).
     #[arg(long, value_parser = crate::remediation::parse_json)]
     pub args: Value,
 }
@@ -475,13 +440,9 @@ pub fn parse_json(s: &str) -> std::result::Result<Value, String> {
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct UpstreamRemediationReply {
-    /// The steps that unblock the call, or null when the refusal is not about access.
     pub action: Option<plugin_toolkit::contract::JsonAny>,
 }
 
-/// Read-only: turn a Proxmox refusal of an api-surface call into the grant or
-/// root-only command the operator runs. orca core calls this when a
-/// `proxmox.*` api-surface op fails upstream.
 #[orca_tool(domain = "proxmox", verb = "upstream_remediation")]
 async fn proxmox_upstream_remediation(
     args: UpstreamRemediationArgs,
