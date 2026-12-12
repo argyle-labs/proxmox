@@ -138,9 +138,9 @@ pub fn file_pull(args: &FilePullArgs) -> Result<Change<FilePulled>> {
     bail!("CT {}: {TOOL}: {}", op.vmid, crate::lxc_guest::UNSUPPORTED)
 }
 
-/// [MUTATES STATE] Copy one file out of a guest into a host directory.
-/// Unsupported for LXC (no PVE API reads a container file) and refused for VMs.
 #[orca_tool(
+    id = "01a26423-0100-7dbf-9d8c-3af31ee6cc31",
+    description = "[MUTATES STATE] Copy one file out of a guest into a host directory. Unsupported for LXC (no PVE API reads a container file) and refused for VMs.",
     domain = "proxmox",
     verb = "guest.file_pull",
     role = "admin",

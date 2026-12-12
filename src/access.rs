@@ -245,11 +245,9 @@ pub struct AccessBootstrapReport {
     pub repointed: bool,
 }
 
-/// [MUTATES STATE] Mint (or rotate) the least-privilege `orca@pve` runtime
-/// identity on a registered endpoint, store its token secret in the abstract
-/// secrets domain, and repoint the endpoint at it. Run once with root/admin
-/// credentials, then rotate the bootstrap credential away.
 #[orca_tool(
+    id = "01a26423-00fa-7955-b13f-ba7ec123d8c0",
+    description = "[MUTATES STATE] Mint (or rotate) the least-privilege `orca@pve` runtime identity on a registered endpoint, store its token secret in the abstract secrets domain, and repoint the endpoint at it. Run once with root/admin credentials, then rotate the bootstrap credential away.",
     domain = "proxmox",
     verb = "access_bootstrap",
     role = "admin",
@@ -368,7 +366,13 @@ pub fn coverage_steps(endpoint: &str, token_id: &str, gaps: &[AccessGap]) -> Val
     steps
 }
 
-#[orca_tool(domain = "proxmox", verb = "access_coverage", role = "admin")]
+#[orca_tool(
+    id = "01a26423-00fa-75ff-82a7-189e183914d0",
+    domain = "proxmox",
+    verb = "access_coverage",
+    role = "admin",
+    description = "Check the orca API token's effective Proxmox permissions on an endpoint and report any missing grants with the steps to fix them."
+)]
 async fn proxmox_access_coverage(
     args: AccessCoverageArgs,
     _ctx: &ToolCtx,

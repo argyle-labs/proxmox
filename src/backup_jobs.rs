@@ -449,8 +449,9 @@ pub struct BackupJobListArgs {
     pub endpoint: String,
 }
 
-/// List the cluster's scheduled vzdump jobs.
 #[orca_tool(
+    id = "01a26423-0100-7883-a182-473ce29ac3c8",
+    description = "List the cluster's scheduled vzdump jobs.",
     domain = "proxmox",
     verb = "backup_job.list",
     execute_gated = false,
@@ -651,10 +652,9 @@ pub async fn upsert(
     }))
 }
 
-/// [MUTATES STATE] Create or update a scheduled vzdump job. Fields left out
-/// keep their current value; `prune_backups` always applies (default
-/// `keep-last=10`). Without `execute` returns the diff against the current job.
 #[orca_tool(
+    id = "01a26423-0100-7103-b770-72b917a8a446",
+    description = "[MUTATES STATE] Create or update a scheduled vzdump job. Fields left out keep their current value; `prune_backups` always applies (default `keep-last=10`). Without `execute` returns the diff against the current job.",
     domain = "proxmox",
     verb = "backup_job.upsert",
     role = "admin",
@@ -739,9 +739,9 @@ pub async fn delete(
     }))
 }
 
-/// [MUTATES STATE] Delete a scheduled vzdump job. Without `execute` returns the
-/// job that would be removed.
 #[orca_tool(
+    id = "01a26423-0100-7354-b626-ab228e902c0a",
+    description = "[MUTATES STATE] Delete a scheduled vzdump job. Without `execute` returns the job that would be removed.",
     domain = "proxmox",
     verb = "backup_job.delete",
     role = "admin",
@@ -860,10 +860,9 @@ pub async fn pxarexclude(
     }))
 }
 
-/// [MUTATES STATE] Replace a container's `/.pxarexclude`, the file-level
-/// exclude list vzdump's pxar archiver honours (e.g. `/data` to keep bulk data
-/// out of the container backup). Unsupported: needs in-guest orca member.
 #[orca_tool(
+    id = "01a26423-0100-72c6-bd27-43753ea3e630",
+    description = "[MUTATES STATE] Replace a container's `/.pxarexclude`, the file-level exclude list vzdump's pxar archiver honours (e.g. `/data` to keep bulk data out of the container backup). Unsupported: needs in-guest orca member.",
     domain = "proxmox",
     verb = "guest.pxarexclude",
     role = "admin",

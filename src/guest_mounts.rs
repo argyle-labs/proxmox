@@ -200,12 +200,9 @@ pub struct GuestMountsArgs {
     pub vmid: u64,
 }
 
-/// Every `mpN` and `lxc.mount.entry` of an LXC: full source, target,
-/// read-only, volume vs host path vs device, whether the CT is privileged,
-/// and for host paths whether the endpoint's bind roots and the
-/// privileged-overlap rule allow them and who owns them. Host paths are
-/// checked and stat'ed only when this host is proven to be the CT's node.
 #[orca_tool(
+    id = "01a26423-00fa-7f01-a62f-63893615c74b",
+    description = "Every `mpN` and `lxc.mount.entry` of an LXC: full source, target, read-only, volume vs host path vs device, whether the CT is privileged, and for host paths whether the endpoint's bind roots and the privileged-overlap rule allow them and who owns them. Host paths are checked and stat'ed only when this host is proven to be the CT's node.",
     domain = "proxmox",
     verb = "guest.mounts",
     execute_gated = false,

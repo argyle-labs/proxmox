@@ -45,8 +45,12 @@ pub struct ProxmoxCreateOutput {
     pub endpoint: EndpointEntry,
 }
 
-/// [MUTATES STATE] Register a new proxmox endpoint.
-#[orca_tool(domain = "proxmox", verb = "create")]
+#[orca_tool(
+    id = "01a26423-00fd-7cf6-8fcf-435c5bb7a03b",
+    domain = "proxmox",
+    verb = "create",
+    description = "[MUTATES STATE] Register a new proxmox endpoint."
+)]
 async fn proxmox_create(args: ProxmoxCreateArgs, _ctx: &ToolCtx) -> Result<ProxmoxCreateOutput> {
     plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
     let row = ProxmoxEndpoint {
@@ -109,9 +113,12 @@ pub struct ProxmoxUpdateOutput {
     pub applied: Vec<String>,
 }
 
-/// [MUTATES STATE] Modify an existing proxmox endpoint. PATCH semantics — must
-/// already exist.
-#[orca_tool(domain = "proxmox", verb = "update")]
+#[orca_tool(
+    id = "01a26423-00fd-791a-a148-2ac6ce68aed5",
+    domain = "proxmox",
+    verb = "update",
+    description = "[MUTATES STATE] Modify an existing proxmox endpoint. PATCH semantics — must already exist."
+)]
 async fn proxmox_update(args: ProxmoxUpdateArgs, _ctx: &ToolCtx) -> Result<ProxmoxUpdateOutput> {
     plugin_toolkit::runtime::validate_endpoint_name(&args.name)?;
     if args.bind_roots.is_some() && args.clear_bind_roots {
@@ -440,8 +447,9 @@ pub struct ProxmoxNodeRow {
     pub cpu: Option<f64>,
 }
 
-/// List Proxmox cluster nodes for a registered endpoint.
 #[orca_tool(
+    id = "01a26423-00fd-7bac-850c-32b3064c8e97",
+    description = "List Proxmox cluster nodes for a registered endpoint.",
     domain = "proxmox",
     verb = "nodes",
     execute_gated = false,
@@ -481,8 +489,9 @@ pub struct ProxmoxNodeDetailOutput {
     pub containers: Vec<ProxmoxGuestRow>,
 }
 
-/// List VMs + containers on one node of a registered Proxmox endpoint.
 #[orca_tool(
+    id = "01a26423-00fd-7974-ae57-6341388178a7",
+    description = "List VMs + containers on one node of a registered Proxmox endpoint.",
     domain = "proxmox",
     verb = "node_detail",
     execute_gated = false,
@@ -526,9 +535,9 @@ pub struct ProxmoxActionArgs {
     pub action: String,
 }
 
-/// [MUTATES STATE] Run a lifecycle action against one VM (`vmid`) or
-/// container (`ctid`) on the named node.
 #[orca_tool(
+    id = "01a26423-00fd-7873-a8e3-8e6bba85c5e7",
+    description = "[MUTATES STATE] Run a lifecycle action against one VM (`vmid`) or container (`ctid`) on the named node.",
     domain = "proxmox",
     verb = "action",
     role = "admin",
@@ -592,10 +601,9 @@ pub struct ProxmoxHostLogsArgs {
     pub service: Option<String>,
 }
 
-/// Pull the systemd journal for one Proxmox node. Mirrors `journalctl`
-/// over the HTTPS API — no SSH, no on-host shell. Used by operators
-/// today and by the LXC breaker once the API adapter takes over.
 #[orca_tool(
+    id = "01a26423-00fd-781d-9291-79ef0c844e09",
+    description = "Pull the systemd journal for one Proxmox node. Mirrors `journalctl` over the HTTPS API — no SSH, no on-host shell. Used by operators today and by the LXC breaker once the API adapter takes over.",
     domain = "proxmox",
     verb = "host_logs",
     execute_gated = false,
@@ -664,9 +672,9 @@ pub struct ProxmoxClusterStatusArgs {
     pub endpoint: String,
 }
 
-/// Report cluster name, quorum, and node membership for one registered
-/// Proxmox endpoint. Returns `name: null` for standalone hosts.
 #[orca_tool(
+    id = "01a26423-00fd-7536-a047-235a0bf7d1fa",
+    description = "Report cluster name, quorum, and node membership for one registered Proxmox endpoint. Returns `name: null` for standalone hosts.",
     domain = "proxmox",
     verb = "cluster_status",
     execute_gated = false,
@@ -689,11 +697,9 @@ pub struct ProxmoxClusterListEntry {
     pub status: ProxmoxClusterStatusOutput,
 }
 
-/// Walk every enabled Proxmox endpoint and return its cluster status.
-/// Endpoints that fail to fetch are skipped with a `warn!` log, mirroring
-/// the resilience pattern used by `topology::collect_claims` — a single
-/// flaky endpoint must not blank the fleet view.
 #[orca_tool(
+    id = "01a26423-00fd-73fe-9391-5211fe086b23",
+    description = "Walk every enabled Proxmox endpoint and return its cluster status. Endpoints that fail to fetch are skipped with a `warn!` log, mirroring the resilience pattern used by `topology::collect_claims` — a single flaky endpoint must not blank the fleet view.",
     domain = "proxmox",
     verb = "cluster_list",
     execute_gated = false,
@@ -718,11 +724,9 @@ async fn proxmox_cluster_list(
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct ProxmoxListClustersArgs {}
 
-/// Cluster-roster backend op. Walks every enabled endpoint and maps each
-/// cluster into the plugin-neutral `ClusterEntry` shape `AggregateClusterRoster`
-/// concatenates. Reuses `ProxmoxClusterRoster` so the roster logic lives in one
-/// place.
 #[orca_tool(
+    id = "01a26423-00fd-712d-8927-0c1b1f6c678e",
+    description = "Cluster-roster backend op. Walks every enabled endpoint and maps each cluster into the plugin-neutral `ClusterEntry` shape `AggregateClusterRoster` concatenates. Reuses `ProxmoxClusterRoster` so the roster logic lives in one place.",
     domain = "proxmox",
     verb = "list_clusters",
     execute_gated = false,
@@ -741,10 +745,9 @@ async fn proxmox_list_clusters(
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct ProxmoxCollectClaimsArgs {}
 
-/// Topology-collector backend op. Walks every enabled endpoint's guests and
-/// emits a `TopologyClaim` per VM/container, which orca's inference layer
-/// matches by MAC to nest guests under their host.
 #[orca_tool(
+    id = "01a26423-00fd-7dbe-a828-53dfdf49e198",
+    description = "Topology-collector backend op. Walks every enabled endpoint's guests and emits a `TopologyClaim` per VM/container, which orca's inference layer matches by MAC to nest guests under their host.",
     domain = "proxmox",
     verb = "collect_claims",
     execute_gated = false,
@@ -760,13 +763,9 @@ async fn proxmox_collect_claims(
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 pub struct ProxmoxGetFactsArgs {}
 
-/// Host-facts backend op. Reports facts about THIS host for its mesh-propagated
-/// `system` snapshot — currently the corosync cluster name, read from the PVE
-/// API (not the on-disk `corosync.conf`, which core must not parse). Lets any
-/// vantage group PVE peers by cluster without the proxmox plugin loaded there.
-/// Takes the first cluster with a name across enabled endpoints (the fleet runs
-/// one cluster); `None` when standalone.
 #[orca_tool(
+    id = "01a26423-00fd-72f7-a61c-6d678b7862f3",
+    description = "Host-facts backend op. Reports facts about THIS host for its mesh-propagated `system` snapshot — currently the corosync cluster name, read from the PVE API (not the on-disk `corosync.conf`, which core must not parse). Lets any vantage group PVE peers by cluster without the proxmox plugin loaded there. Takes the first cluster with a name across enabled endpoints (the fleet runs one cluster); `None` when standalone.",
     domain = "proxmox",
     verb = "get_facts",
     execute_gated = false,
@@ -824,7 +823,11 @@ mod token_secret_tests {
                 let op: serde_json::Value = serde_json::from_str(raw).unwrap();
                 assert_eq!(op["op"], "get");
                 assert_eq!(op["name"], "proxmox.pve.token_secret");
-                Ok(serde_json::json!({ "value": value }).to_string())
+                Ok(serde_json::to_string(&plugin_toolkit::abi::SecretReply {
+                    value: value.map(str::to_string),
+                    found: value.is_some(),
+                })
+                .unwrap())
             }),
             || resolve_token_secret("pve"),
         )
@@ -861,7 +864,7 @@ mod token_secret_tests {
                 log.lock()
                     .unwrap()
                     .push((op["op"].clone(), op["name"].clone()));
-                Ok("{}".to_string())
+                Ok(serde_json::to_string(&plugin_toolkit::abi::SecretReply::default()).unwrap())
             }),
             || super::endpoint_db::store_secrets(&row),
         )

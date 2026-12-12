@@ -626,9 +626,9 @@ pub struct ProxmoxMemoryArgs {
     pub swap_pressure_pct: f64,
 }
 
-/// Per-node memory: allocation vs physical (with host reserve), per-guest
-/// usage over an RRD window, and live RAM/swap pressure.
 #[orca_tool(
+    id = "01a26423-00ff-7b0a-911e-18a03705bcca",
+    description = "Per-node memory: allocation vs physical (with host reserve), per-guest usage over an RRD window, and live RAM/swap pressure.",
     domain = "proxmox",
     verb = "memory",
     execute_gated = false,

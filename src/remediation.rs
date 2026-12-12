@@ -443,7 +443,12 @@ pub struct UpstreamRemediationReply {
     pub action: Option<plugin_toolkit::contract::JsonAny>,
 }
 
-#[orca_tool(domain = "proxmox", verb = "upstream_remediation")]
+#[orca_tool(
+    id = "01a26423-0102-7509-a181-4825642e7441",
+    domain = "proxmox",
+    verb = "upstream_remediation",
+    description = "Map a failed Proxmox upstream call to a remediation action for orca to retry with."
+)]
 async fn proxmox_upstream_remediation(
     args: UpstreamRemediationArgs,
     _ctx: &ToolCtx,

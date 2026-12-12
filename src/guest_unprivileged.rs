@@ -894,15 +894,9 @@ fn bind_check_for(endpoint: &str, node: &str) -> impl Fn(&AbsPath) -> Result<(),
     }
 }
 
-/// [MUTATES STATE] Convert a privileged LXC to unprivileged: stop, back up the
-/// stopped CT (archive protected throughout), restore with `unprivileged=1`
-/// (PVE shifts rootfs and volume ownership), refuse unless the restored
-/// `lxc.*`/`mpN`/`devN` match the plan, start and check it runs; any failure
-/// after the backup stops the CT and restores the original. Host-path binds
-/// are never shifted. Executing needs `acceptIdmapGap` when the restore cannot
-/// apply the wanted idmap, each dangerous item named in `acceptDangerous`, and
-/// the dry run's `planDigest`. The CT ends in the power state it started in.
 #[orca_tool(
+    id = "01a26423-0102-7b9f-9017-d4b0e7fe8c2e",
+    description = "[MUTATES STATE] Convert a privileged LXC to unprivileged: stop, back up the stopped CT (archive protected throughout), restore with `unprivileged=1` (PVE shifts rootfs and volume ownership), refuse unless the restored `lxc.*`/`mpN`/`devN` match the plan, start and check it runs; any failure after the backup stops the CT and restores the original. Host-path binds are never shifted. Executing needs `acceptIdmapGap` when the restore cannot apply the wanted idmap, each dangerous item named in `acceptDangerous`, and the dry run's `planDigest`. The CT ends in the power state it started in.",
     domain = "proxmox",
     verb = "guest.unprivileged",
     execute_gated = true,

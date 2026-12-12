@@ -220,11 +220,13 @@ pub struct DeployTargetUpsertArgs {
     pub memory_mb: u64,
 }
 
-/// Register (or update) a Proxmox deploy target — the placement + sizing a
-/// generic `deploy`/`service` launch provisions a guest with on `(endpoint,
-/// kind)`. Takes effect for new targets on the next plugin load (registration
-/// reads this table); an existing target's sizing updates in place.
-#[orca_tool(domain = "proxmox", verb = "deploy_target_upsert", role = "admin")]
+#[orca_tool(
+    id = "01a26423-00fd-7206-a407-af66c1db72c1",
+    domain = "proxmox",
+    verb = "deploy_target_upsert",
+    role = "admin",
+    description = "Register (or update) a Proxmox deploy target — the placement + sizing a generic `deploy`/`service` launch provisions a guest with on `(endpoint, kind)`. Takes effect for new targets on the next plugin load (registration reads this table); an existing target's sizing updates in place."
+)]
 async fn deploy_target_upsert(
     args: DeployTargetUpsertArgs,
     ctx: &ToolCtx,
@@ -254,8 +256,9 @@ pub struct DeployTargetListResult {
     pub targets: Vec<DeployTargetRow>,
 }
 
-/// List every configured Proxmox deploy target.
 #[orca_tool(
+    id = "01a26423-00fd-721f-9697-6c00b0941fce",
+    description = "List every configured Proxmox deploy target.",
     domain = "proxmox",
     verb = "deploy_target_list",
     execute_gated = false,
@@ -284,9 +287,13 @@ pub struct DeployTargetDeleteResult {
     pub removed: bool,
 }
 
-/// Remove a configured Proxmox deploy target. Deregistration of the live target
-/// follows on the next plugin load.
-#[orca_tool(domain = "proxmox", verb = "deploy_target_delete", role = "admin")]
+#[orca_tool(
+    id = "01a26423-00fd-7266-a581-ea74ed0ffd41",
+    domain = "proxmox",
+    verb = "deploy_target_delete",
+    role = "admin",
+    description = "Remove a configured Proxmox deploy target. Deregistration of the live target follows on the next plugin load."
+)]
 async fn deploy_target_delete(
     args: DeployTargetDeleteArgs,
     ctx: &ToolCtx,

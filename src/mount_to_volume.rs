@@ -270,12 +270,9 @@ pub struct GuestMountToVolumeArgs {
     pub execute: bool,
 }
 
-/// [MUTATES STATE] Replace a host-path bind `mpN` with a new PVE volume of
-/// `sizeGib` on `storage` at the same target, with `backup` on or off, and
-/// verify the slot. The old host path stays on the host. The data copy waits
-/// on orca's root host seam, so executing needs `acceptEmptyVolume`. A running
-/// CT is refused: PVE would leave the swap pending until the next start.
 #[orca_tool(
+    id = "01a26423-00fb-7815-8baa-0002e4591bf9",
+    description = "[MUTATES STATE] Replace a host-path bind `mpN` with a new PVE volume of `sizeGib` on `storage` at the same target, with `backup` on or off, and verify the slot. The old host path stays on the host. The data copy waits on orca's root host seam, so executing needs `acceptEmptyVolume`. A running CT is refused: PVE would leave the swap pending until the next start.",
     domain = "proxmox",
     verb = "guest.mount.to_volume",
     execute_gated = true,
