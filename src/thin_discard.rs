@@ -493,12 +493,12 @@ pub struct ThinAuditArgs {
     pub node: Option<String>,
 }
 
-/// Audit every guest disk on LVM-thin storage: discard active / staged /
-/// missing (with the value `proxmox.thin.enable_discard` would write), and thin
-/// allocation vs in-guest usage for running LXC root filesystems. Anything that
-/// could not be read is listed in `errors`; the audit fails outright when no
-/// endpoint could be read at all.
-#[orca_tool(domain = "proxmox", verb = "thin.audit")]
+#[orca_tool(
+    id = "01a26423-00fb-727a-b9c1-e014532563eb",
+    domain = "proxmox",
+    verb = "thin.audit",
+    description = "Audit every guest disk on LVM-thin storage: discard active / staged / missing (with the value `proxmox.thin.enable_discard` would write), and thin allocation vs in-guest usage for running LXC root filesystems. Anything that could not be read is listed in `errors`; the audit fails outright when no endpoint could be read at all."
+)]
 async fn proxmox_thin_audit(args: ThinAuditArgs, _ctx: &ToolCtx) -> Result<ThinAuditReport> {
     let node = args.node.clone();
     if let Some(name) = &args.endpoint {
@@ -565,12 +565,9 @@ pub struct ThinEnableDiscardArgs {
     pub volumes: Vec<String>,
 }
 
-/// [MUTATES STATE] Enable discard on a guest's LVM-thin disks
-/// (`mountoptions=discard` for an LXC, `discard=on` for a VM disk) so deletes
-/// inside the guest return blocks to the pool. On a running guest PVE stages
-/// the change until its next start. Run `proxmox.thin.audit` for the exact
-/// values this writes.
 #[orca_tool(
+    id = "01a26423-00fc-7145-8377-3e11dd5b0531",
+    description = "[MUTATES STATE] Enable discard on a guest's LVM-thin disks (`mountoptions=discard` for an LXC, `discard=on` for a VM disk) so deletes inside the guest return blocks to the pool. On a running guest PVE stages the change until its next start. Run `proxmox.thin.audit` for the exact values this writes.",
     domain = "proxmox",
     verb = "thin.enable_discard",
     role = "admin",

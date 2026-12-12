@@ -534,13 +534,9 @@ pub fn plan(endpoint: &str, source_vmid: u64, target_vmid: u64) -> Result<GuestM
     })
 }
 
-/// Plan moving a guest's identity and config onto a replacement guest:
-/// hostname, each `netN` MAC and IP, tags, the orca system id, the config
-/// keys and mounts that carry over, the vzdump jobs and firewall rules to
-/// follow it, and every conflict. Gateway guests (OPNsense, pfSense) are
-/// refused. Reads only; nothing changes. Admin only: the plan carries MACs,
-/// IPs and host paths.
 #[orca_tool(
+    id = "01a26423-0100-7024-a1a0-db55c67a7685",
+    description = "Plan moving a guest's identity and config onto a replacement guest: hostname, each `netN` MAC and IP, tags, the orca system id, the config keys and mounts that carry over, the vzdump jobs and firewall rules to follow it, and every conflict. Gateway guests (OPNsense, pfSense) are refused. Reads only; nothing changes. Admin only: the plan carries MACs, IPs and host paths.",
     domain = "proxmox",
     verb = "guest.migration.plan",
     execute_gated = false,

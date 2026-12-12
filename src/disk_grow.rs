@@ -290,14 +290,13 @@ pub struct GuestDiskGrowArgs {
     pub force: bool,
 }
 
-/// [MUTATES STATE] Grow a guest disk by `grow_gib` GiB. On an LVM-thin pool
-/// the grow is refused when the pool's data could pass the usage threshold,
-/// and, unless `force` is set, when its provisioned total would pass its size
-/// less the safety margin. A VM's in-guest partition/filesystem is not grown.
-/// Grows are serialized per pool within this plugin process only, so the guard
-/// is best-effort against concurrent grows from elsewhere; the pool is re-read
-/// after the resize and `warning` is set if it ended up past a limit.
-#[orca_tool(domain = "proxmox", verb = "guest.disk.grow", role = "admin")]
+#[orca_tool(
+    id = "01a26423-0103-76dc-8598-c1f5bdd590e5",
+    domain = "proxmox",
+    verb = "guest.disk.grow",
+    role = "admin",
+    description = "[MUTATES STATE] Grow a guest disk by `grow_gib` GiB. On an LVM-thin pool the grow is refused when the pool's data could pass the usage threshold, and, unless `force` is set, when its provisioned total would pass its size less the safety margin. A VM's in-guest partition/filesystem is not grown. Grows are serialized per pool within this plugin process only, so the guard is best-effort against concurrent grows from elsewhere; the pool is re-read after the resize and `warning` is set if it ended up past a limit."
+)]
 async fn proxmox_guest_disk_grow(
     args: GuestDiskGrowArgs,
     ctx: &ToolCtx,

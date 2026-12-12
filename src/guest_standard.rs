@@ -1155,10 +1155,9 @@ pub struct StandardAudit {
     pub drift: Vec<String>,
 }
 
-/// Probe one container's guest standard: OS, root console autologin, the orca
-/// `update` gate, and community-scripts' updater. Unsupported: needs in-guest
-/// orca member.
 #[orca_tool(
+    id = "01a26423-00fb-7c11-ae87-c6d3bf119ff6",
+    description = "Probe one container's guest standard: OS, root console autologin, the orca `update` gate, and community-scripts' updater. Unsupported: needs in-guest orca member.",
     domain = "proxmox",
     verb = "guest.standard.audit",
     execute_gated = false,
@@ -1231,10 +1230,9 @@ pub async fn apply(
     }))
 }
 
-/// [MUTATES STATE] Install the guest standard in an LXC: root console
-/// autologin (Debian getty drop-in / Alpine inittab wrapper) and the `update`
-/// gate. Unsupported: needs in-guest orca member.
 #[orca_tool(
+    id = "01a26423-00fb-7565-85d4-b5ab5b2e4bde",
+    description = "[MUTATES STATE] Install the guest standard in an LXC: root console autologin (Debian getty drop-in / Alpine inittab wrapper) and the `update` gate. Unsupported: needs in-guest orca member.",
     domain = "proxmox",
     verb = "guest.standard.apply",
     role = "admin",
@@ -1270,10 +1268,9 @@ pub struct GuestUpdateArgs {
     pub execute: bool,
 }
 
-/// [MUTATES STATE] Back an LXC up through the PVE API (vzdump, waited on),
-/// record the backup in the container so its `update` gate opens for an hour,
-/// then run the updater through `guest.exec` on the CT's node.
 #[orca_tool(
+    id = "01a26423-00fb-7fa0-a2c7-8afe45331449",
+    description = "[MUTATES STATE] Back an LXC up through the PVE API (vzdump, waited on), record the backup in the container so its `update` gate opens for an hour, then run the updater through `guest.exec` on the CT's node.",
     domain = "proxmox",
     verb = "guest.update",
     role = "admin",

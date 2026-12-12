@@ -537,13 +537,9 @@ pub fn guest_config_raw(
     })
 }
 
-/// A VM or LXC's config as its typed model, by vmid; the node is resolved from
-/// cluster resources. Admins see host paths, device paths, raw `lxc.*` lines,
-/// descriptions, hook scripts, QEMU `args`/`cicustom`/`smbios1` and MACs;
-/// everyone else sees each host path's class only. Credentials are always
-/// redacted. An LXC also gets its isolation (idmap, device rules and
-/// passthrough, AppArmor, seccomp, caps, features) and every mount.
 #[orca_tool(
+    id = "01a26423-00ff-75ef-b27f-f0c7b7bb80b9",
+    description = "A VM or LXC's config as its typed model, by vmid; the node is resolved from cluster resources. Admins see host paths, device paths, raw `lxc.*` lines, descriptions, hook scripts, QEMU `args`/`cicustom`/`smbios1` and MACs; everyone else sees each host path's class only. Credentials are always redacted. An LXC also gets its isolation (idmap, device rules and passthrough, AppArmor, seccomp, caps, features) and every mount.",
     domain = "proxmox",
     verb = "guest.config",
     execute_gated = false,
@@ -560,9 +556,9 @@ async fn proxmox_guest_config(args: GuestConfigArgs, ctx: &ToolCtx) -> Result<Gu
     guest_detail(&args.endpoint, args.vmid, full)
 }
 
-/// Read a VM or LXC's PVE config as PVE returns it, for debugging. Admin only,
-/// and not callable through `tool.call`.
 #[orca_tool(
+    id = "01a26423-00ff-7c85-ab67-59907e454ef7",
+    description = "Read a VM or LXC's PVE config as PVE returns it, for debugging. Admin only, and not callable through `tool.call`.",
     domain = "proxmox",
     verb = "guest.config_raw",
     execute_gated = false,

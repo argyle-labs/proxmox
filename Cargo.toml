@@ -49,7 +49,7 @@ path = "src/main.rs"
 # (orca_tool anchors) + `db` (thin endpoint_resource CRUD over db_op) +
 # `containers` (the domain proxmox registers) + `delegated-http` are all it
 # needs. `secrets`/`serve`/`storage` are always-on. See [[plugins-stay-thin]].
-plugin-toolkit = { version = ">=0.2.6-rc.2", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "containers", "delegated-http"] }
+plugin-toolkit = { version = ">=0.2.8", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "containers", "delegated-http"] }
 
 # Light, genuinely-external deps the plugin source names at the crate root. None
 # drags a transitive heavyweight.
@@ -85,10 +85,10 @@ anyhow    = "1"
 # PVE's own inittab getty regex, run in the guest-standard tests.
 regex     = "1"
 # Tests decode replies through the embedded api surface.
-plugin-toolkit = { version = ">=0.2.6-rc.2", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["openapi"] }
+plugin-toolkit = { version = ">=0.2.8", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["openapi"] }
 
 [build-dependencies]
-plugin-toolkit-build = { version = ">=0.2.6-rc.2", registry = "gitea", package = "orca-plugin-toolkit-build" }
+plugin-toolkit-build = { version = ">=0.2.8", registry = "gitea", package = "orca-plugin-toolkit-build" }
 
 [profile.release]
 opt-level = "z"

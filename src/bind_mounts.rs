@@ -685,10 +685,9 @@ pub struct LxcDataPlanArgs {
     pub ctid: Option<u64>,
 }
 
-/// Per container on this node: its mounts, the app's data paths, where each
-/// lives (rootfs / volume / bind) and how it is backed up (vzdump / lxc-bind
-/// host capture / uncovered). Read-only; empty off a PVE node.
 #[orca_tool(
+    id = "01a26423-00fc-7d71-b28d-df7bdbb42bd4",
+    description = "Per container on this node: its mounts, the app's data paths, where each lives (rootfs / volume / bind) and how it is backed up (vzdump / lxc-bind host capture / uncovered). Read-only; empty off a PVE node.",
     domain = "proxmox",
     verb = "lxc_data.plan",
     execute_gated = false,

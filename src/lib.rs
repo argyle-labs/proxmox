@@ -459,12 +459,12 @@ mod tests {
     fn reqwest_client_attaches_pve_auth_header() {
         let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let cap = captured.clone();
-        let reply = serde_json::json!({
-            "status": 200,
-            "headers": [],
-            "body": Vec::<u8>::from(b"ok".as_slice()),
+        let reply = serde_json::to_string(&plugin_toolkit::abi::HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"ok".to_vec(),
         })
-        .to_string();
+        .unwrap();
 
         plugin_toolkit::capsink::with_cap_sink(
             Box::new(move |c: &str, json: &str| {

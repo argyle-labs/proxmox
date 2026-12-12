@@ -567,10 +567,9 @@ pub struct GuestLabelAudit {
     pub failures: Vec<EndpointFailure>,
 }
 
-/// List every VM and LXC missing tags or a description, or with a default or
-/// unclear name, with its current tags, name, whether it has a description
-/// and an orca block, orca unit id and the tags `proxmox.guest.label.apply` would add.
 #[orca_tool(
+    id = "01a26423-00fc-733f-aae2-a7132f2e40aa",
+    description = "List every VM and LXC missing tags or a description, or with a default or unclear name, with its current tags, name, whether it has a description and an orca block, orca unit id and the tags `proxmox.guest.label.apply` would add.",
     domain = "proxmox",
     verb = "guest.label.audit",
     execute_gated = false,
@@ -768,10 +767,9 @@ fn apply_endpoint(args: &GuestLabelApplyArgs, dry_run: bool) -> Result<Vec<Guest
     Ok(out)
 }
 
-/// [MUTATES STATE] Set tags and the orca-managed description block on one or
-/// more guests via the PVE config PUT. Existing tags and operator-written
-/// description text are kept; only the orca block is added or replaced.
 #[orca_tool(
+    id = "01a26423-00fc-7e2e-b3bb-e47005ceb26b",
+    description = "[MUTATES STATE] Set tags and the orca-managed description block on one or more guests via the PVE config PUT. Existing tags and operator-written description text are kept; only the orca block is added or replaced.",
     domain = "proxmox",
     verb = "guest.label.apply",
     role = "admin",
