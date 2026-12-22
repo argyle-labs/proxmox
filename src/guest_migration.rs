@@ -826,15 +826,16 @@ mod tests {
 
     #[test]
     fn the_plan_tool_is_admin_and_not_execute_gated() {
-        let manifest: Vec<Value> = plugin_toolkit::serde_json::from_str(
+        use plugin_toolkit::abi::{ToolDef, ToolFlag, ToolRole};
+        let manifest: Vec<ToolDef> = plugin_toolkit::serde_json::from_str(
             &plugin_toolkit::tool_registry::registered_manifest_json(),
         )
         .unwrap();
         let t = manifest
             .iter()
-            .find(|t| t["name"] == "proxmox.guest.migration.plan")
+            .find(|t| t.name == "proxmox.guest.migration.plan")
             .expect("registered");
-        assert_eq!(t["role"], "admin");
-        assert_eq!(t["tool_callable"], false);
+        assert_eq!(t.role, ToolRole::Admin);
+        assert!(!t.has(ToolFlag::ToolCallable));
     }
 }
