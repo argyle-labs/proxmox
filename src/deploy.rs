@@ -23,7 +23,9 @@
 //! are not an LXC/VM concept here, so a spec that sets them is a mismatch to
 //! surface, not swallow.
 
-use plugin_toolkit::abi::{BackendDef, ColumnDef, DbOp, DbRow, DbValue, TableDef};
+use plugin_toolkit::abi::{
+    BackendDef, ColumnConstraints, ColumnDef, DbOp, DbRow, DbValue, TableDef,
+};
 use plugin_toolkit::backend_def::{deploy_backend_def, schemas_json as build_schemas_json};
 use plugin_toolkit::deploy_target::{
     AdoptRequest, DeployCapability, DeployError, DeployOutcome, DeployTarget, ProvisioningConfig,
@@ -83,16 +85,20 @@ fn table_def() -> TableDef {
     let text_nn = |name: &str, default: &str| ColumnDef {
         name: name.to_string(),
         sql_type: "TEXT".to_string(),
-        not_null: true,
-        primary_key: false,
+        constraints: ColumnConstraints {
+            not_null: true,
+            primary_key: false,
+        },
         default: Some(format!("'{default}'")),
         secret: false,
     };
     let int_nn = |name: &str, default: &str| ColumnDef {
         name: name.to_string(),
         sql_type: "INTEGER".to_string(),
-        not_null: true,
-        primary_key: false,
+        constraints: ColumnConstraints {
+            not_null: true,
+            primary_key: false,
+        },
         default: Some(default.to_string()),
         secret: false,
     };
@@ -102,8 +108,10 @@ fn table_def() -> TableDef {
             ColumnDef {
                 name: "id".to_string(),
                 sql_type: "TEXT".to_string(),
-                not_null: true,
-                primary_key: true,
+                constraints: ColumnConstraints {
+                    not_null: true,
+                    primary_key: true,
+                },
                 default: None,
                 secret: false,
             },

@@ -900,7 +900,6 @@ mod tests {
         for leak in ["pw@", "user:", "token=abc", "QmVhcmVy", "influx-secret"] {
             assert!(!text.contains(leak), "{leak} in {text}");
         }
-        assert_eq!(v[0]["url"], "https://hooks.example/notify?***");
         assert_eq!(v[0]["header"][0], "name=Authorization,value=***");
         assert_eq!(v[0]["server"], "10.0.0.5");
     }

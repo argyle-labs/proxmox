@@ -854,33 +854,35 @@ mod tests {
 
     #[test]
     fn only_the_typed_tool_is_tool_callable() {
-        let manifest: Vec<Value> =
-            plugin_toolkit::serde_json::from_str(&plugin_toolkit::dispatch::tool_manifest_json())
-                .unwrap();
+        use plugin_toolkit::abi::{ToolDef, ToolFlag, ToolRole};
+        let manifest: Vec<ToolDef> = plugin_toolkit::serde_json::from_str(
+            &plugin_toolkit::tool_registry::registered_manifest_json(),
+        )
+        .unwrap();
         let find = |name: &str| {
             manifest
                 .iter()
-                .find(|t| t["name"] == name)
+                .find(|t| t.name == name)
                 .unwrap_or_else(|| panic!("{name} not registered"))
         };
-        assert_eq!(find("proxmox.guest.config")["tool_callable"], true);
-        assert_eq!(find("proxmox.guest.config")["role"], "read");
-        assert_eq!(find("proxmox.guest.config_raw")["tool_callable"], false);
-        assert_eq!(find("proxmox.guest.config_raw")["role"], "admin");
+        assert!(find("proxmox.guest.config").has(ToolFlag::ToolCallable));
+        assert_eq!(find("proxmox.guest.config").role, ToolRole::Read);
+        assert!(!find("proxmox.guest.config_raw").has(ToolFlag::ToolCallable));
+        assert_eq!(find("proxmox.guest.config_raw").role, ToolRole::Admin);
         for verb in [
             "proxmox.guest.mounts",
             "proxmox.guest.unprivileged",
             "proxmox.guest.mount.to_volume",
         ] {
-            assert_eq!(find(verb)["role"], "admin", "{verb}");
+            assert_eq!(find(verb).role, ToolRole::Admin, "{verb}");
         }
         let allowlist = ["proxmox.guest.config", "proxmox.guest.label.audit"];
         for t in &manifest {
-            let name = t["name"].as_str().unwrap();
-            if !allowlist.contains(&name) {
-                assert_eq!(
-                    t["tool_callable"], false,
-                    "{name} must not be tool_callable"
+            if !allowlist.contains(&t.name.as_str()) {
+                assert!(
+                    !t.has(ToolFlag::ToolCallable),
+                    "{} must not be tool_callable",
+                    t.name
                 );
             }
         }

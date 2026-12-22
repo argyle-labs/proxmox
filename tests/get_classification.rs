@@ -144,7 +144,7 @@ fn every_op_is_a_proxmox_tool_with_a_unique_name() {
 
 #[test]
 fn no_hand_written_tool_shadows_a_surface_op() {
-    let manifest = plugin_toolkit::dispatch::tool_manifest_json();
+    let manifest = plugin_toolkit::tool_registry::registered_manifest_json();
     let tools: Vec<Value> = serde_json::from_str(&manifest).expect("manifest");
     let names: BTreeSet<String> = ops()
         .iter()

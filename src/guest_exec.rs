@@ -28,7 +28,7 @@
 
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::guest_exec::{
-    ExecOutput, ExecRequest, GuestExec, GuestRef, WriteFileRequest,
+    ExecOutput, ExecRequest, GuestExec, GuestRef, OutputTruncation, WriteFileRequest,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -144,8 +144,10 @@ async fn exec(guest: GuestRef, req: ExecRequest) -> Result<ExecOutput> {
                 stdout,
                 stderr,
                 timed_out: false,
-                stdout_truncated: status.out_truncated.unwrap_or(false) || out_cap_trunc,
-                stderr_truncated: status.err_truncated.unwrap_or(false) || err_cap_trunc,
+                truncated: OutputTruncation {
+                    stdout: status.out_truncated.unwrap_or(false) || out_cap_trunc,
+                    stderr: status.err_truncated.unwrap_or(false) || err_cap_trunc,
+                },
             });
         }
 
@@ -162,8 +164,10 @@ async fn exec(guest: GuestRef, req: ExecRequest) -> Result<ExecOutput> {
                 stdout,
                 stderr,
                 timed_out: true,
-                stdout_truncated: status.out_truncated.unwrap_or(false) || out_cap_trunc,
-                stderr_truncated: status.err_truncated.unwrap_or(false) || err_cap_trunc,
+                truncated: OutputTruncation {
+                    stdout: status.out_truncated.unwrap_or(false) || out_cap_trunc,
+                    stderr: status.err_truncated.unwrap_or(false) || err_cap_trunc,
+                },
             });
         }
 
