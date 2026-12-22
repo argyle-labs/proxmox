@@ -10,7 +10,7 @@ use plugin_toolkit::serde_json::{self, Value};
 use proxmox as _;
 
 fn proxmox_tools() -> Vec<Value> {
-    let manifest = plugin_toolkit::dispatch::tool_manifest_json();
+    let manifest = plugin_toolkit::tool_registry::registered_manifest_json();
     let all: Vec<Value> = serde_json::from_str(&manifest).expect("manifest is valid JSON array");
     all.into_iter()
         .filter(|t| {
@@ -165,7 +165,10 @@ fn hand_written_reads_are_not_execute_gated() {
     ] {
         assert!(!is_execute_gated(name), "{name} is execute-gated");
         assert_eq!(
-            plugin_toolkit::dispatch::required_role(name),
+            plugin_toolkit::tool_registry::registered_tools()
+                .iter()
+                .find(|t| t.name() == name)
+                .map(|t| t.required_role()),
             Some("read"),
             "{name}"
         );
@@ -176,7 +179,10 @@ fn hand_written_reads_are_not_execute_gated() {
 fn host_logs_is_an_ungated_admin_read() {
     assert!(!is_execute_gated("proxmox.host_logs"));
     assert_eq!(
-        plugin_toolkit::dispatch::required_role("proxmox.host_logs"),
+        plugin_toolkit::tool_registry::registered_tools()
+            .iter()
+            .find(|t| t.name() == "proxmox.host_logs")
+            .map(|t| t.required_role()),
         Some("admin")
     );
 }
@@ -216,11 +222,13 @@ fn enable_discard_dispatch_with_dry_run_returns_a_plan() {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(plugin_toolkit::dispatch::dispatch(
-                    "proxmox.thin.enable_discard",
-                    args,
-                    &test_ctx(),
-                ))
+                .block_on(
+                    plugin_toolkit::tool_registry::registered_tools()
+                        .iter()
+                        .find(|t| t.name() == "proxmox.thin.enable_discard")
+                        .unwrap()
+                        .run_json(args, &test_ctx()),
+                )
         },
     )
     .expect("a dry run is not an error");
@@ -253,13 +261,19 @@ fn self_gated_verbs_take_their_own_execute_and_need_admin() {
             "{name} takes execute"
         );
         assert_eq!(
-            plugin_toolkit::dispatch::required_role(name),
+            plugin_toolkit::tool_registry::registered_tools()
+                .iter()
+                .find(|t| t.name() == *name)
+                .map(|t| t.required_role()),
             Some("admin"),
             "{name}"
         );
     }
     assert_eq!(
-        plugin_toolkit::dispatch::required_role("proxmox.backup_job.list"),
+        plugin_toolkit::tool_registry::registered_tools()
+            .iter()
+            .find(|t| t.name() == "proxmox.backup_job.list")
+            .map(|t| t.required_role()),
         Some("read")
     );
     assert!(!is_execute_gated("proxmox.backup_job.list"));
@@ -296,7 +310,13 @@ fn self_gated_execute_without_a_caller_is_refused_before_anything_runs() {
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(plugin_toolkit::dispatch::dispatch(name, args, &test_ctx()))
+                    .block_on(
+                        plugin_toolkit::tool_registry::registered_tools()
+                            .iter()
+                            .find(|t| t.name() == name)
+                            .unwrap()
+                            .run_json(args, &test_ctx()),
+                    )
             },
         )
         .unwrap_err()
@@ -434,7 +454,13 @@ fn in_guest_verbs_are_unsupported_before_any_capability() {
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(plugin_toolkit::dispatch::dispatch(name, args, &ctx))
+                    .block_on(
+                        plugin_toolkit::tool_registry::registered_tools()
+                            .iter()
+                            .find(|t| t.name() == name)
+                            .unwrap()
+                            .run_json(args, &ctx),
+                    )
             },
         )
         .unwrap_err();
@@ -455,21 +481,22 @@ fn guest_update_is_execute_gated_and_plans_without_touching_the_guest() {
         can_mutate: true,
     };
     let ctx = test_ctx().with_auth(admin);
-    let plan = plugin_toolkit::capsink::with_cap_sink(
-        Box::new(|cap: &str, raw: &str| panic!("plan reached capability {cap}: {raw}")),
-        || {
-            tokio::runtime::Builder::new_current_thread()
+    let plan =
+        plugin_toolkit::capsink::with_cap_sink(
+            Box::new(|cap: &str, raw: &str| panic!("plan reached capability {cap}: {raw}")),
+            || {
+                tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(plugin_toolkit::dispatch::dispatch(
-                    "proxmox.guest.update",
-                    serde_json::json!({"endpoint": "pve", "ctid": 116, "updater": "apk"}),
-                    &ctx,
-                ))
-        },
-    )
-    .unwrap();
+                .block_on(plugin_toolkit::tool_registry::registered_tools()
+.iter()
+.find(|t| t.name() == "proxmox.guest.update")
+.unwrap()
+.run_json(serde_json::json!({"endpoint": "pve", "ctid": 116, "updater": "apk"}), &ctx))
+            },
+        )
+        .unwrap();
     let text = plan.to_string();
     assert!(text.contains("lxc/116"), "{text}");
     assert!(text.contains("orca-update-backup.json"), "{text}");

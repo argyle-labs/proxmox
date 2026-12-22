@@ -268,7 +268,10 @@ validated_str!(
     |s| {
         let ok = (1..=64).contains(&s.len())
             && s.split('/').all(|p| {
-                !p.is_empty() && all_bytes(p, |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+                !p.is_empty()
+                    && all_bytes(p, |b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-')
+                    })
             });
         if !ok {
             return Err("timezone must be `host` or an IANA zone name");
@@ -329,7 +332,8 @@ validated_str!(
     /// SHA-1 or SHA-256 hex digest of the config.
     Digest,
     |s| {
-        if !matches!(s.len(), 40 | 64) || !all_bytes(s, |b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        if !matches!(s.len(), 40 | 64) || !all_bytes(s, |b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err("digest must be 40 or 64 lowercase hex characters");
         }
         Ok(())
@@ -343,7 +347,11 @@ validated_str!(
         let b = s.as_bytes();
         let ok = b.len() == 17
             && b.iter().enumerate().all(|(i, c)| {
-                if i % 3 == 2 { *c == b':' } else { c.is_ascii_hexdigit() }
+                if i % 3 == 2 {
+                    *c == b':'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
             });
         if !ok {
             return Err("MAC must be six colon-separated hex octets");
@@ -358,7 +366,9 @@ validated_str!(
     |s| {
         let ok = (1..=64).contains(&s.len())
             && s.as_bytes()[0].is_ascii_alphabetic()
-            && all_bytes(s, |b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            && all_bytes(s, |b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+            });
         if !ok {
             return Err("storage id must match [A-Za-z][A-Za-z0-9._-]{0,63}");
         }
@@ -372,7 +382,9 @@ validated_str!(
     |s| {
         let ok = (1..=15).contains(&s.len())
             && s.as_bytes()[0].is_ascii_alphabetic()
-            && all_bytes(s, |b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            && all_bytes(s, |b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+            });
         if !ok {
             return Err("interface name must match [A-Za-z][A-Za-z0-9._-]{0,14}");
         }
@@ -387,9 +399,13 @@ validated_str!(
         let ok = s.starts_with('/')
             && s.len() <= 4096
             && all_bytes(s, |b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'+' | b'@' | b':' | b'-')
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'/' | b'.' | b'_' | b'+' | b'@' | b':' | b'-')
             })
-            && (s == "/" || s[1..].split('/').all(|c| !c.is_empty() && c != "." && c != ".."));
+            && (s == "/"
+                || s[1..]
+                    .split('/')
+                    .all(|c| !c.is_empty() && c != "." && c != ".."));
         if !ok {
             return Err("path must be absolute, without '.', '..', or special characters");
         }
@@ -447,7 +463,11 @@ validated_str!(
     Size,
     |s| {
         let digits = s.strip_suffix(['K', 'M', 'G', 'T']).unwrap_or(s);
-        if !(is_decimal(digits) || (!digits.is_empty() && digits.len() <= 20 && all_bytes(digits, |b| b.is_ascii_digit()))) {
+        if !(is_decimal(digits)
+            || (!digits.is_empty()
+                && digits.len() <= 20
+                && all_bytes(digits, |b| b.is_ascii_digit())))
+        {
             return Err("size must be a number with an optional K/M/G/T suffix");
         }
         Ok(())
@@ -1418,7 +1438,12 @@ validated_str!(
     |s| {
         let ok = s.len() <= 128
             && s.strip_prefix("lxc.").is_some_and(|r| {
-                !r.is_empty() && all_bytes(r, |b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+                !r.is_empty()
+                    && all_bytes(r, |b| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'.' | b'_' | b'-')
+                    })
             });
         if !ok {
             return Err("raw lxc key must match lxc.[a-z0-9._-]+");

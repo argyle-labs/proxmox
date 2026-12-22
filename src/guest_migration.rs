@@ -826,9 +826,10 @@ mod tests {
 
     #[test]
     fn the_plan_tool_is_admin_and_not_execute_gated() {
-        let manifest: Vec<Value> =
-            plugin_toolkit::serde_json::from_str(&plugin_toolkit::dispatch::tool_manifest_json())
-                .unwrap();
+        let manifest: Vec<Value> = plugin_toolkit::serde_json::from_str(
+            &plugin_toolkit::tool_registry::registered_manifest_json(),
+        )
+        .unwrap();
         let t = manifest
             .iter()
             .find(|t| t["name"] == "proxmox.guest.migration.plan")

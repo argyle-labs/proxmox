@@ -854,9 +854,10 @@ mod tests {
 
     #[test]
     fn only_the_typed_tool_is_tool_callable() {
-        let manifest: Vec<Value> =
-            plugin_toolkit::serde_json::from_str(&plugin_toolkit::dispatch::tool_manifest_json())
-                .unwrap();
+        let manifest: Vec<Value> = plugin_toolkit::serde_json::from_str(
+            &plugin_toolkit::tool_registry::registered_manifest_json(),
+        )
+        .unwrap();
         let find = |name: &str| {
             manifest
                 .iter()

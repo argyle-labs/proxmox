@@ -108,5 +108,5 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
         plugin = plugin.backend(def, Box::new(proxmox::deploy::dispatch));
     }
 
-    plugin.serve()
+    plugin.serve(&plugin_toolkit::tool_registry::INVENTORY_DISPATCHER)
 }
