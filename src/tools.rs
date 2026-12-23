@@ -1002,7 +1002,7 @@ mod token_secret_tests {
             ..Default::default()
         };
         let ctx = plugin_toolkit::contract::ToolCtx::new(std::sync::Arc::new(
-            plugin_toolkit::contract::config::Config::load().unwrap(),
+            plugin_toolkit::contract::config::Config::sandboxed(),
         ));
         let e = tokio::runtime::Runtime::new()
             .unwrap()

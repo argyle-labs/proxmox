@@ -188,21 +188,9 @@ fn host_logs_is_an_ungated_admin_read() {
 }
 
 fn test_ctx() -> plugin_toolkit::contract::ToolCtx {
-    use plugin_toolkit::contract::config::{Config, Model, Ports};
+    use plugin_toolkit::contract::config::Config;
     let dir = std::env::temp_dir().join(format!("proxmox-surface-{}", std::process::id()));
-    plugin_toolkit::contract::ToolCtx::new(std::sync::Arc::new(Config {
-        anthropic_api_key: None,
-        lmstudio_url: String::new(),
-        ollama_url: String::new(),
-        default_model: Model::LMStudio {
-            id: String::new(),
-            url: String::new(),
-        },
-        app_dir: dir.clone(),
-        memory_root: dir.clone(),
-        db_path: dir.join("test.db"),
-        ports: Ports::default(),
-    }))
+    plugin_toolkit::contract::ToolCtx::new(std::sync::Arc::new(Config::under(&dir)))
 }
 
 /// With `dryRun` the gate answers with a plan before the verb body runs, so no
