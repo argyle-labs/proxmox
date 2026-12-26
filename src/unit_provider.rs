@@ -788,7 +788,7 @@ impl ProxmoxUnitProvider {
 
     async fn do_update(&self, args: UpdateArgs) -> Result<VerbOutcome> {
         if !Self::is_pre_mutation_guard_backup(&args) {
-            crate::execute::require_admin(
+            plugin_toolkit::authz::require_caller_admin(
                 &format!("unit.update action={}", args.action),
                 args.caller.as_ref(),
             )?;
@@ -925,7 +925,7 @@ impl ProxmoxUnitProvider {
     /// an admin caller, back up and run the in-container updater. Node-local.
     async fn do_guest_update(&self, args: &UpdateArgs) -> Result<VerbOutcome> {
         const TOOL: &str = "unit.update action=update";
-        crate::execute::require_admin(TOOL, args.caller.as_ref())?;
+        plugin_toolkit::authz::require_caller_admin(TOOL, args.caller.as_ref())?;
         let id = &args.id;
         endpoint_of(id)?;
         if kind_from_str(&id.kind)? != GuestKind::Lxc {
@@ -1198,7 +1198,7 @@ impl ProxmoxUnitProvider {
     /// absent, no-op (unchanged) when it already exists. The payload is the same
     /// [`ProvisionPayload`] `create`/provision consumes.
     async fn do_upsert(&self, args: UpsertArgs) -> Result<VerbOutcome> {
-        crate::execute::require_admin("unit.upsert", args.caller.as_ref())?;
+        plugin_toolkit::authz::require_caller_admin("unit.upsert", args.caller.as_ref())?;
         let raw = args
             .payload
             .ok_or_else(|| anyhow!("upsert requires a payload"))?;
@@ -1229,7 +1229,7 @@ impl ProxmoxUnitProvider {
     }
 
     async fn do_delete(&self, args: DeleteArgs) -> Result<VerbOutcome> {
-        crate::execute::require_admin("unit.delete", args.caller.as_ref())?;
+        plugin_toolkit::authz::require_caller_admin("unit.delete", args.caller.as_ref())?;
         let endpoint = endpoint_of(&args.id)?;
         let kind = kind_from_str(&args.id.kind)?;
         let vmid: u64 = args

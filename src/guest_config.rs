@@ -517,7 +517,7 @@ pub fn guest_config_raw(
     vmid: u64,
     caller: Option<&CallerIdentity>,
 ) -> Result<RawGuestConfig> {
-    crate::execute::require_admin("proxmox.guest.config_raw", caller)?;
+    plugin_toolkit::authz::require_caller_admin("proxmox.guest.config_raw", caller)?;
     let (node, kind, ..) = guests(endpoint, None)?
         .into_iter()
         .find(|(_, _, id, _)| *id == vmid)
@@ -537,6 +537,10 @@ pub fn guest_config_raw(
     })
 }
 
+fn shows_host_detail(ctx: &ToolCtx) -> bool {
+    ctx.relay_caller().is_some_and(|c| c.satisfies("admin"))
+}
+
 #[orca_tool(
     id = "01a26423-00ff-75ef-b27f-f0c7b7bb80b9",
     description = "A VM or LXC's config as its typed model, by vmid; the node is resolved from cluster resources. Admins see host paths, device paths, raw `lxc.*` lines, descriptions, hook scripts, QEMU `args`/`cicustom`/`smbios1` and MACs; everyone else sees each host path's class only. Credentials are always redacted. An LXC also gets its isolation (idmap, device rules and passthrough, AppArmor, seccomp, caps, features) and every mount.",
@@ -551,9 +555,11 @@ pub fn guest_config_raw(
         "proxmox.get_vm_config_nodes_node_lxc_vmid_config"
     ]
 )]
-async fn proxmox_guest_config(args: GuestConfigArgs, ctx: &ToolCtx) -> Result<GuestDetail> {
-    let full = ctx.caller().is_some_and(|c| c.satisfies("admin"));
-    guest_detail(&args.endpoint, args.vmid, full)
+pub(crate) async fn proxmox_guest_config(
+    args: GuestConfigArgs,
+    ctx: &ToolCtx,
+) -> Result<GuestDetail> {
+    guest_detail(&args.endpoint, args.vmid, shows_host_detail(ctx))
 }
 
 #[orca_tool(
@@ -569,8 +575,11 @@ async fn proxmox_guest_config(args: GuestConfigArgs, ctx: &ToolCtx) -> Result<Gu
         "proxmox.get_vm_config_nodes_node_lxc_vmid_config"
     ]
 )]
-async fn proxmox_guest_config_raw(args: GuestConfigArgs, ctx: &ToolCtx) -> Result<RawGuestConfig> {
-    guest_config_raw(&args.endpoint, args.vmid, ctx.caller().as_ref())
+pub(crate) async fn proxmox_guest_config_raw(
+    args: GuestConfigArgs,
+    ctx: &ToolCtx,
+) -> Result<RawGuestConfig> {
+    guest_config_raw(&args.endpoint, args.vmid, ctx.relay_caller().as_ref())
 }
 
 #[cfg(test)]
@@ -808,6 +817,23 @@ mod tests {
             role: role.into(),
             can_mutate: role == "admin",
         }
+    }
+
+    #[test]
+    fn only_a_verified_admin_sees_host_detail() {
+        let ctx = || {
+            ToolCtx::new(std::sync::Arc::new(
+                plugin_toolkit::contract::config::Config::sandboxed(),
+            ))
+        };
+        let mut relayed = ctx().with_auth(caller("admin"));
+        relayed.register_service(plugin_toolkit::contract::mesh_relay::RelayingPeer(
+            "peer".into(),
+        ));
+        assert!(shows_host_detail(&ctx().with_auth(caller("admin"))));
+        assert!(!shows_host_detail(&relayed));
+        assert!(!shows_host_detail(&ctx().with_auth(caller("read"))));
+        assert!(!shows_host_detail(&ctx()));
     }
 
     #[test]

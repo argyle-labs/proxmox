@@ -576,11 +576,11 @@ pub struct ThinEnableDiscardArgs {
         "proxmox.put_update_vm_nodes_node_lxc_vmid_config"
     ]
 )]
-async fn proxmox_thin_enable_discard(
+pub(crate) async fn proxmox_thin_enable_discard(
     args: ThinEnableDiscardArgs,
     ctx: &ToolCtx,
 ) -> Result<ThinDiscardOutcome> {
-    crate::execute::require_admin("proxmox.thin.enable_discard", ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin("proxmox.thin.enable_discard", ctx)?;
     let (vmid, kind) = match (args.vmid, args.ctid) {
         (Some(v), None) => (v, GuestKind::Qemu),
         (None, Some(c)) => (c, GuestKind::Lxc),

@@ -902,12 +902,12 @@ fn bind_check_for(endpoint: &str, node: &str) -> impl Fn(&AbsPath) -> Result<(),
     execute_gated = true,
     role = "admin"
 )]
-async fn proxmox_guest_unprivileged(
+pub(crate) async fn proxmox_guest_unprivileged(
     args: GuestUnprivilegedArgs,
     ctx: &ToolCtx,
 ) -> Result<UnprivilegedResult> {
     const TOOL: &str = "proxmox.guest.unprivileged";
-    crate::execute::require_admin(TOOL, ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin(TOOL, ctx)?;
     for line in &args.idmap {
         check_idmap_line(line)?;
     }
@@ -955,7 +955,7 @@ async fn proxmox_guest_unprivileged(
             outcome: Change::Plan(plan_out),
         });
     }
-    let caller = ctx.caller();
+    let caller = ctx.relay_caller();
     crate::execute::authorize_execute(TOOL, caller.as_ref())?;
     check_accepted(
         &p,

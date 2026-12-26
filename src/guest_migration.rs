@@ -555,11 +555,11 @@ pub fn plan(endpoint: &str, source_vmid: u64, target_vmid: u64) -> Result<GuestM
         "proxmox.get_ipset_index_nodes_node_qemu_vmid_firewall_ipset"
     ]
 )]
-async fn proxmox_guest_migration_plan(
+pub(crate) async fn proxmox_guest_migration_plan(
     args: GuestMigrationPlanArgs,
     ctx: &ToolCtx,
 ) -> Result<GuestMigrationPlan> {
-    crate::execute::require_admin("proxmox.guest.migration.plan", ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin("proxmox.guest.migration.plan", ctx)?;
     plan(&args.endpoint, args.source_vmid, args.target_vmid)
 }
 
