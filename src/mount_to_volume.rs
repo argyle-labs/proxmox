@@ -308,7 +308,7 @@ pub(crate) async fn proxmox_guest_mount_to_volume(
         ];
         let summary = format!("move CT {} {} onto a new volume", args.vmid, p.key);
         return Ok(ToVolumeResult {
-            outcome: Change::Plan(crate::execute::plan(TOOL, &args, summary, changes)?),
+            outcome: Change::from(crate::execute::plan(TOOL, &args, summary, changes)?),
             swap: p,
         });
     }

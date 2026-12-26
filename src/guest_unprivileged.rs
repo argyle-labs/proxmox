@@ -952,7 +952,7 @@ pub(crate) async fn proxmox_guest_unprivileged(
         )?;
         return Ok(UnprivilegedResult {
             conversion: p,
-            outcome: Change::Plan(plan_out),
+            outcome: Change::from(plan_out),
         });
     }
     let caller = ctx.relay_caller();
