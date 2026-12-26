@@ -73,7 +73,6 @@ url         = "2"
 # Root-side guest file pull (guest_file.rs): openat/O_NOFOLLOW walks, fchown, statvfs.
 libc        = "0.2"
 # Streaming sha256 while copying; utils::hash only hashes whole buffers or paths.
-sha2        = "0.10"
 
 [dev-dependencies]
 tokio    = { version = "1", features = ["macros", "rt-multi-thread"] }
