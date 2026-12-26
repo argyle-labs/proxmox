@@ -940,7 +940,7 @@ impl ProxmoxUnitProvider {
             None => Default::default(),
         };
         let out: Change<crate::guest_standard::GuestApplied> = if !p.execute {
-            Change::Plan(crate::guest_standard::plan_update(
+            Change::from(crate::guest_standard::plan_update(
                 TOOL, &p, ctid, &p, None,
             )?)
         } else {

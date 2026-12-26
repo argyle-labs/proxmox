@@ -1214,7 +1214,7 @@ pub async fn apply(
             summary.push_str("; ");
             summary.push_str(&n);
         }
-        return Ok(Change::Plan(execute::plan(
+        return Ok(Change::from(execute::plan(
             TOOL,
             args,
             summary,
@@ -1290,7 +1290,7 @@ async fn proxmox_guest_update(
         execute: args.execute,
     };
     if !args.execute {
-        return Ok(Change::Plan(plan_update(
+        return Ok(Change::from(plan_update(
             TOOL, &args, args.ctid, &payload, None,
         )?));
     }

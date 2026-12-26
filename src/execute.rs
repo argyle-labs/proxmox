@@ -15,8 +15,14 @@ use plugin_toolkit::prelude::*;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Change<T> {
-    Plan(ExecutionPlan),
+    Plan(Box<ExecutionPlan>),
     Applied(T),
+}
+
+impl<T> From<ExecutionPlan> for Change<T> {
+    fn from(plan: ExecutionPlan) -> Self {
+        Self::Plan(Box::new(plan))
+    }
 }
 
 /// Fail closed: applying changes needs an identified admin caller. A call with

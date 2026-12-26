@@ -604,7 +604,7 @@ pub async fn upsert(
             "{verb} vzdump job '{}' on endpoint '{}'",
             spec.id, args.endpoint
         );
-        return Ok(Change::Plan(execute::plan(
+        return Ok(Change::from(execute::plan(
             TOOL,
             args,
             summary,
@@ -708,7 +708,7 @@ pub async fn delete(
         if job.enabled { "enabled" } else { "disabled" }
     );
     if !args.execute {
-        return Ok(Change::Plan(execute::plan(
+        return Ok(Change::from(execute::plan(
             TOOL,
             args,
             format!(
@@ -840,7 +840,7 @@ pub async fn pxarexclude(
         } else {
             Vec::new()
         };
-        return Ok(Change::Plan(execute::plan(
+        return Ok(Change::from(execute::plan(
             TOOL,
             args,
             format!("set {PXAREXCLUDE} in CT {}", ct.vmid),
