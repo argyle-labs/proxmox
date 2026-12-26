@@ -50,7 +50,7 @@ path = "src/main.rs"
 # (orca_tool anchors) + `db` (thin endpoint_resource CRUD over db_op) +
 # `containers` (the domain proxmox registers) + `delegated-http` are all it
 # needs. `secrets`/`serve`/`storage` are always-on. See [[plugins-stay-thin]].
-plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", version = "0.2.1-rc.21", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "containers", "delegated-http"] }
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "containers", "delegated-http"] }
 
 # Light, genuinely-external deps the plugin source names at the crate root. None
 # drags a transitive heavyweight.
@@ -85,10 +85,10 @@ anyhow    = "1"
 # PVE's own inittab getty regex, run in the guest-standard tests.
 regex     = "1"
 # Tests decode replies through the embedded api surface.
-plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", version = "0.2.1-rc.21", package = "orca-plugin-toolkit", default-features = false, features = ["openapi"] }
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["openapi"] }
 
 [build-dependencies]
-plugin-toolkit-build = { git = "https://github.com/argyle-labs/orca", branch = "main", version = "0.2.1-rc.21", package = "orca-plugin-toolkit-build" }
+plugin-toolkit-build = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit-build" }
 
 [profile.release]
 opt-level = "z"
