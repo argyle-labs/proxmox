@@ -552,8 +552,11 @@ pub struct ProxmoxActionArgs {
         "proxmox.post_vm_reboot_nodes_node_lxc_vmid_status_reboot"
     ]
 )]
-async fn proxmox_action(args: ProxmoxActionArgs, ctx: &ToolCtx) -> Result<ProxmoxActionResult> {
-    crate::execute::require_admin("proxmox.action", ctx.caller().as_ref())?;
+pub(crate) async fn proxmox_action(
+    args: ProxmoxActionArgs,
+    ctx: &ToolCtx,
+) -> Result<ProxmoxActionResult> {
+    plugin_toolkit::authz::require_admin("proxmox.action", ctx)?;
     if args.vmid.is_some() && args.ctid.is_some() {
         bail!("set either `vmid` or `ctid`, not both");
     }

@@ -782,11 +782,11 @@ fn apply_endpoint(args: &GuestLabelApplyArgs, dry_run: bool) -> Result<Vec<Guest
         "proxmox.put_update_vm_nodes_node_lxc_vmid_config"
     ]
 )]
-async fn proxmox_guest_label_apply(
+pub(crate) async fn proxmox_guest_label_apply(
     args: GuestLabelApplyArgs,
     ctx: &ToolCtx,
 ) -> Result<Vec<GuestLabelChange>> {
-    crate::execute::require_admin("proxmox.guest.label.apply", ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin("proxmox.guest.label.apply", ctx)?;
     apply_endpoint(&args, ctx.dry_run())
 }
 

@@ -604,7 +604,7 @@ pub async fn upsert(
             "{verb} vzdump job '{}' on endpoint '{}'",
             spec.id, args.endpoint
         );
-        return Ok(Change::Plan(execute::plan(
+        return Ok(Change::from(execute::plan(
             TOOL,
             args,
             summary,
@@ -664,12 +664,12 @@ pub async fn upsert(
         "proxmox.put_update_job_cluster_backup_id"
     ]
 )]
-async fn proxmox_backup_job_upsert(
+pub(crate) async fn proxmox_backup_job_upsert(
     args: BackupJobUpsertArgs,
     ctx: &ToolCtx,
 ) -> Result<Change<BackupJobApplied>> {
-    execute::require_admin("proxmox.backup_job.upsert", ctx.caller().as_ref())?;
-    upsert(&args, ctx.caller().as_ref()).await
+    plugin_toolkit::authz::require_admin("proxmox.backup_job.upsert", ctx)?;
+    upsert(&args, ctx.relay_caller().as_ref()).await
 }
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -708,7 +708,7 @@ pub async fn delete(
         if job.enabled { "enabled" } else { "disabled" }
     );
     if !args.execute {
-        return Ok(Change::Plan(execute::plan(
+        return Ok(Change::from(execute::plan(
             TOOL,
             args,
             format!(
@@ -748,12 +748,12 @@ pub async fn delete(
     execute_gated = false,
     reaches = ["proxmox.delete_delete_job_cluster_backup_id"]
 )]
-async fn proxmox_backup_job_delete(
+pub(crate) async fn proxmox_backup_job_delete(
     args: BackupJobDeleteArgs,
     ctx: &ToolCtx,
 ) -> Result<Change<BackupJobApplied>> {
-    execute::require_admin("proxmox.backup_job.delete", ctx.caller().as_ref())?;
-    delete(&args, ctx.caller().as_ref()).await
+    plugin_toolkit::authz::require_admin("proxmox.backup_job.delete", ctx)?;
+    delete(&args, ctx.relay_caller().as_ref()).await
 }
 
 const PXAREXCLUDE: &str = "/.pxarexclude";
@@ -840,7 +840,7 @@ pub async fn pxarexclude(
         } else {
             Vec::new()
         };
-        return Ok(Change::Plan(execute::plan(
+        return Ok(Change::from(execute::plan(
             TOOL,
             args,
             format!("set {PXAREXCLUDE} in CT {}", ct.vmid),
@@ -869,11 +869,11 @@ pub async fn pxarexclude(
     execute_gated = false,
     reaches = ["lxc.exec", "lxc.push"]
 )]
-async fn proxmox_guest_pxarexclude(
+pub(crate) async fn proxmox_guest_pxarexclude(
     args: PxarExcludeArgs,
     ctx: &ToolCtx,
 ) -> Result<Change<PxarExcludeApplied>> {
-    execute::require_admin("proxmox.guest.pxarexclude", ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin("proxmox.guest.pxarexclude", ctx)?;
     Err(lxc_guest::unsupported(args.ctid))
 }
 

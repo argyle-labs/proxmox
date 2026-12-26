@@ -297,11 +297,11 @@ pub struct GuestDiskGrowArgs {
     role = "admin",
     description = "[MUTATES STATE] Grow a guest disk by `grow_gib` GiB. On an LVM-thin pool the grow is refused when the pool's data could pass the usage threshold, and, unless `force` is set, when its provisioned total would pass its size less the safety margin. A VM's in-guest partition/filesystem is not grown. Grows are serialized per pool within this plugin process only, so the guard is best-effort against concurrent grows from elsewhere; the pool is re-read after the resize and `warning` is set if it ended up past a limit."
 )]
-async fn proxmox_guest_disk_grow(
+pub(crate) async fn proxmox_guest_disk_grow(
     args: GuestDiskGrowArgs,
     ctx: &ToolCtx,
 ) -> Result<DiskGrowOutcome> {
-    crate::execute::require_admin("proxmox.guest.disk.grow", ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin("proxmox.guest.disk.grow", ctx)?;
     let (vmid, kind) = match (args.vmid, args.ctid) {
         (Some(v), None) => (v, GuestKind::Qemu),
         (None, Some(c)) => (c, GuestKind::Lxc),

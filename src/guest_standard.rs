@@ -1214,7 +1214,7 @@ pub async fn apply(
             summary.push_str("; ");
             summary.push_str(&n);
         }
-        return Ok(Change::Plan(execute::plan(
+        return Ok(Change::from(execute::plan(
             TOOL,
             args,
             summary,
@@ -1239,11 +1239,11 @@ pub async fn apply(
     execute_gated = false,
     reaches = ["lxc.exec", "lxc.push"]
 )]
-async fn proxmox_guest_standard_apply(
+pub(crate) async fn proxmox_guest_standard_apply(
     args: StandardApplyArgs,
     ctx: &ToolCtx,
 ) -> Result<Change<GuestApplied>> {
-    execute::require_admin("proxmox.guest.standard.apply", ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin("proxmox.guest.standard.apply", ctx)?;
     Err(lxc_guest::unsupported(args.ctid))
 }
 
@@ -1278,23 +1278,23 @@ pub struct GuestUpdateArgs {
     reaches = ["proxmox.post_vzdump_nodes_node_vzdump"],
     tool_calls = ["guest.exec", "guest.write_file"]
 )]
-async fn proxmox_guest_update(
+pub(crate) async fn proxmox_guest_update(
     args: GuestUpdateArgs,
     ctx: &ToolCtx,
 ) -> Result<Change<GuestApplied>> {
     const TOOL: &str = "proxmox.guest.update";
-    execute::require_admin(TOOL, ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin(TOOL, ctx)?;
     let payload = GuestUpdatePayload {
         updater: args.updater,
         storage: args.storage.clone(),
         execute: args.execute,
     };
     if !args.execute {
-        return Ok(Change::Plan(plan_update(
+        return Ok(Change::from(plan_update(
             TOOL, &args, args.ctid, &payload, None,
         )?));
     }
-    execute::authorize_execute(TOOL, ctx.caller().as_ref())?;
+    execute::authorize_execute(TOOL, ctx.relay_caller().as_ref())?;
     let io = lxc_guest::SeamIo::for_ct(&args.endpoint, args.ctid)?;
     let backup = UnitBackup {
         endpoint: args.endpoint.clone(),

@@ -235,11 +235,11 @@ pub struct DeployTargetUpsertArgs {
     role = "admin",
     description = "Register (or update) a Proxmox deploy target — the placement + sizing a generic `deploy`/`service` launch provisions a guest with on `(endpoint, kind)`. Takes effect for new targets on the next plugin load (registration reads this table); an existing target's sizing updates in place."
 )]
-async fn deploy_target_upsert(
+pub(crate) async fn deploy_target_upsert(
     args: DeployTargetUpsertArgs,
     ctx: &ToolCtx,
 ) -> Result<DeployTargetRow> {
-    crate::execute::require_admin("proxmox.deploy_target_upsert", ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin("proxmox.deploy_target_upsert", ctx)?;
     let kind = normalize_kind(&args.kind)?;
     if args.endpoint.is_empty() || args.endpoint.contains('/') {
         bail!("endpoint must be a non-empty registered endpoint name without '/'");
@@ -302,11 +302,11 @@ pub struct DeployTargetDeleteResult {
     role = "admin",
     description = "Remove a configured Proxmox deploy target. Deregistration of the live target follows on the next plugin load."
 )]
-async fn deploy_target_delete(
+pub(crate) async fn deploy_target_delete(
     args: DeployTargetDeleteArgs,
     ctx: &ToolCtx,
 ) -> Result<DeployTargetDeleteResult> {
-    crate::execute::require_admin("proxmox.deploy_target_delete", ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin("proxmox.deploy_target_delete", ctx)?;
     let kind = normalize_kind(&args.kind)?;
     let id = format!("{}/{}", args.endpoint, kind);
     Ok(DeployTargetDeleteResult {

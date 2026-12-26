@@ -278,12 +278,12 @@ pub struct GuestMountToVolumeArgs {
     execute_gated = true,
     role = "admin"
 )]
-async fn proxmox_guest_mount_to_volume(
+pub(crate) async fn proxmox_guest_mount_to_volume(
     args: GuestMountToVolumeArgs,
     ctx: &ToolCtx,
 ) -> Result<ToVolumeResult> {
     const TOOL: &str = "proxmox.guest.mount.to_volume";
-    crate::execute::require_admin(TOOL, ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin(TOOL, ctx)?;
     let ct = crate::lxc_guest::find_ct(&args.endpoint, args.vmid)?;
     let io = PveToVolume {
         cfg: crate::tools::resolve_config(&args.endpoint).await?,
@@ -308,11 +308,11 @@ async fn proxmox_guest_mount_to_volume(
         ];
         let summary = format!("move CT {} {} onto a new volume", args.vmid, p.key);
         return Ok(ToVolumeResult {
-            outcome: Change::Plan(crate::execute::plan(TOOL, &args, summary, changes)?),
+            outcome: Change::from(crate::execute::plan(TOOL, &args, summary, changes)?),
             swap: p,
         });
     }
-    let caller = ctx.caller();
+    let caller = ctx.relay_caller();
     crate::execute::authorize_execute(TOOL, caller.as_ref())?;
     if !args.accept_empty_volume {
         bail!("{PENDING_COPY}; pass acceptEmptyVolume to swap anyway");
