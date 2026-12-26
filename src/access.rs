@@ -260,11 +260,11 @@ pub struct AccessBootstrapReport {
         "proxmox.delete_remove_token_access_users_userid_token_tokenid"
     ]
 )]
-async fn proxmox_access_bootstrap(
+pub(crate) async fn proxmox_access_bootstrap(
     args: AccessBootstrapArgs,
     ctx: &ToolCtx,
 ) -> Result<AccessBootstrapReport> {
-    crate::execute::require_admin("proxmox.access_bootstrap", ctx.caller().as_ref())?;
+    plugin_toolkit::authz::require_admin("proxmox.access_bootstrap", ctx)?;
     let id = bootstrap_orca_identity(&args.endpoint)?;
     let secret = id
         .secret

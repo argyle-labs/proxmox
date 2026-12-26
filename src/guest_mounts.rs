@@ -212,8 +212,11 @@ pub struct GuestMountsArgs {
         "proxmox.get_vm_config_nodes_node_lxc_vmid_config"
     ]
 )]
-async fn proxmox_guest_mounts(args: GuestMountsArgs, ctx: &ToolCtx) -> Result<GuestMountsView> {
-    crate::execute::require_admin("proxmox.guest.mounts", ctx.caller().as_ref())?;
+pub(crate) async fn proxmox_guest_mounts(
+    args: GuestMountsArgs,
+    ctx: &ToolCtx,
+) -> Result<GuestMountsView> {
+    plugin_toolkit::authz::require_admin("proxmox.guest.mounts", ctx)?;
     let ct = crate::lxc_guest::find_ct(&args.endpoint, args.vmid)?;
     let typed = crate::pve_config::GuestConfig::fetch(
         crate::GuestKind::Lxc,

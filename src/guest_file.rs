@@ -7,7 +7,7 @@
 use anyhow::ensure;
 use plugin_toolkit::prelude::*;
 
-use crate::execute::{self, Change};
+use crate::execute::Change;
 
 const TOOL: &str = "proxmox.guest.file_pull";
 const ALLOWED_GUEST_DIRS: &[&str] = &["/var/lib/gitea/backups"];
@@ -146,8 +146,11 @@ pub fn file_pull(args: &FilePullArgs) -> Result<Change<FilePulled>> {
     role = "admin",
     execute_gated = false
 )]
-async fn proxmox_guest_file_pull(args: FilePullArgs, ctx: &ToolCtx) -> Result<Change<FilePulled>> {
-    execute::require_admin(TOOL, ctx.caller().as_ref())?;
+pub(crate) async fn proxmox_guest_file_pull(
+    args: FilePullArgs,
+    ctx: &ToolCtx,
+) -> Result<Change<FilePulled>> {
+    plugin_toolkit::authz::require_admin(TOOL, ctx)?;
     file_pull(&args)
 }
 

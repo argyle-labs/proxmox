@@ -31,12 +31,6 @@ pub fn authorize_execute(tool: &str, caller: Option<&CallerIdentity>) -> Result<
     plugin_toolkit::authz::require_caller_admin(&format!("{tool}: execute"), caller)
 }
 
-/// Admin is required to plan a mutating verb as well as to apply it: a dry run
-/// reads the same state and reveals what would change. Checked before any read.
-pub fn require_admin(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> {
-    plugin_toolkit::authz::require_caller_admin(tool, caller)
-}
-
 /// The detailed dry-run plan for `args`. An empty `changes` list is stated in
 /// the summary so it never reads as "plan detail not implemented".
 pub fn plan<A: Serialize>(
@@ -63,5 +57,143 @@ mod tests {
         let p = plan("proxmox.x", &serde_json::json!({}), "do x".into(), vec![]).unwrap();
         assert!(p.dry_run && p.detailed);
         assert!(p.summary.ends_with("nothing to change"), "{}", p.summary);
+    }
+}
+
+#[cfg(test)]
+mod admin_gate_tests {
+    use plugin_toolkit::contract::config::Config;
+    use plugin_toolkit::contract::mesh_relay::RelayingPeer;
+    use plugin_toolkit::contract::{CallerIdentity, ToolCtx};
+    use plugin_toolkit::serde_json::{self, json};
+
+    fn caller(role: &str) -> CallerIdentity {
+        CallerIdentity {
+            user_id: "u".into(),
+            username: "op".into(),
+            role: role.into(),
+            can_mutate: role == "admin",
+        }
+    }
+
+    fn ctx() -> ToolCtx {
+        ToolCtx::new(std::sync::Arc::new(Config::sandboxed()))
+    }
+
+    fn relayed_host_admin() -> ToolCtx {
+        let mut ctx = ctx().with_auth(caller("admin"));
+        ctx.register_service(RelayingPeer("peer".into()));
+        ctx
+    }
+
+    /// Every admin verb refuses a call with no caller, a non-admin caller, and
+    /// a relayed call whose only identity is the host's own, before any read.
+    #[tokio::test]
+    async fn every_admin_verb_refuses_a_non_admin_and_a_relayed_call() {
+        macro_rules! refused {
+            ($f:path, $verb:literal, $args:expr) => {
+                for ctx in [ctx(), ctx().with_auth(caller("read")), relayed_host_admin()] {
+                    let args = serde_json::from_value($args).expect($verb);
+                    let err = $f(args, &ctx).await.err().expect($verb);
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains($verb) && msg.contains("permission denied"),
+                        "{}: {msg}",
+                        $verb
+                    );
+                }
+            };
+        }
+        let ep = || json!({"endpoint": "pve"});
+        refused!(
+            crate::access::proxmox_access_bootstrap,
+            "proxmox.access_bootstrap",
+            ep()
+        );
+        refused!(
+            crate::backup_jobs::proxmox_backup_job_upsert,
+            "proxmox.backup_job.upsert",
+            json!({"endpoint": "pve", "id": "j"})
+        );
+        refused!(
+            crate::backup_jobs::proxmox_backup_job_delete,
+            "proxmox.backup_job.delete",
+            json!({"endpoint": "pve", "id": "j"})
+        );
+        refused!(
+            crate::backup_jobs::proxmox_guest_pxarexclude,
+            "proxmox.guest.pxarexclude",
+            json!({"endpoint": "pve", "ctid": 1, "patterns": []})
+        );
+        refused!(
+            crate::deploy::deploy_target_upsert,
+            "proxmox.deploy_target_upsert",
+            json!({"endpoint": "pve", "kind": "lxc", "node": "n", "storage": "s", "cores": 1, "memory_mb": 1})
+        );
+        refused!(
+            crate::deploy::deploy_target_delete,
+            "proxmox.deploy_target_delete",
+            json!({"endpoint": "pve", "kind": "lxc"})
+        );
+        refused!(
+            crate::disk_grow::proxmox_guest_disk_grow,
+            "proxmox.guest.disk.grow",
+            json!({"endpoint": "pve", "node": "n", "vmid": 1, "disk": "scsi0", "grow_gib": 1})
+        );
+        refused!(
+            crate::guest_file::proxmox_guest_file_pull,
+            "proxmox.guest.file_pull",
+            json!({"vmid": 1, "kind": "lxc", "guest_path": "/a", "dest_dir": "/b", "dest_name": "c"})
+        );
+        refused!(
+            crate::guest_label::proxmox_guest_label_apply,
+            "proxmox.guest.label.apply",
+            ep()
+        );
+        refused!(
+            crate::guest_migration::proxmox_guest_migration_plan,
+            "proxmox.guest.migration.plan",
+            json!({"endpoint": "pve", "sourceVmid": 1, "targetVmid": 2})
+        );
+        refused!(
+            crate::guest_mounts::proxmox_guest_mounts,
+            "proxmox.guest.mounts",
+            json!({"endpoint": "pve", "vmid": 1})
+        );
+        refused!(
+            crate::guest_standard::proxmox_guest_standard_apply,
+            "proxmox.guest.standard.apply",
+            json!({"endpoint": "pve", "ctid": 1})
+        );
+        refused!(
+            crate::guest_standard::proxmox_guest_update,
+            "proxmox.guest.update",
+            json!({"endpoint": "pve", "ctid": 1})
+        );
+        refused!(
+            crate::guest_unprivileged::proxmox_guest_unprivileged,
+            "proxmox.guest.unprivileged",
+            json!({"endpoint": "pve", "vmid": 1})
+        );
+        refused!(
+            crate::mount_to_volume::proxmox_guest_mount_to_volume,
+            "proxmox.guest.mount.to_volume",
+            json!({"endpoint": "pve", "vmid": 1, "key": "mp0", "storage": "s", "sizeGib": 1})
+        );
+        refused!(
+            crate::thin_discard::proxmox_thin_enable_discard,
+            "proxmox.thin.enable_discard",
+            json!({"endpoint": "pve", "node": "n", "vmid": 1})
+        );
+        refused!(
+            crate::tools::proxmox_action,
+            "proxmox.action",
+            json!({"endpoint": "pve", "node": "n", "vmid": 1, "action": "start"})
+        );
+        refused!(
+            crate::guest_config::proxmox_guest_config_raw,
+            "proxmox.guest.config_raw",
+            json!({"endpoint": "pve", "vmid": 1})
+        );
     }
 }
