@@ -422,7 +422,7 @@ fn strippable(key: &str) -> bool {
     key == "features" || indexed("dev") || indexed("mp")
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct UpstreamRemediationArgs {
     #[arg(long)]
     pub tool: String,
@@ -438,7 +438,7 @@ pub fn parse_json(s: &str) -> std::result::Result<Value, String> {
     plugin_toolkit::serde_json::from_str(s).map_err(|e| e.to_string())
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct UpstreamRemediationReply {
     pub action: Option<plugin_toolkit::contract::JsonAny>,
 }

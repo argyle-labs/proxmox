@@ -28,8 +28,8 @@ use plugin_toolkit::contract::unit::{
 use plugin_toolkit::contract::{
     BackupRef, GuardViolation, RestorePayload, UnitFacts, UnitGuard, partition_violations,
 };
-use plugin_toolkit::schemars::{JsonSchema, schema_for};
-use plugin_toolkit::serde::{Deserialize, Serialize};
+use plugin_toolkit::prelude::orca_struct;
+use plugin_toolkit::schemars::schema_for;
 use plugin_toolkit::serde_json::{self, json};
 
 use std::net::IpAddr;
@@ -68,21 +68,21 @@ impl Default for ProxmoxUnitProvider {
     }
 }
 
-/// One guest row, endpoint-scoped. The typed `payload` for list/detail items.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(crate = "plugin_toolkit::serde")]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca_struct(
+    verbatim,
+    description = "One guest row, endpoint-scoped. The typed `payload` for list/detail items."
+)]
 pub struct GuestSummary {
-    /// Registered endpoint name this guest was enumerated from.
+    #[orca(description = "Registered endpoint name this guest was enumerated from.")]
     pub endpoint: String,
-    /// Cluster name this endpoint belongs to, when clustered. Drives the
-    /// canonical id so the same guest seen from every member node collapses to
-    /// one unit. `None` for a standalone host (falls back to the endpoint name).
+    #[orca(
+        description = "Cluster name this endpoint belongs to, when clustered. Drives the canonical id so the same guest seen from every member node collapses to one unit. `None` for a standalone host (falls back to the endpoint name)."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<String>,
-    /// Proxmox node the guest currently runs on.
+    #[orca(description = "Proxmox node the guest currently runs on.")]
     pub node: String,
-    /// `vm` (qemu) or `lxc`.
+    #[orca(description = "`vm` (qemu) or `lxc`.")]
     pub kind: String,
     pub vmid: u64,
     pub name: String,
@@ -90,123 +90,135 @@ pub struct GuestSummary {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu: Option<f64>,
-    /// Configured CPU cores (`maxcpu`), used to check the kind's [`UnitGuard`].
+    #[orca(
+        description = "Configured CPU cores (`maxcpu`), used to check the kind's [`UnitGuard`]."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maxcpu: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem: Option<u64>,
-    /// Configured memory in bytes (`maxmem`); the guard floor is compared in MiB.
+    #[orca(
+        description = "Configured memory in bytes (`maxmem`); the guard floor is compared in MiB."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maxmem: Option<i64>,
-    /// This guest's config-standard [`UnitGuard`] violations (empty = compliant),
-    /// surfaced on every list/detail so the unit surface shows which guests
-    /// breach their kind's provisioning floors.
+    #[orca(
+        description = "This guest's config-standard [`UnitGuard`] violations (empty = compliant), surfaced on every list/detail so the unit surface shows which guests breach their kind's provisioning floors."
+    )]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guard_violations: Vec<String>,
-    /// Console and update-gate facts, probed by `detail` for a running LXC on
-    /// this plugin's node. With them present the guard also requires both.
+    #[orca(
+        description = "Console and update-gate facts, probed by `detail` for a running LXC on this plugin's node. With them present the guard also requires both."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standard: Option<crate::guest_standard::StandardFacts>,
 }
 
-/// Typed payload for `Create { action: "provision" }`. Shared by both kinds;
-/// `ostemplate` is required for `lxc`, `iso`/`disk_gb` shape a `vm`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(crate = "plugin_toolkit::serde")]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca_struct(
+    default,
+    verbatim,
+    description = "Typed payload for `Create { action: \"provision\" }`. Shared by both kinds; `ostemplate` is required for `lxc`, `iso`/`disk_gb` shape a `vm`."
+)]
 pub struct ProvisionPayload {
-    /// Registered endpoint to create the guest on.
+    #[orca(description = "Registered endpoint to create the guest on.")]
     pub endpoint: String,
-    /// Target Proxmox node.
+    #[orca(description = "Target Proxmox node.")]
     pub node: String,
-    /// `vm` (qemu) or `lxc`.
+    #[orca(description = "`vm` (qemu) or `lxc`.")]
     pub kind: String,
-    /// Explicit VMID; omitted → allocated via `/cluster/nextid`.
+    #[orca(description = "Explicit VMID; omitted → allocated via `/cluster/nextid`.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vmid: Option<u64>,
-    /// Guest name (`hostname` for lxc, `name` for vm).
+    #[orca(description = "Guest name (`hostname` for lxc, `name` for vm).")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// CPU cores.
+    #[orca(description = "CPU cores.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cores: Option<u64>,
-    /// Memory in MiB.
+    #[orca(description = "Memory in MiB.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<i64>,
-    /// Storage pool for the root volume.
+    #[orca(description = "Storage pool for the root volume.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<String>,
     // ── lxc ──
-    /// LXC template volume id (e.g. `local:vztmpl/debian-12-standard_*.tar.zst`). Required for lxc.
+    #[orca(
+        description = "LXC template volume id (e.g. `local:vztmpl/debian-12-standard_*.tar.zst`). Required for lxc."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ostemplate: Option<String>,
-    /// Root password / initial credential for the lxc.
+    #[orca(description = "Root password / initial credential for the lxc.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
-    /// Root volume size in GiB, allocated on `storage` (`rootfs = <storage>:<gb>`). Requires `storage`.
+    #[orca(
+        description = "Root volume size in GiB, allocated on `storage` (`rootfs = <storage>:<gb>`). Requires `storage`."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs_gb: Option<u64>,
-    /// Swap in MiB.
+    #[orca(description = "Swap in MiB.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap: Option<u64>,
-    /// Run the container unprivileged.
+    #[orca(description = "Run the container unprivileged.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unprivileged: Option<bool>,
-    /// Container features (`nesting`/`keyctl` are what Docker needs).
+    #[orca(description = "Container features (`nesting`/`keyctl` are what Docker needs).")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<LxcFeatures>,
-    /// Network interfaces, rendered in order as `net0`, `net1`, ...
+    #[orca(description = "Network interfaces, rendered in order as `net0`, `net1`, ...")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub net: Vec<LxcNet>,
-    /// Space-separated DNS server IPs.
+    #[orca(description = "Space-separated DNS server IPs.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nameserver: Option<String>,
-    /// DNS search domains.
+    #[orca(description = "DNS search domains.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub searchdomain: Option<String>,
-    /// Start the container when the node boots.
+    #[orca(description = "Start the container when the node boots.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onboot: Option<bool>,
-    /// Boot ordering relative to other guests.
+    #[orca(description = "Boot ordering relative to other guests.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<StartupOrder>,
-    /// Container timezone (e.g. `America/Denver`, or `host`).
+    #[orca(description = "Container timezone (e.g. `America/Denver`, or `host`).")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
-    /// Mount points, rendered in order as `mp0`, `mp1`, ...
+    #[orca(description = "Mount points, rendered in order as `mp0`, `mp1`, ...")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<LxcMount>,
-    /// Hookscript volume id (e.g. `local:snippets/hook.sh`).
+    #[orca(description = "Hookscript volume id (e.g. `local:snippets/hook.sh`).")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hookscript: Option<String>,
-    /// Authorized SSH public keys for root, newline-separated.
+    #[orca(description = "Authorized SSH public keys for root, newline-separated.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_public_keys: Option<String>,
     // ── vm ──
-    /// Install ISO volume id for a vm (mapped to `cdrom`).
+    #[orca(description = "Install ISO volume id for a vm (mapped to `cdrom`).")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iso: Option<String>,
-    /// RAM held back for the host by the over-allocation guard; default 4096.
+    #[orca(description = "RAM held back for the host by the over-allocation guard; default 4096.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_reserve_mib: Option<u64>,
-    /// Role tag (media, backup, infra, ci, ai, network, storage, home); derived from `name` when omitted.
+    #[orca(
+        description = "Role tag (media, backup, infra, ci, ai, network, storage, home); derived from `name` when omitted."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
-    /// What the service is, for the orca-managed description.
+    #[orca(description = "What the service is, for the orca-managed description.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
-    /// Orca stack, tagged `stack-<stack>`.
+    #[orca(description = "Orca stack, tagged `stack-<stack>`.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack: Option<String>,
-    /// Extra tags added to the default scheme.
+    #[orca(description = "Extra tags added to the default scheme.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 }
 
-/// LXC `features` flags; unset flags are omitted.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(crate = "plugin_toolkit::serde")]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca_struct(
+    default,
+    verbatim,
+    description = "LXC `features` flags; unset flags are omitted."
+)]
 pub struct LxcFeatures {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nesting: Option<bool>,
@@ -216,33 +228,30 @@ pub struct LxcFeatures {
     pub fuse: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mknod: Option<bool>,
-    /// Allowed mount fs types, `;`-separated (e.g. `nfs;cifs`).
+    #[orca(description = "Allowed mount fs types, `;`-separated (e.g. `nfs;cifs`).")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<String>,
 }
 
-/// One LXC network interface (`netN`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(crate = "plugin_toolkit::serde")]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca_struct(default, verbatim, description = "One LXC network interface (`netN`).")]
 pub struct LxcNet {
-    /// Interface name inside the container; omitted → `eth<N>`.
+    #[orca(description = "Interface name inside the container; omitted → `eth<N>`.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub bridge: String,
-    /// IPv4 CIDR, `dhcp`, or `manual`.
+    #[orca(description = "IPv4 CIDR, `dhcp`, or `manual`.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gw: Option<String>,
-    /// IPv6 CIDR, `auto`, `dhcp`, or `manual`.
+    #[orca(description = "IPv6 CIDR, `auto`, `dhcp`, or `manual`.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip6: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gw6: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwaddr: Option<String>,
-    /// VLAN tag.
+    #[orca(description = "VLAN tag.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,33 +260,33 @@ pub struct LxcNet {
     pub mtu: Option<u64>,
 }
 
-/// One LXC mount point (`mpN`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(crate = "plugin_toolkit::serde")]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca_struct(default, verbatim, description = "One LXC mount point (`mpN`).")]
 pub struct LxcMount {
-    /// Host path (bind mount), existing volume id, or `<storage>:<gb>` to allocate.
+    #[orca(
+        description = "Host path (bind mount), existing volume id, or `<storage>:<gb>` to allocate."
+    )]
     pub volume: String,
-    /// Path inside the container.
+    #[orca(description = "Path inside the container.")]
     pub mp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ro: Option<bool>,
-    /// Include in vzdump backups.
+    #[orca(description = "Include in vzdump backups.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<bool>,
 }
 
-/// PVE `startup` order spec (`order=<n>,up=<s>,down=<s>`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(crate = "plugin_toolkit::serde")]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca_struct(
+    default,
+    verbatim,
+    description = "PVE `startup` order spec (`order=<n>,up=<s>,down=<s>`)."
+)]
 pub struct StartupOrder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u64>,
-    /// Seconds to wait after starting before the next guest.
+    #[orca(description = "Seconds to wait after starting before the next guest.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up: Option<u64>,
-    /// Seconds to wait for shutdown before the next guest.
+    #[orca(description = "Seconds to wait for shutdown before the next guest.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub down: Option<u64>,
 }
@@ -393,16 +402,16 @@ fn ssh_keys(raw: &str) -> Result<String> {
     Ok(keys.join("\n"))
 }
 
-/// Typed response for a successful `provision` / `destroy`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(crate = "plugin_toolkit::serde")]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca_struct(
+    verbatim,
+    description = "Typed response for a successful `provision` / `destroy`."
+)]
 pub struct ProvisionResponse {
     pub endpoint: String,
     pub node: String,
     pub kind: String,
     pub vmid: u64,
-    /// Proxmox task UPID for the async operation, when returned.
+    #[orca(description = "Proxmox task UPID for the async operation, when returned.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upid: Option<String>,
     #[serde(
@@ -413,21 +422,21 @@ pub struct ProvisionResponse {
     pub action_required: Option<serde_json::Value>,
 }
 
-/// Optional payload for `Update { action: "backup" }`. Every field defaults, so
-/// the core pre-mutation guard (which dispatches `backup` with no payload) drives
-/// a minimal snapshot vzdump to the node's default backup storage.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(crate = "plugin_toolkit::serde")]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca_struct(
+    default,
+    verbatim,
+    description = "Optional payload for `Update { action: \"backup\" }`. Every field defaults, so the core pre-mutation guard (which dispatches `backup` with no payload) drives a minimal snapshot vzdump to the node's default backup storage."
+)]
 pub struct BackupPayload {
-    /// PVE storage to write the archive to. `None` → the first backup-content
-    /// storage on the guest's node (a system-owned WHERE, per the storage layer).
+    #[orca(
+        description = "PVE storage to write the archive to. `None` → the first backup-content storage on the guest's node (a system-owned WHERE, per the storage layer)."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<String>,
-    /// vzdump mode: `snapshot` (default, no downtime) | `suspend` | `stop`.
+    #[orca(description = "vzdump mode: `snapshot` (default, no downtime) | `suspend` | `stop`.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
-    /// Optional notes-template recorded on the backup.
+    #[orca(description = "Optional notes-template recorded on the backup.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -617,7 +626,7 @@ fn resolve_node(endpoint: &str, kind: GuestKind, vmid: u64) -> Result<String> {
 /// enabled backup-content storage on `node`. Errors (rather than guessing) if the
 /// node exposes no backup storage — a clear signal to configure one or pass it.
 pub(crate) fn default_backup_storage(endpoint: &str, node: &str) -> Result<String> {
-    #[derive(serde::Deserialize)]
+    #[orca_struct(deserialize_only, no_schema, verbatim)]
     struct StorageRow {
         storage: String,
         #[serde(default)]
@@ -648,7 +657,7 @@ async fn wait_for_task(
     upid: &str,
     deadline: plugin_toolkit::time::Deadline,
 ) -> Result<String> {
-    #[derive(serde::Deserialize)]
+    #[orca_struct(deserialize_only, no_schema, verbatim)]
     struct TaskStatus {
         status: String,
         exitstatus: Option<String>,
@@ -689,7 +698,7 @@ pub(crate) async fn wait_for_restore(endpoint: &str, node: &str, upid: &str) -> 
 /// task UPID into a concrete restore locator (an absolute archive path the
 /// restore create call accepts as `archive` / `ostemplate`).
 fn archive_from_task_log(endpoint: &str, node: &str, upid: &str) -> Result<String> {
-    #[derive(serde::Deserialize)]
+    #[orca_struct(deserialize_only, no_schema, verbatim)]
     struct LogLine {
         #[serde(default)]
         t: String,
@@ -921,7 +930,7 @@ impl ProxmoxUnitProvider {
         }
     }
 
-    /// `update` on an LXC: a plan unless the payload sets `execute`; then, for
+    /// `update` on an LXC: a plan when the payload sets `dryRun`; otherwise, for
     /// an admin caller, back up and run the in-container updater. Node-local.
     async fn do_guest_update(&self, args: &UpdateArgs) -> Result<VerbOutcome> {
         const TOOL: &str = "unit.update action=update";
@@ -939,12 +948,12 @@ impl ProxmoxUnitProvider {
             Some(raw) => serde_json::from_str(raw).map_err(|e| anyhow!("update payload: {e}"))?,
             None => Default::default(),
         };
-        let out: Change<crate::guest_standard::GuestApplied> = if !p.execute {
+        let out: Change<crate::guest_standard::GuestApplied> = if p.dry_run {
             Change::from(crate::guest_standard::plan_update(
                 TOOL, &p, ctid, &p, None,
             )?)
         } else {
-            crate::execute::authorize_execute(TOOL, args.caller.as_ref())?;
+            crate::execute::authorize_apply(TOOL, args.caller.as_ref())?;
             return Err(crate::lxc_guest::unsupported(ctid));
         };
         Ok(VerbOutcome::Item(ItemOutcome::new(
@@ -1918,14 +1927,15 @@ mod tests {
     }
 
     #[test]
-    fn update_action_without_execute_is_a_plan_that_touches_nothing() {
+    fn update_action_dry_run_is_a_plan_that_touches_nothing() {
         let admin = CallerIdentity {
             user_id: "u".into(),
             username: "op".into(),
             role: "admin".into(),
             can_mutate: true,
         };
-        let VerbOutcome::Item(item) = guest_update(json!({"updater": "apt"}), Some(admin)).unwrap()
+        let VerbOutcome::Item(item) =
+            guest_update(json!({"updater": "apt", "dryRun": true}), Some(admin)).unwrap()
         else {
             panic!()
         };
@@ -1934,14 +1944,14 @@ mod tests {
     }
 
     #[test]
-    fn update_action_with_execute_is_unsupported_before_any_capability() {
+    fn update_action_apply_is_unsupported_before_any_capability() {
         let admin = CallerIdentity {
             user_id: "u".into(),
             username: "op".into(),
             role: "admin".into(),
             can_mutate: true,
         };
-        let err = guest_update(json!({"execute": true}), Some(admin)).unwrap_err();
+        let err = guest_update(json!({}), Some(admin)).unwrap_err();
         assert!(
             err.to_string()
                 .contains("unsupported: needs in-guest orca member"),
@@ -1968,10 +1978,8 @@ mod tests {
     }
 
     #[test]
-    fn update_action_execute_needs_an_admin_caller_before_any_lookup() {
-        let err = guest_update(json!({"execute": true}), None)
-            .unwrap_err()
-            .to_string();
+    fn update_action_apply_needs_an_admin_caller_before_any_lookup() {
+        let err = guest_update(json!({}), None).unwrap_err().to_string();
         assert!(err.contains("permission denied (ref "), "{err}");
         let reader = CallerIdentity {
             user_id: "u".into(),
@@ -1979,7 +1987,7 @@ mod tests {
             role: "read".into(),
             can_mutate: false,
         };
-        let err = guest_update(json!({"execute": true}), Some(reader))
+        let err = guest_update(json!({}), Some(reader))
             .unwrap_err()
             .to_string();
         assert!(err.contains("permission denied (ref "), "{err}");

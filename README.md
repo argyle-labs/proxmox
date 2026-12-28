@@ -52,7 +52,7 @@ Every VM and LXC across every enabled endpoint is a **unit** (`kind = vm` or `lx
 | `update` | `reboot` | reboot the guest |
 | `update` | `backup` | vzdump the guest to backup storage, waited on; returns a `BackupRef` |
 | `update` | `restore` | restore the guest in place from a `BackupRef` |
-| `update` | `update` | LXC only: returns the backup-then-update plan; with `"execute": true` in the payload it is unsupported (needs in-guest orca member) (see [docs/guest-standard.md](docs/guest-standard.md)) |
+| `update` | `update` | LXC only: returns the backup-then-update plan with `"dryRun": true` in the payload; applying is unsupported (needs in-guest orca member) (see [docs/guest-standard.md](docs/guest-standard.md)) |
 | `create` | `provision` | provision a new VM/LXC (needs a typed payload; LXC needs `ostemplate`) |
 | `delete` | — | destroy the guest |
 
@@ -70,14 +70,14 @@ Every VM and LXC across every enabled endpoint is a **unit** (`kind = vm` or `lx
 | `proxmox.access_coverage` | compare the privileges the plugin's operations use (`ORCA_OPS_PRIVS`) with what the endpoint's token holds; each gap comes back as an orca action item with the `sudo /usr/sbin/pveum` grants for both `orca@pve` and its token |
 | `proxmox.upstream_remediation` | read-only hook orca core calls when Proxmox refuses an api-surface call: a missing privilege becomes the grant commands, a root-only setting the `pct set` / `qm set` command (see below) |
 | `proxmox.thin.audit` | per guest disk on LVM-thin storage: discard active / staged for next start / missing (with the exact value the fix writes), and thin allocation vs in-guest usage for running LXC root filesystems |
-| `proxmox.thin.enable_discard` | set `mountoptions=discard` (LXC) / `discard=on` (VM disk) on a guest's thin disks *(role: admin; dry-run unless `execute: true`; staged until the guest's next start)* |
+| `proxmox.thin.enable_discard` | set `mountoptions=discard` (LXC) / `discard=on` (VM disk) on a guest's thin disks *(role: admin; previews under `dryRun: true`; staged until the guest's next start)* |
 | `proxmox.backup_job.list` | scheduled vzdump jobs (`/cluster/backup`): schedule, storage, guest selection, mode, compress, notes template, retention |
-| `proxmox.backup_job.upsert` | create or update a vzdump job; `prune_backups` defaults to `keep-last=10` *(role: admin; returns the diff against the current job unless `execute: true`)* |
-| `proxmox.backup_job.delete` | delete a vzdump job *(role: admin; dry-run unless `execute: true`)* |
+| `proxmox.backup_job.upsert` | create or update a vzdump job; `prune_backups` defaults to `keep-last=10` *(role: admin; returns the diff against the current job under `dryRun: true`)* |
+| `proxmox.backup_job.delete` | delete a vzdump job *(role: admin; previews under `dryRun: true`)* |
 | `proxmox.guest.pxarexclude` | replace an LXC's `/.pxarexclude`. Unsupported: needs in-guest orca member *(role: admin)* |
 | `proxmox.guest.standard.audit` | an LXC's guest standard: OS, root console autologin, the orca `update` gate, the app's own updater, and a leftover forced-command backup key. Unsupported: needs in-guest orca member ([docs/guest-standard.md](docs/guest-standard.md)) |
 | `proxmox.guest.standard.apply` | install root console autologin and the `update` gate in an LXC. Unsupported: needs in-guest orca member *(role: admin)* |
-| `proxmox.guest.update` | back an LXC up through the PVE API, then run its updater through core's `guest.exec` on the CT's node *(role: admin, execute-gated)* |
+| `proxmox.guest.update` | back an LXC up through the PVE API, then run its updater through core's `guest.exec` on the CT's node *(role: admin; previews under `dryRun: true`)* |
 | `proxmox.guest.label.audit` | every VM and LXC missing tags or a description, or with a default or unclear name, with its current tags, name, description, orca unit id and suggested tags |
 | `proxmox.guest.label.apply` | set the default tags (`lxc`/`vm`, role, `orca-managed`, `stack-<stack>`, extras) and an orca-managed description block on one or many guests, keeping existing tags and operator text *(role: admin)* |
 | `proxmox.guest.config` | one VM or LXC's PVE config by `endpoint` and `vmid` (node resolved from cluster resources), allowlisted for every caller: only `cores`, `memory`, `sockets`, `ostype`, `onboot`, `unprivileged`, `features`, `hostname`/`name`, each `net*` as `{model, bridge}` (no MAC) and each disk as `{size}`; `cipassword`, `sshkeys`, `cicustom`, `description`, `args`, `hookscript`, `smbios1` and `lxc.*` are never in it. An LXC also gets `lxcIsolation`: `unprivileged`, `privileged`, `capDrop`, `capKeep`, `seccompProfile`, `mountAuto`, `idmapCount`, `fuse`, `mount`, `apparmorProfile`, `nesting`, `keyctl`, its device allow/deny rules in order, and raw `lxc.mount.entry` and mount-point entries (host path reduced to a basename plus `sensitive`/`ordinary`, and per mount point `readOnly`) *(role: read; tool_callable)* |
@@ -96,7 +96,7 @@ The plugin authenticates with a PVE API token. [docs/tokens.md](docs/tokens.md) 
 
 ### Generated API verbs and permissions
 
-Every PVE API operation is also surfaced as a generated `proxmox.<method>_<op>` verb. Writes are *role: admin* and dry-run unless `execute: true`. GETs run without `execute`, except the action-like GETs in [specs/gated_gets.txt](specs/gated_gets.txt) (node-side fetches and scans, consoles and tunnels, guest and backup file contents, credential and cluster-join reads), which are dry-run unless `execute: true`. Only the GET paths in [specs/read_allowlist.txt](specs/read_allowlist.txt) (inventory and status listings) are *role: read*; every other GET — guest configs, snapshot and storage content listings, file reads, logs, consoles, `/access`, scans, notification and ACME settings — is *role: admin*.
+Every PVE API operation is also surfaced as a generated `proxmox.<method>_<op>` verb. Writes are *role: admin* and core planned: they apply by default and `dryRun: true` returns the plan. GETs are not core planned, except the action-like GETs in [specs/gated_gets.txt](specs/gated_gets.txt) (node-side fetches and scans, consoles and tunnels, guest and backup file contents, credential and cluster-join reads), which are core planned like writes. Only the GET paths in [specs/read_allowlist.txt](specs/read_allowlist.txt) (inventory and status listings) are *role: read*; every other GET — guest configs, snapshot and storage content listings, file reads, logs, consoles, `/access`, scans, notification and ACME settings — is *role: admin*.
 
 PVE permissions are not applied per orca caller: every verb runs as the endpoint's single token, so the orca role is the only per-caller check. Follow-up:
 

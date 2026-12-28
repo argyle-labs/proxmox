@@ -12,14 +12,13 @@ use crate::execute::Change;
 const TOOL: &str = "proxmox.guest.file_pull";
 const ALLOWED_GUEST_DIRS: &[&str] = &["/var/lib/gitea/backups"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[orca_struct(copy, eq, rename_all = "lowercase")]
 pub enum GuestKind {
     Lxc,
     Vm,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[orca_struct(no_schema, verbatim)]
 pub struct FilePullOp {
     pub vmid: u64,
     pub kind: GuestKind,
@@ -28,13 +27,13 @@ pub struct FilePullOp {
     pub dest_name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct FilePulled {
     pub path: String,
     pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    /// Free bytes in `dest_dir`; reported on a dry run.
+    #[orca(description = "Free bytes in `dest_dir`; reported on a dry run.")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_bytes: Option<u64>,
 }
@@ -89,27 +88,23 @@ fn check_abs(what: &str, p: &str) -> Result<()> {
 
 // ── Tool surface ────────────────────────────────────────────────────────────
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct FilePullArgs {
-    /// Guest id; the guest must live on this plugin's node.
+    #[orca(description = "Guest id; the guest must live on this plugin's node.")]
     #[arg(long)]
     pub vmid: u64,
-    /// `lxc` or `vm`.
+    #[orca(description = "`lxc` or `vm`.")]
     #[arg(long, value_parser = parse_kind)]
     pub kind: GuestKind,
-    /// Absolute file path inside the guest.
+    #[orca(description = "Absolute file path inside the guest.")]
     #[arg(long)]
     pub guest_path: String,
-    /// Absolute host directory, owned by the orca service user.
+    #[orca(description = "Absolute host directory, owned by the orca service user.")]
     #[arg(long)]
     pub dest_dir: String,
-    /// File name to create in `dest_dir`; an existing file is refused.
+    #[orca(description = "File name to create in `dest_dir`; an existing file is refused.")]
     #[arg(long)]
     pub dest_name: String,
-    /// Apply. Omitted, reports the file size and destination free space.
-    #[arg(long)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
 fn parse_kind(s: &str) -> Result<GuestKind, String> {
@@ -144,7 +139,7 @@ pub fn file_pull(args: &FilePullArgs) -> Result<Change<FilePulled>> {
     domain = "proxmox",
     verb = "guest.file_pull",
     role = "admin",
-    execute_gated = false
+    core_planned = false
 )]
 pub(crate) async fn proxmox_guest_file_pull(
     args: FilePullArgs,

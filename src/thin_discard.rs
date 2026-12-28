@@ -12,49 +12,51 @@ pub const DIVERGENCE_WARN_PCT: f64 = 15.0;
 
 const THIN_PLUGIN: &str = "lvmthin";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[orca_struct(copy, eq, rename_all = "snake_case")]
 pub enum DiscardState {
     Enabled,
-    /// Written to the config but held in `[pve:pending]` until the guest's next
-    /// start.
+    #[orca(
+        description = "Written to the config but held in `[pve:pending]` until the guest's next start."
+    )]
     PendingRestart,
     Missing,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct ThinVolumeAudit {
-    /// Config key: `rootfs`, `mp0`, `scsi0`, …
+    #[orca(description = "Config key: `rootfs`, `mp0`, `scsi0`, …")]
     pub key: String,
     pub volid: String,
     pub storage: String,
     pub discard: DiscardState,
-    /// The config value `proxmox.thin.enable_discard` would write. Only set
-    /// when `discard` is `missing`.
+    #[orca(
+        description = "The config value `proxmox.thin.enable_discard` would write. Only set when `discard` is `missing`."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proposed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
-    /// Blocks the thin pool has actually allocated to this volume.
+    #[orca(description = "Blocks the thin pool has actually allocated to this volume.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allocated_bytes: Option<u64>,
-    /// Filesystem usage reported from inside the guest. LXC root filesystems of
-    /// running containers only.
+    #[orca(
+        description = "Filesystem usage reported from inside the guest. LXC root filesystems of running containers only."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fs_used_bytes: Option<u64>,
-    /// `(allocated - fs_used) / size`, in percentage points.
+    #[orca(description = "`(allocated - fs_used) / size`, in percentage points.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub divergence_pct: Option<f64>,
-    /// `divergence_pct` is at or above [`DIVERGENCE_WARN_PCT`].
+    #[orca(description = "`divergence_pct` is at or above [`DIVERGENCE_WARN_PCT`].")]
     pub diverged: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct ThinGuestAudit {
     pub endpoint: String,
     pub node: String,
     pub vmid: u64,
-    /// `lxc` or `qemu`.
+    #[orca(description = "`lxc` or `qemu`.")]
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -62,24 +64,25 @@ pub struct ThinGuestAudit {
     pub volumes: Vec<ThinVolumeAudit>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct ThinAuditError {
-    /// `None` when the endpoint registry itself could not be listed.
+    #[orca(description = "`None` when the endpoint registry itself could not be listed.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
-    /// Set when a storage content listing failed: allocation is unknown for
-    /// every volume on it.
+    #[orca(
+        description = "Set when a storage content listing failed: allocation is unknown for every volume on it."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<String>,
-    /// Set when a guest's config could not be read: the guest is not audited.
+    #[orca(description = "Set when a guest's config could not be read: the guest is not audited.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vmid: Option<u64>,
     pub error: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(default, partial_eq, verbatim)]
 pub struct ThinAuditReport {
     pub guests: Vec<ThinGuestAudit>,
     pub errors: Vec<ThinAuditError>,
@@ -344,12 +347,12 @@ pub fn audit_endpoint(endpoint: &str, node: Option<&str>) -> Result<ThinAuditRep
     Ok(report)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct DiscardChange {
     pub key: String,
     pub before: String,
     pub after: String,
-    /// Measured from the guest's pending config after the write.
+    #[orca(description = "Measured from the guest's pending config after the write.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<DiscardState>,
 }
@@ -399,16 +402,16 @@ pub fn parse_thin_storages(data: &Value) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct ThinDiscardOutcome {
     pub endpoint: String,
     pub node: String,
     pub vmid: u64,
     pub kind: String,
     pub changes: Vec<DiscardChange>,
-    /// At least one change is staged until the guest's next start.
+    #[orca(description = "At least one change is staged until the guest's next start.")]
     pub restart_required: bool,
-    /// The write landed but something after it could not be confirmed.
+    #[orca(description = "The write landed but something after it could not be confirmed.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -481,13 +484,13 @@ pub fn enable_discard(
     })
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ThinAuditArgs {
-    /// Registered endpoint. Omit to audit every enabled endpoint.
+    #[orca(description = "Registered endpoint. Omit to audit every enabled endpoint.")]
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Limit to one node.
+    #[orca(description = "Limit to one node.")]
     #[arg(long)]
     #[serde(default)]
     pub node: Option<String>,
@@ -546,20 +549,21 @@ fn merge_fan_out(
     Ok(out)
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ThinEnableDiscardArgs {
     #[arg(long)]
     pub endpoint: String,
     #[arg(long)]
     pub node: String,
-    /// QEMU VM id.
+    #[orca(description = "QEMU VM id.")]
     #[arg(long)]
     pub vmid: Option<u64>,
-    /// LXC container id.
+    #[orca(description = "LXC container id.")]
     #[arg(long)]
     pub ctid: Option<u64>,
-    /// Config key to change (`rootfs`, `mp0`, `scsi0`, …). Repeatable. Omit to
-    /// change every thin disk that lacks discard.
+    #[orca(
+        description = "Config key to change (`rootfs`, `mp0`, `scsi0`, …). Repeatable. Omit to change every thin disk that lacks discard."
+    )]
     #[arg(long = "volume")]
     #[serde(default)]
     pub volumes: Vec<String>,

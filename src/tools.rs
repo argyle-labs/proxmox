@@ -17,10 +17,12 @@ pub struct ProxmoxEndpoint {
     pub enabled: bool,
 }
 
-/// `bind_roots` arrives typed, so a blank or unsafe value is refused before it
-/// is stored.
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(
+    args,
+    no_default,
+    rename_all = "camelCase",
+    description = "`bind_roots` arrives typed, so a blank or unsafe value is refused before it is stored."
+)]
 pub struct ProxmoxCreateArgs {
     #[arg(long)]
     pub name: String,
@@ -32,15 +34,15 @@ pub struct ProxmoxCreateArgs {
     pub insecure: bool,
     #[arg(long)]
     pub bind_roots: Option<BindRoots>,
-    /// Reachable path(s), tried in order. Repeatable: `--route kind=url` or a
-    /// JSON object.
+    #[orca(
+        description = "Reachable path(s), tried in order. Repeatable: `--route kind=url` or a JSON object."
+    )]
     #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
     #[serde(default)]
     pub routes: Vec<route::Route>,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(rename_all = "camelCase")]
 pub struct ProxmoxCreateOutput {
     pub endpoint: EndpointEntry,
 }
@@ -81,8 +83,8 @@ async fn proxmox_create(args: ProxmoxCreateArgs, _ctx: &ToolCtx) -> Result<Proxm
     })
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema, Default)]
-#[serde(rename_all = "camelCase", default)]
+#[orca_struct(args, rename_all = "camelCase")]
+#[serde(default)]
 pub struct ProxmoxUpdateArgs {
     #[arg(long)]
     pub name: String,
@@ -94,11 +96,12 @@ pub struct ProxmoxUpdateArgs {
     pub insecure: Option<bool>,
     #[arg(long, conflicts_with = "clear_bind_roots")]
     pub bind_roots: Option<BindRoots>,
-    /// Unset `bind_roots`, so no host path is bound.
+    #[orca(description = "Unset `bind_roots`, so no host path is bound.")]
     #[arg(long)]
     pub clear_bind_roots: bool,
-    /// Replace the reachable-path set. Repeatable: `--route kind=url` or a
-    /// JSON object. Omit to leave routes unchanged.
+    #[orca(
+        description = "Replace the reachable-path set. Repeatable: `--route kind=url` or a JSON object. Omit to leave routes unchanged."
+    )]
     #[arg(long = "route", value_parser = route::parse_route, action = clap::ArgAction::Append)]
     #[serde(default)]
     pub routes: Vec<route::Route>,
@@ -106,8 +109,7 @@ pub struct ProxmoxUpdateArgs {
     pub enabled: Option<bool>,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(rename_all = "camelCase")]
 pub struct ProxmoxUpdateOutput {
     pub endpoint: EndpointEntry,
     pub applied: Vec<String>,
@@ -290,7 +292,7 @@ fn entry(row: &ProxmoxEndpoint) -> EndpointEntry {
     }
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct ProxmoxActionResult {
     pub node: String,
     pub vmid: u64,
@@ -331,7 +333,7 @@ fn api_root(base: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct EndpointFailure {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -430,13 +432,13 @@ fn resolve_token_secret(name: &str) -> Result<String> {
     }
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ProxmoxNodesArgs {
     #[arg(long)]
     pub endpoint: String,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct ProxmoxNodeRow {
     pub node: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -452,7 +454,7 @@ pub struct ProxmoxNodeRow {
     description = "List Proxmox cluster nodes for a registered endpoint.",
     domain = "proxmox",
     verb = "nodes",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn proxmox_nodes(args: ProxmoxNodesArgs, _ctx: &ToolCtx) -> Result<Vec<ProxmoxNodeRow>> {
@@ -462,7 +464,7 @@ async fn proxmox_nodes(args: ProxmoxNodesArgs, _ctx: &ToolCtx) -> Result<Vec<Pro
     Ok(items)
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ProxmoxNodeDetailArgs {
     #[arg(long)]
     pub endpoint: String,
@@ -470,7 +472,7 @@ pub struct ProxmoxNodeDetailArgs {
     pub node: String,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct ProxmoxGuestRow {
     pub vmid: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -481,8 +483,7 @@ pub struct ProxmoxGuestRow {
     pub uptime: Option<i64>,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(rename_all = "camelCase")]
 pub struct ProxmoxNodeDetailOutput {
     pub node: String,
     pub vms: Vec<ProxmoxGuestRow>,
@@ -494,7 +495,7 @@ pub struct ProxmoxNodeDetailOutput {
     description = "List VMs + containers on one node of a registered Proxmox endpoint.",
     domain = "proxmox",
     verb = "node_detail",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn proxmox_node_detail(
@@ -518,19 +519,19 @@ async fn proxmox_node_detail(
     })
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ProxmoxActionArgs {
     #[arg(long)]
     pub endpoint: String,
     #[arg(long)]
     pub node: String,
-    /// QEMU VM id.
+    #[orca(description = "QEMU VM id.")]
     #[arg(long)]
     pub vmid: Option<u64>,
-    /// LXC container id.
+    #[orca(description = "LXC container id.")]
     #[arg(long)]
     pub ctid: Option<u64>,
-    /// `start` | `stop` | `shutdown` | `reboot`.
+    #[orca(description = "`start` | `stop` | `shutdown` | `reboot`.")]
     #[arg(long)]
     pub action: String,
 }
@@ -581,25 +582,27 @@ pub(crate) async fn proxmox_action(
     })
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ProxmoxHostLogsArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// Proxmox node hostname (cluster member, e.g. the `node` field from
-    /// `proxmox.nodes`).
+    #[orca(
+        description = "Proxmox node hostname (cluster member, e.g. the `node` field from `proxmox.nodes`)."
+    )]
     #[arg(long)]
     pub node: String,
-    /// Cap on lines returned from the tail. Recommended for interactive
-    /// callers — Proxmox can return a lot.
+    #[orca(
+        description = "Cap on lines returned from the tail. Recommended for interactive callers — Proxmox can return a lot."
+    )]
     #[arg(long)]
     pub lastentries: Option<u32>,
-    /// Unix timestamp lower bound.
+    #[orca(description = "Unix timestamp lower bound.")]
     #[arg(long)]
     pub since: Option<u64>,
-    /// Unix timestamp upper bound.
+    #[orca(description = "Unix timestamp upper bound.")]
     #[arg(long)]
     pub until: Option<u64>,
-    /// Filter to one systemd unit / service name.
+    #[orca(description = "Filter to one systemd unit / service name.")]
     #[arg(long)]
     pub service: Option<String>,
 }
@@ -609,7 +612,7 @@ pub struct ProxmoxHostLogsArgs {
     description = "Pull the systemd journal for one Proxmox node. Mirrors `journalctl` over the HTTPS API — no SSH, no on-host shell. Used by operators today and by the LXC breaker once the API adapter takes over.",
     domain = "proxmox",
     verb = "host_logs",
-    execute_gated = false,
+    core_planned = false,
     role = "admin"
 )]
 async fn proxmox_host_logs(
@@ -625,7 +628,7 @@ async fn proxmox_host_logs(
     Ok(crate::fetch_journal(&args.endpoint, &args.node, q)?)
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct ProxmoxClusterNode {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -638,10 +641,11 @@ pub struct ProxmoxClusterNode {
     pub local: Option<bool>,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct ProxmoxClusterStatusOutput {
-    /// Cluster name. `null` when the endpoint is a standalone host
-    /// without corosync clustering configured.
+    #[orca(
+        description = "Cluster name. `null` when the endpoint is a standalone host without corosync clustering configured."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -669,7 +673,7 @@ impl From<crate::cluster::ClusterStatus> for ProxmoxClusterStatusOutput {
     }
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ProxmoxClusterStatusArgs {
     #[arg(long)]
     pub endpoint: String,
@@ -680,7 +684,7 @@ pub struct ProxmoxClusterStatusArgs {
     description = "Report cluster name, quorum, and node membership for one registered Proxmox endpoint. Returns `name: null` for standalone hosts.",
     domain = "proxmox",
     verb = "cluster_status",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn proxmox_cluster_status(
@@ -691,10 +695,10 @@ async fn proxmox_cluster_status(
     Ok(status.into())
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ProxmoxClusterListArgs {}
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct ProxmoxClusterListEntry {
     pub endpoint: String,
     pub status: ProxmoxClusterStatusOutput,
@@ -705,7 +709,7 @@ pub struct ProxmoxClusterListEntry {
     description = "Walk every enabled Proxmox endpoint and return its cluster status. Endpoints that fail to fetch are skipped with a `warn!` log, mirroring the resilience pattern used by `topology::collect_claims` — a single flaky endpoint must not blank the fleet view.",
     domain = "proxmox",
     verb = "cluster_list",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn proxmox_cluster_list(
@@ -724,7 +728,7 @@ async fn proxmox_cluster_list(
     )
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ProxmoxListClustersArgs {}
 
 #[orca_tool(
@@ -732,7 +736,7 @@ pub struct ProxmoxListClustersArgs {}
     description = "Cluster-roster backend op. Walks every enabled endpoint and maps each cluster into the plugin-neutral `ClusterEntry` shape `AggregateClusterRoster` concatenates. Reuses `ProxmoxClusterRoster` so the roster logic lives in one place.",
     domain = "proxmox",
     verb = "list_clusters",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn proxmox_list_clusters(
@@ -745,7 +749,7 @@ async fn proxmox_list_clusters(
         .await
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ProxmoxCollectClaimsArgs {}
 
 #[orca_tool(
@@ -753,7 +757,7 @@ pub struct ProxmoxCollectClaimsArgs {}
     description = "Topology-collector backend op. Walks every enabled endpoint's guests and emits a `TopologyClaim` per VM/container, which orca's inference layer matches by MAC to nest guests under their host.",
     domain = "proxmox",
     verb = "collect_claims",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn proxmox_collect_claims(
@@ -763,7 +767,7 @@ async fn proxmox_collect_claims(
     crate::topology::collect_claims().await
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ProxmoxGetFactsArgs {}
 
 #[orca_tool(
@@ -771,7 +775,7 @@ pub struct ProxmoxGetFactsArgs {}
     description = "Host-facts backend op. Reports facts about THIS host for its mesh-propagated `system` snapshot — currently the corosync cluster name, read from the PVE API (not the on-disk `corosync.conf`, which core must not parse). Lets any vantage group PVE peers by cluster without the proxmox plugin loaded there. Takes the first cluster with a name across enabled endpoints (the fleet runs one cluster); `None` when standalone.",
     domain = "proxmox",
     verb = "get_facts",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn proxmox_get_facts(

@@ -7,6 +7,7 @@
 //! the typed form. One bad key never fails the whole config: unknown keys land
 //! in [`Extra`], known keys whose value fails validation land in `rejected`.
 
+use plugin_toolkit::prelude::orca_struct;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::IpAddr;
@@ -512,10 +513,12 @@ fn is_prop_key(s: &str) -> bool {
         })
 }
 
-/// `storage:volname`; volname is `[A-Za-z0-9._+-]` components joined by `/`,
-/// none of them empty, `.` or `..`.
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
+#[orca_struct(
+    hash,
+    eq,
+    ord,
+    verbatim,
+    description = "`storage:volname`; volname is `[A-Za-z0-9._+-]` components joined by `/`, none of them empty, `.` or `..`."
 )]
 pub struct VolumeId {
     storage: StorageId,
@@ -799,8 +802,7 @@ impl PveStr for IpAddr {
     }
 }
 
-/// `;`-separated VLAN ids.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(eq, verbatim, description = "`;`-separated VLAN ids.")]
 pub struct Trunks(pub Vec<u16>);
 
 impl PveStr for Trunks {
@@ -819,8 +821,12 @@ impl PveStr for Trunks {
     }
 }
 
-/// `;`-separated mount options; may be empty (`mountoptions=`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(
+    default,
+    eq,
+    verbatim,
+    description = "`;`-separated mount options; may be empty (`mountoptions=`)."
+)]
 pub struct MountOptions(pub Vec<MountOption>);
 
 impl PveStr for MountOptions {
@@ -840,8 +846,11 @@ impl PveStr for MountOptions {
     }
 }
 
-/// `;`-separated filesystem types in `features: mount=`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(
+    eq,
+    verbatim,
+    description = "`;`-separated filesystem types in `features: mount=`."
+)]
 pub struct FsTypes(pub Vec<String>);
 
 impl PveStr for FsTypes {
@@ -861,12 +870,14 @@ impl PveStr for FsTypes {
     }
 }
 
-/// Where an LXC mount point's data lives.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
+#[orca_struct(
+    eq,
+    rename_all = "kebab-case",
+    description = "Where an LXC mount point's data lives."
+)]
 pub enum MountSource {
     Volume(VolumeId),
-    /// Bind mount or device.
+    #[orca(description = "Bind mount or device.")]
     Path(AbsPath),
 }
 
@@ -886,8 +897,7 @@ impl PveStr for MountSource {
     }
 }
 
-/// LXC `rootfs` and `mp[n]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(eq, verbatim, description = "LXC `rootfs` and `mp[n]`.")]
 pub struct MountPoint {
     pub volume: MountSource,
     pub mp: Option<GuestPath>,
@@ -970,8 +980,7 @@ impl PveStr for MountPoint {
     }
 }
 
-/// LXC `net[n]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(default, eq, verbatim, description = "LXC `net[n]`.")]
 pub struct LxcNet {
     pub name: Option<Iface>,
     pub bridge: Option<Iface>,
@@ -1053,8 +1062,7 @@ impl PveStr for LxcNet {
     }
 }
 
-/// LXC `features`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(default, eq, verbatim, description = "LXC `features`.")]
 pub struct Features {
     pub fuse: Option<bool>,
     pub keyctl: Option<bool>,
@@ -1099,16 +1107,18 @@ impl PveStr for Features {
     }
 }
 
-/// What backs a QEMU drive.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
+#[orca_struct(
+    eq,
+    rename_all = "kebab-case",
+    description = "What backs a QEMU drive."
+)]
 pub enum DriveSource {
-    /// `none`: an empty CD-ROM drive.
+    #[orca(description = "`none`: an empty CD-ROM drive.")]
     Empty,
-    /// `cdrom`: the host's physical drive.
+    #[orca(description = "`cdrom`: the host's physical drive.")]
     HostCdrom,
     Volume(VolumeId),
-    /// Host block device passthrough.
+    #[orca(description = "Host block device passthrough.")]
     Path(AbsPath),
 }
 
@@ -1131,8 +1141,11 @@ impl PveStr for DriveSource {
     }
 }
 
-/// QEMU `scsi[n]` / `virtio[n]` / `sata[n]` / `ide[n]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(
+    eq,
+    verbatim,
+    description = "QEMU `scsi[n]` / `virtio[n]` / `sata[n]` / `ide[n]`."
+)]
 pub struct Drive {
     pub file: DriveSource,
     pub media: Option<Media>,
@@ -1143,7 +1156,7 @@ pub struct Drive {
     pub replicate: Option<bool>,
     pub ro: Option<bool>,
     pub ssd: Option<bool>,
-    /// Remaining allowlisted drive options, each a [`Token`].
+    #[orca(description = "Remaining allowlisted drive options, each a [`Token`].")]
     pub other: BTreeMap<String, Token>,
 }
 
@@ -1252,8 +1265,11 @@ impl PveStr for Drive {
     }
 }
 
-/// QEMU `net[n]`: `<model>=<mac>` or `model=<model>`, plus options.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(
+    eq,
+    verbatim,
+    description = "QEMU `net[n]`: `<model>=<mac>` or `model=<model>`, plus options."
+)]
 pub struct QemuNet {
     pub model: NicModel,
     pub macaddr: Option<Mac>,
@@ -1358,8 +1374,11 @@ impl PveStr for QemuNet {
     }
 }
 
-/// QEMU `agent`: `[enabled=]<bool>` plus options; PVE may send a bare int.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(
+    eq,
+    verbatim,
+    description = "QEMU `agent`: `[enabled=]<bool>` plus options; PVE may send a bare int."
+)]
 pub struct Agent {
     pub enabled: bool,
     pub freeze_fs: Option<bool>,
@@ -1407,8 +1426,12 @@ impl PveStr for Agent {
     }
 }
 
-/// QEMU `memory`: `[current=]<MiB>`; older PVE sends a bare int.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(
+    copy,
+    eq,
+    verbatim,
+    description = "QEMU `memory`: `[current=]<MiB>`; older PVE sends a bare int."
+)]
 pub struct QemuMemory {
     pub current: u64,
 }
@@ -1428,8 +1451,12 @@ impl PveStr for QemuMemory {
 json_via_str!(QemuMemory, Agent);
 json_via_prop!(MountPoint, LxcNet, Features, Drive, QemuNet);
 
-/// LXC `lxc`: raw `lxc.*` config lines as `[key, value]` pairs.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(
+    default,
+    eq,
+    verbatim,
+    description = "LXC `lxc`: raw `lxc.*` config lines as `[key, value]` pairs."
+)]
 pub struct LxcRaw(pub Vec<(LxcRawKey, Text)>);
 
 validated_str!(
@@ -1485,8 +1512,11 @@ impl PveValue for LxcRaw {
 
 // ── Unknown keys ───────────────────────────────────────────────────────────
 
-/// Value of a key the schema does not know. A closed set: nothing nests.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(
+    eq,
+    verbatim,
+    description = "Value of a key the schema does not know. A closed set: nothing nests."
+)]
 pub enum ExtraValue {
     Str(Text),
     Int(i64),
@@ -1521,8 +1551,12 @@ impl PveValue for ExtraValue {
     }
 }
 
-/// Keys outside the schema, name-validated (`^[a-z][a-z0-9_-]{0,63}$`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[orca_struct(
+    default,
+    eq,
+    verbatim,
+    description = "Keys outside the schema, name-validated (`^[a-z][a-z0-9_-]{0,63}$`)."
+)]
 pub struct Extra(BTreeMap<String, ExtraValue>);
 
 impl Extra {
@@ -1737,11 +1771,7 @@ macro_rules! guest_config {
             }
         }
 
-        /// The typed model of [`
-        #[doc = stringify!($name)]
-        /// `]: every known key with its typed value, indexed keys by index,
-        /// unknown keys as `extra`, and the names of keys that failed validation.
-        #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+        #[orca_struct(verbatim, description = "The typed model of a guest config: every known key with its typed value, indexed keys by index, unknown keys as `extra`, and the names of keys that failed validation.")]
         pub struct $model {
             $(#[serde(rename = $key, default, skip_serializing_if = "Option::is_none")]
             pub $field: Option<$ty>,)*
@@ -2536,10 +2566,7 @@ fn denied(what: &str, p: &AbsPath) -> Result<(), String> {
     }
 }
 
-/// The host data roots an endpoint lets guests bind: absolute paths outside
-/// [`BIND_DENY`], comma- or whitespace-separated, never empty. Without one no
-/// host path is bound.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[orca_struct(eq, no_schema, verbatim)]
 #[serde(try_from = "String", into = "String")]
 pub struct BindRoots(Vec<AbsPath>);
 

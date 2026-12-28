@@ -31,19 +31,19 @@ const MIB: f64 = 1024.0 * 1024.0;
 pub const PVE_DEFAULT_MEMORY_MIB: u64 = 512;
 const TIMEFRAMES: [&str; 5] = ["hour", "day", "week", "month", "year"];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct MemoryThresholds {
-    /// RAM held back for the host itself.
+    #[orca(description = "RAM held back for the host itself.")]
     pub reserve_mib: u64,
-    /// RRD window for under-use: hour, day, week, month or year.
+    #[orca(description = "RRD window for under-use: hour, day, week, month or year.")]
     pub timeframe: String,
-    /// A guest averaging below this share of its allocation is under-used.
+    #[orca(description = "A guest averaging below this share of its allocation is under-used.")]
     pub idle_pct: f64,
-    /// Margin added to a guest's peak when suggesting a size.
+    #[orca(description = "Margin added to a guest's peak when suggesting a size.")]
     pub headroom_pct: f64,
-    /// Used RAM at or above this share of physical is pressure.
+    #[orca(description = "Used RAM at or above this share of physical is pressure.")]
     pub mem_pressure_pct: f64,
-    /// Used swap above this share of total swap is pressure.
+    #[orca(description = "Used swap above this share of total swap is pressure.")]
     pub swap_pressure_pct: f64,
 }
 
@@ -87,7 +87,7 @@ impl GuestMem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct GuestAllocRow {
     pub vmid: u64,
     pub name: String,
@@ -97,18 +97,18 @@ pub struct GuestAllocRow {
     pub onboot: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct AllocationReport {
     pub node: String,
     pub physical_mib: u64,
     pub reserve_mib: u64,
-    /// Sum over running and onboot guests.
+    #[orca(description = "Sum over running and onboot guests.")]
     pub allocated_mib: u64,
-    /// `physical - reserve - allocated`; negative when over-allocated.
+    #[orca(description = "`physical - reserve - allocated`; negative when over-allocated.")]
     pub headroom_mib: i64,
     pub over_allocated: bool,
     pub guests: Vec<GuestAllocRow>,
-    /// Stopped guests that do not start on boot; not in `allocated_mib`.
+    #[orca(description = "Stopped guests that do not start on boot; not in `allocated_mib`.")]
     pub stopped: Vec<GuestAllocRow>,
 }
 
@@ -205,7 +205,7 @@ pub fn rrd_mem_series(rrd: &Value) -> Series {
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct GuestUsage {
     pub vmid: u64,
     pub name: String,
@@ -215,21 +215,25 @@ pub struct GuestUsage {
     pub peak_mib: u64,
     pub avg_pct: f64,
     pub under_used: bool,
-    /// `peak * (1 + headroom)`, rounded up to 256 MiB, never above the allocation.
+    #[orca(
+        description = "`peak * (1 + headroom)`, rounded up to 256 MiB, never above the allocation."
+    )]
     pub suggested_mib: u64,
     pub reclaimable_mib: u64,
-    /// VM figures are the host's view and overstate use without a guest agent.
+    #[orca(
+        description = "VM figures are the host's view and overstate use without a guest agent."
+    )]
     pub estimate: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct UsageReport {
     pub node: String,
     pub timeframe: String,
     pub allocated_mib: u64,
-    /// Guests summed per RRD timestamp, then averaged.
+    #[orca(description = "Guests summed per RRD timestamp, then averaged.")]
     pub avg_mib: u64,
-    /// Highest per-timestamp sum of the guests' bucket maxima.
+    #[orca(description = "Highest per-timestamp sum of the guests' bucket maxima.")]
     pub peak_mib: u64,
     pub reclaimable_mib: u64,
     pub guests: Vec<GuestUsage>,
@@ -352,7 +356,7 @@ fn finding_under_used(scope: &str, node: &str, timeframe: &str, u: &GuestUsage) 
 
 // ── rule 3: live pressure ──────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct PressureReport {
     pub node: String,
     pub mem_used_mib: u64,
@@ -505,7 +509,7 @@ async fn rrd(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct NodeMemoryReport {
     pub endpoint: String,
     pub allocation: AllocationReport,
@@ -604,16 +608,16 @@ pub async fn diagnose_memory() -> Vec<Finding> {
 
 // ── read verb ──────────────────────────────────────────────────────────────
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct ProxmoxMemoryArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// One node; every online node when omitted.
+    #[orca(description = "One node; every online node when omitted.")]
     #[arg(long)]
     pub node: Option<String>,
     #[arg(long, default_value_t = 4096)]
     pub reserve_mib: u64,
-    /// RRD window for under-use: hour, day, week, month or year.
+    #[orca(description = "RRD window for under-use: hour, day, week, month or year.")]
     #[arg(long, default_value = "week")]
     pub timeframe: String,
     #[arg(long, default_value_t = 40.0)]
@@ -631,7 +635,7 @@ pub struct ProxmoxMemoryArgs {
     description = "Per-node memory: allocation vs physical (with host reserve), per-guest usage over an RRD window, and live RAM/swap pressure.",
     domain = "proxmox",
     verb = "memory",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn proxmox_memory(args: ProxmoxMemoryArgs, _ctx: &ToolCtx) -> Result<Vec<NodeMemoryReport>> {

@@ -14,18 +14,17 @@
 //! returns them directly to CLI/REST/MCP; the schema is what populates
 //! the OpenAPI spec + clap parsers + MCP tool definitions.
 
-use plugin_toolkit::prelude::{JsonSchema, Serialize};
-use serde::Deserialize;
+use plugin_toolkit::prelude::orca_struct;
 
 // ── /nodes ──────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct NodeListResponse {
     #[serde(default)]
     pub data: Vec<NodeEntry>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct NodeEntry {
     pub node: String,
     #[serde(default)]
@@ -44,13 +43,13 @@ pub struct NodeEntry {
 
 // ── /nodes/{node}/status ────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct NodeStatusResponse {
     #[serde(default)]
     pub data: NodeStatus,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct NodeStatus {
     #[serde(default)]
     pub uptime: u64,
@@ -70,7 +69,7 @@ pub struct NodeStatus {
     pub kversion: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct MemInfo {
     #[serde(default)]
     pub used: u64,
@@ -80,7 +79,7 @@ pub struct MemInfo {
     pub free: u64,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct DiskInfo {
     #[serde(default)]
     pub used: u64,
@@ -92,13 +91,13 @@ pub struct DiskInfo {
 
 // ── /cluster/resources?type=vm ──────────────────────────────────────────────
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct ClusterResourcesResponse {
     #[serde(default)]
     pub data: Vec<ClusterResourceEntry>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct ClusterResourceEntry {
     #[serde(default, rename = "type")]
     pub kind: String,
@@ -139,7 +138,7 @@ impl ClusterResourcesResponse {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[orca_struct(default, deserialize_only, no_schema, verbatim)]
 pub struct ClusterResource {
     #[serde(default)]
     pub id: String,
@@ -163,8 +162,14 @@ pub struct ClusterResource {
     pub tags: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[orca_struct(
+    copy,
+    default,
+    eq,
+    deserialize_only,
+    no_schema,
+    rename_all = "lowercase"
+)]
 pub enum ResourceType {
     Node,
     Storage,
@@ -191,13 +196,13 @@ pub fn cluster_resources(
 
 // ── /nodes/{node}/qemu | /nodes/{node}/lxc ──────────────────────────────────
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct GuestListResponse {
     #[serde(default)]
     pub data: Vec<GuestListEntry>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct GuestListEntry {
     #[serde(default)]
     pub vmid: u64,
@@ -219,13 +224,13 @@ pub struct GuestListEntry {
 
 // ── /nodes/{node}/{kind}/{vmid}/status/current ──────────────────────────────
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct GuestStatusResponse {
     #[serde(default)]
     pub data: GuestStatus,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct GuestStatus {
     #[serde(default)]
     pub status: String,
@@ -251,13 +256,13 @@ pub struct GuestStatus {
 
 // ── /nodes/{node}/{kind}/{vmid}/snapshot ────────────────────────────────────
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct SnapshotListResponse {
     #[serde(default)]
     pub data: Vec<SnapshotEntry>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct SnapshotEntry {
     pub name: String,
     #[serde(default)]
@@ -272,13 +277,13 @@ pub struct SnapshotEntry {
 
 // ── /cluster/backup ─────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct BackupListResponse {
     #[serde(default)]
     pub data: Vec<BackupJob>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct BackupJob {
     pub id: String,
     #[serde(default)]
@@ -299,40 +304,44 @@ pub struct BackupJob {
 
 // ── /nodes/{node}/journal ───────────────────────────────────────────────────
 
-/// Optional filters for `Client::journal`. All `None` → default window.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(
+    default,
+    verbatim,
+    description = "Optional filters for `Client::journal`. All `None` → default window."
+)]
 pub struct JournalQuery {
-    /// Unix timestamp lower bound.
+    #[orca(description = "Unix timestamp lower bound.")]
     #[serde(default)]
     pub since: Option<u64>,
-    /// Unix timestamp upper bound.
+    #[orca(description = "Unix timestamp upper bound.")]
     #[serde(default)]
     pub until: Option<u64>,
-    /// Cap on lines returned from the tail.
+    #[orca(description = "Cap on lines returned from the tail.")]
     #[serde(default)]
     pub lastentries: Option<u32>,
-    /// Narrow to one unit / service name.
+    #[orca(description = "Narrow to one unit / service name.")]
     #[serde(default)]
     pub service: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct JournalResponse {
-    /// Journal lines, oldest first. Proxmox returns
-    /// `{ "data": ["line1", "line2", ...] }`.
+    #[orca(
+        description = "Journal lines, oldest first. Proxmox returns `{ \"data\": [\"line1\", \"line2\", ...] }`."
+    )]
     #[serde(default)]
     pub data: Vec<String>,
 }
 
 // ── /nodes/{node}/lxc/{vmid}/exec ───────────────────────────────────────────
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct ExecResponse {
     #[serde(default)]
     pub data: ExecResult,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct ExecResult {
     #[serde(default, rename = "exit-code")]
     pub exit_code: i32,
@@ -344,9 +353,9 @@ pub struct ExecResult {
 
 // ── Task UPID (snapshot_create, lxc_exec, lifecycle) ────────────────────────
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct UpidResponse {
-    /// Proxmox returns the new task's UPID as a bare string in `data`.
+    #[orca(description = "Proxmox returns the new task's UPID as a bare string in `data`.")]
     #[serde(default)]
     pub data: Option<String>,
 }

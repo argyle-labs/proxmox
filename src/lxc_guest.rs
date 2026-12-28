@@ -39,8 +39,8 @@ pub fn unsupported(vmid: u64) -> anyhow::Error {
 
 pub const UNSUPPORTED: &str = "unsupported: needs in-guest orca member (the PVE REST API cannot exec in or write files into an LXC)";
 
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[orca_struct(default, deserialize_only, no_schema, rename_all = "camelCase")]
+#[serde(default)]
 struct ExecOutput {
     exit_code: Option<i64>,
     stdout: String,

@@ -41,8 +41,8 @@ pub mod unit_provider;
 pub const API_SURFACE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/proxmox.api-surface.json"));
 
+use plugin_toolkit::prelude::orca_struct;
 use plugin_toolkit::reqwest;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Clone)]
@@ -105,7 +105,7 @@ pub enum ProxmoxError {
     Transport(String),
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[orca_struct(copy, no_schema, verbatim)]
 pub enum ProxmoxAction {
     Start,
     Stop,
@@ -163,7 +163,7 @@ impl std::str::FromStr for ProxmoxAction {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[orca_struct(no_schema, verbatim)]
 pub struct ProxmoxActionResult {
     pub node: String,
     pub vmid: u64,
@@ -198,7 +198,7 @@ pub async fn fetch_guest_config(
         .text()
         .await
         .map_err(|e| ProxmoxError::Transport(e.to_string()))?;
-    #[derive(serde::Deserialize)]
+    #[orca_struct(deserialize_only, no_schema, verbatim)]
     struct Envelope {
         #[serde(default)]
         data: serde_json::Map<String, serde_json::Value>,

@@ -39,7 +39,7 @@ use openapiv3::{
     RequestBody, Response, Responses, Schema, SchemaData, SchemaKind, StatusCode, StringType, Type,
     VariantOrUnknownOrEmpty,
 };
-use serde::Deserialize;
+use plugin_toolkit::prelude::orca_struct;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Top-level parser. Accepts either:
@@ -125,7 +125,7 @@ pub fn strip_apidoc_prefix(raw: &str) -> &str {
 
 // ── PVE schema dialect (deserialize) ────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 struct PveNode {
     path: String,
     #[serde(default)]
@@ -134,7 +134,7 @@ struct PveNode {
     children: Vec<PveNode>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 struct PveMethod {
     #[serde(default)]
     name: Option<String>,
@@ -146,32 +146,20 @@ struct PveMethod {
     returns: Option<PveSchema>,
 }
 
-#[derive(Debug, Default, Deserialize, Clone)]
+#[orca_struct(default, deserialize_only, no_schema, verbatim)]
 struct PveSchema {
     #[serde(default, rename = "type")]
     ty: Option<PveType>,
     #[serde(default)]
     description: Option<String>,
-    /// `1` = NOT required (opposite of OpenAPI's `required[]`). Proxmox
-    /// inconsistently emits `1` (int) or `"1"` (string) across endpoints.
     #[serde(default)]
     optional: Option<PveFlag>,
-    /// Proxmox `format` is overloaded: usually a string like `pve-vmid`,
-    /// but for compound parameters it's a nested schema describing
-    /// sub-fields (e.g. corosync `link[n]` where the format object
-    /// describes `address`, `priority`, etc.). We preserve the string
-    /// case and drop the compound case — OpenAPI has no equivalent.
     #[serde(default)]
     format: Option<PveFormat>,
     #[serde(default)]
     items: Option<Box<PveSchema>>,
     #[serde(default)]
     properties: Option<BTreeMap<String, PveSchema>>,
-    /// PVE enums can be strings (`"applet"|"vv"|…`) or integers
-    /// (`0|1|2`). Strings map straight into OpenAPI; integer enums
-    /// would need a separate `IntegerType { enumeration }` path that
-    /// progenitor doesn't currently exploit, so we accept them but
-    /// don't propagate.
     #[serde(default, rename = "enum")]
     enum_values: Option<PveEnumValues>,
     #[serde(default)]
@@ -186,16 +174,14 @@ struct PveSchema {
     pattern: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 #[serde(untagged)]
 enum PveType {
     Single(String),
     Multi(Vec<String>),
 }
 
-/// PVE boolean-ish flag. Proxmox inconsistently emits `1` (int) or `"1"`
-/// (string) for fields like `optional`, `protected`, `allowtoken`.
-#[derive(Debug, Deserialize, Clone)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 #[serde(untagged)]
 enum PveFlag {
     Int(u8),
@@ -211,9 +197,7 @@ impl PveFlag {
     }
 }
 
-/// PVE numeric bound. Proxmox sometimes stringifies `minimum`/`maximum`
-/// (e.g. `"minimum": "0"`); accept both shapes and normalize to f64.
-#[derive(Debug, Deserialize, Clone)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 #[serde(untagged)]
 enum PveNumber {
     Int(i64),
@@ -237,14 +221,10 @@ impl PveNumber {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 #[serde(untagged)]
 enum PveFormat {
-    /// A simple format name like `"pve-vmid"` or `"ipv4"`.
     Str(String),
-    /// A nested format object — Proxmox uses this for compound
-    /// `link[n]`-style parameters. We can't represent it in OpenAPI;
-    /// the IgnoredAny consumes the tree without allocating.
     Compound(serde::de::IgnoredAny),
 }
 
@@ -264,11 +244,10 @@ impl PveSchema {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 #[serde(untagged)]
 enum PveEnumValues {
     Strings(Vec<String>),
-    /// Numeric (or mixed) enum — dropped on the OpenAPI side.
     Other(serde::de::IgnoredAny),
 }
 

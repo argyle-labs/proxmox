@@ -118,34 +118,37 @@ pub fn app_for(hostname: &str) -> Option<&'static AppProfile> {
         .find(|p| p.matches.iter().any(|m| h.contains(m)))
 }
 
-/// Where a path lives.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", tag = "kind")]
+#[orca_struct(eq, rename_all = "snake_case", description = "Where a path lives.")]
+#[serde(tag = "kind")]
 pub enum Location {
     Rootfs,
     Volume {
         key: String,
         volid: String,
-        /// `backup=1` is set, so vzdump includes it.
+        #[orca(description = "`backup=1` is set, so vzdump includes it.")]
         in_vzdump: bool,
     },
     Bind {
         key: String,
-        /// The path on the node that holds the data.
+        #[orca(description = "The path on the node that holds the data.")]
         host_path: String,
     },
 }
 
-/// How a path gets backed up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[orca_struct(
+    copy,
+    eq,
+    rename_all = "snake_case",
+    description = "How a path gets backed up."
+)]
 pub enum Method {
-    /// The guest's vzdump archive, to any backup storage including PBS.
+    #[orca(description = "The guest's vzdump archive, to any backup storage including PBS.")]
     Vzdump,
-    /// The `lxc-bind` kind copies the host path. Never PBS: PBS only receives
-    /// vzdump archives, and vzdump skips bind mounts.
+    #[orca(
+        description = "The `lxc-bind` kind copies the host path. Never PBS: PBS only receives vzdump archives, and vzdump skips bind mounts."
+    )]
     HostCapture,
-    /// Nothing captures it.
+    #[orca(description = "Nothing captures it.")]
     Uncovered,
 }
 
@@ -161,29 +164,30 @@ pub fn method_for(loc: &Location) -> Method {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct DataPathPlan {
     pub path: String,
     pub location: Location,
     pub method: Method,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct MountPlan {
     pub key: String,
     pub source: String,
     pub target: String,
     pub bind: bool,
     pub read_only: bool,
-    /// App data paths inside this mount.
+    #[orca(description = "App data paths inside this mount.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_paths: Vec<String>,
-    /// `HostCapture` only when app state lives here; a bind with no known app
-    /// state is bulk data and stays `Uncovered` (backups are config-only).
+    #[orca(
+        description = "`HostCapture` only when app state lives here; a bind with no known app state is bulk data and stays `Uncovered` (backups are config-only)."
+    )]
     pub method: Method,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct GuestPlan {
     pub node: String,
     pub vmid: u64,
@@ -677,9 +681,9 @@ pub fn diagnose_bind_mounts() -> Vec<Finding> {
 
 // ── proxmox.lxc_data.plan ───────────────────────────────────────────────────
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct LxcDataPlanArgs {
-    /// Limit to one container.
+    #[orca(description = "Limit to one container.")]
     #[arg(long)]
     #[serde(default)]
     pub ctid: Option<u64>,
@@ -690,7 +694,7 @@ pub struct LxcDataPlanArgs {
     description = "Per container on this node: its mounts, the app's data paths, where each lives (rootfs / volume / bind) and how it is backed up (vzdump / lxc-bind host capture / uncovered). Read-only; empty off a PVE node.",
     domain = "proxmox",
     verb = "lxc_data.plan",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn proxmox_lxc_data_plan(args: LxcDataPlanArgs, _ctx: &ToolCtx) -> Result<Vec<GuestPlan>> {

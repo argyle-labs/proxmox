@@ -57,43 +57,49 @@ fn check_idmap_line(line: &str) -> Result<()> {
     Ok(())
 }
 
-/// A host bind and what the conversion does with it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(
+    eq,
+    rename_all = "camelCase",
+    description = "A host bind and what the conversion does with it."
+)]
 pub struct HostBind {
     pub key: String,
     pub source: String,
     pub target: String,
-    /// Why the endpoint's bind roots refuse it, when they do.
+    #[orca(description = "Why the endpoint's bind roots refuse it, when they do.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }
 
-/// A `devN` passthrough.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim, description = "A `devN` passthrough.")]
 pub struct DevicePassthrough {
     pub key: String,
     pub value: String,
     pub note: String,
 }
 
-/// A raw `lxc.*` line in the current config.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(
+    eq,
+    verbatim,
+    description = "A raw `lxc.*` line in the current config."
+)]
 pub struct RawKey {
     pub key: String,
     pub value: String,
     pub safe: bool,
 }
 
-/// Something the conversion leaves in place that only the operator can
-/// accept, named by `item` (`lxc.apparmor.profile`, `mp0`, …).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(
+    eq,
+    verbatim,
+    description = "Something the conversion leaves in place that only the operator can accept, named by `item` (`lxc.apparmor.profile`, `mp0`, …)."
+)]
 pub struct Gap {
     pub item: String,
     pub why: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct Carried {
     pub lxc: Vec<(String, String)>,
     pub rootfs: Option<String>,
@@ -148,21 +154,23 @@ impl Carried {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(eq, rename_all = "camelCase")]
 pub struct UnprivilegedPlan {
     pub vmid: u64,
     pub node: String,
-    /// The config digest the plan was made from; execution refuses if it moved.
+    #[orca(
+        description = "The config digest the plan was made from; execution refuses if it moved."
+    )]
     pub digest: Option<String>,
     pub already_unprivileged: bool,
     pub target_idmap: Vec<String>,
-    /// The idmap the restore applies.
+    #[orca(description = "The idmap the restore applies.")]
     pub applied_idmap: Vec<String>,
-    /// Set when the restore cannot apply `target_idmap`; accepted with
-    /// `acceptIdmapGap`.
+    #[orca(
+        description = "Set when the restore cannot apply `target_idmap`; accepted with `acceptIdmapGap`."
+    )]
     pub idmap_gap: Option<String>,
-    /// Each accepted only by naming its `item` in `acceptDangerous`.
+    #[orca(description = "Each accepted only by naming its `item` in `acceptDangerous`.")]
     pub dangerous: Vec<Gap>,
     pub features: String,
     pub features_dropped: Vec<String>,
@@ -172,8 +180,9 @@ pub struct UnprivilegedPlan {
     pub carried: Carried,
     pub restore_mounts: Vec<(String, String)>,
     pub steps: Vec<String>,
-    /// sha256 of everything above; execution must echo it as `planDigest`,
-    /// so an accepted item covers exactly the value the dry run showed.
+    #[orca(
+        description = "sha256 of everything above; execution must echo it as `planDigest`, so an accepted item covers exactly the value the dry run showed."
+    )]
     pub plan_digest: String,
 }
 
@@ -409,13 +418,12 @@ fn audit(caller: &str, vmid: u64, step: &str, outcome: &str) {
     tracing::info!(target: "audit", provider = "proxmox", caller, vmid, step, outcome, "guest.unprivileged");
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(eq, rename_all = "camelCase")]
 pub struct UnprivilegedApplied {
     pub vmid: u64,
     pub backup: String,
     pub accepted: Vec<Gap>,
-    /// Set when the archive could not be unprotected afterwards.
+    #[orca(description = "Set when the archive could not be unprotected afterwards.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -838,43 +846,44 @@ impl ConvertIo for PveConvert {
     }
 }
 
-/// The conversion as planned, and the dry-run plan or what was applied.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(
+    verbatim,
+    description = "The conversion as planned, and the dry-run plan or what was applied."
+)]
 pub struct UnprivilegedResult {
     pub conversion: UnprivilegedPlan,
     pub outcome: Change<UnprivilegedApplied>,
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(args, no_default, rename_all = "camelCase")]
 pub struct GuestUnprivilegedArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// LXC container id.
+    #[orca(description = "LXC container id.")]
     #[arg(long)]
     pub vmid: u64,
-    /// Wanted idmap lines (`u|g <ct> <host> <count>`); defaults to the fleet
-    /// mapping that passes uid 99 and gid 100 through.
+    #[orca(
+        description = "Wanted idmap lines (`u|g <ct> <host> <count>`); defaults to the fleet mapping that passes uid 99 and gid 100 through."
+    )]
     #[arg(long = "idmap")]
     #[serde(default)]
     pub idmap: Vec<String>,
-    /// Backup storage; defaults to the node's first backup storage.
+    #[orca(description = "Backup storage; defaults to the node's first backup storage.")]
     #[arg(long)]
     pub storage: Option<String>,
-    /// Convert although the restore applies PVE's default idmap.
+    #[orca(description = "Convert although the restore applies PVE's default idmap.")]
     #[arg(long)]
     #[serde(default)]
     pub accept_idmap_gap: bool,
-    /// Each dangerous plan item (`lxc.apparmor.profile`, `mp0`, …) accepted by name.
+    #[orca(
+        description = "Each dangerous plan item (`lxc.apparmor.profile`, `mp0`, …) accepted by name."
+    )]
     #[arg(long = "accept-dangerous")]
     #[serde(default)]
     pub accept_dangerous: Vec<String>,
-    /// The `planDigest` of the dry run being executed.
+    #[orca(description = "The `planDigest` of the dry run being applied.")]
     #[arg(long)]
     pub plan_digest: Option<String>,
-    #[arg(long)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
 /// The endpoint's bind-roots verdict on a host path, read on the CT's node.
@@ -896,10 +905,11 @@ fn bind_check_for(endpoint: &str, node: &str) -> impl Fn(&AbsPath) -> Result<(),
 
 #[orca_tool(
     id = "01a26423-0102-7b9f-9017-d4b0e7fe8c2e",
-    description = "[MUTATES STATE] Convert a privileged LXC to unprivileged: stop, back up the stopped CT (archive protected throughout), restore with `unprivileged=1` (PVE shifts rootfs and volume ownership), refuse unless the restored `lxc.*`/`mpN`/`devN` match the plan, start and check it runs; any failure after the backup stops the CT and restores the original. Host-path binds are never shifted. Executing needs `acceptIdmapGap` when the restore cannot apply the wanted idmap, each dangerous item named in `acceptDangerous`, and the dry run's `planDigest`. The CT ends in the power state it started in.",
+    description = "[MUTATES STATE] Convert a privileged LXC to unprivileged: stop, back up the stopped CT (archive protected throughout), restore with `unprivileged=1` (PVE shifts rootfs and volume ownership), refuse unless the restored `lxc.*`/`mpN`/`devN` match the plan, start and check it runs; any failure after the backup stops the CT and restores the original. Host-path binds are never shifted. Applying needs `acceptIdmapGap` when the restore cannot apply the wanted idmap, each dangerous item named in `acceptDangerous`, and the dry run's `planDigest`. The CT ends in the power state it started in.",
     domain = "proxmox",
     verb = "guest.unprivileged",
-    execute_gated = true,
+    core_planned = false,
+    dry_run_aware = true,
     role = "admin"
 )]
 pub(crate) async fn proxmox_guest_unprivileged(
@@ -936,7 +946,7 @@ pub(crate) async fn proxmox_guest_unprivileged(
         &idmap,
         &bind_check_for(&args.endpoint, &ct.node),
     )?;
-    if !args.execute || p.already_unprivileged {
+    if ctx.dry_run() || p.already_unprivileged {
         let changes = p
             .steps
             .iter()
@@ -956,7 +966,7 @@ pub(crate) async fn proxmox_guest_unprivileged(
         });
     }
     let caller = ctx.relay_caller();
-    crate::execute::authorize_execute(TOOL, caller.as_ref())?;
+    crate::execute::authorize_apply(TOOL, caller.as_ref())?;
     check_accepted(
         &p,
         args.plan_digest.as_deref(),

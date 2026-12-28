@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use plugin_toolkit::prelude::orca_struct;
 
 #[derive(Debug, Clone)]
 pub struct ClusterStatus {
@@ -21,8 +21,7 @@ pub struct ClusterNode {
     pub local: Option<bool>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[orca_struct(deserialize_only, no_schema, rename_all = "lowercase")]
 enum StatusItemType {
     Cluster,
     Node,
@@ -30,7 +29,7 @@ enum StatusItemType {
     Other,
 }
 
-#[derive(Deserialize)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 struct StatusItem {
     #[serde(rename = "type")]
     type_: StatusItemType,

@@ -10,8 +10,7 @@ use crate::pve_config::{
     DriveSource, LxcConfig, LxcConfigModel, MountSource, PveStr, QemuConfig, QemuConfigModel,
 };
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(args, no_default, rename_all = "camelCase")]
 pub struct GuestConfigArgs {
     #[arg(long)]
     pub endpoint: String,
@@ -19,66 +18,70 @@ pub struct GuestConfigArgs {
     pub vmid: u64,
 }
 
-/// A guest's config as its typed model, shaped to be a provider's typed
-/// `<kind>.detail` payload.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(
+    rename_all = "camelCase",
+    description = "A guest's config as its typed model, shaped to be a provider's typed `<kind>.detail` payload."
+)]
 pub struct GuestDetail {
     pub endpoint: String,
     pub node: String,
     pub vmid: u64,
-    /// Whether host paths and free-form fields are shown in full: admins only.
+    #[orca(
+        description = "Whether host paths and free-form fields are shown in full: admins only."
+    )]
     pub full: bool,
     pub config: TypedConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub isolation: Option<LxcIsolation>,
-    /// Every mount, typed as `proxmox.guest.mounts` reports it.
+    #[orca(description = "Every mount, typed as `proxmox.guest.mounts` reports it.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<MountView>,
-    /// For non-admins, each host passthrough or host-specific key the config
-    /// sets, as its key and class only.
+    #[orca(
+        description = "For non-admins, each host passthrough or host-specific key the config sets, as its key and class only."
+    )]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passthrough: Vec<PassthroughView>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct PassthroughView {
     pub key: String,
     pub class: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[orca_struct(rename_all = "lowercase")]
 pub enum TypedConfig {
     Lxc(Box<LxcConfigModel>),
     Qemu(Box<QemuConfigModel>),
 }
 
-/// One `lxc.idmap` line: `count` ids from `container_start` map to
-/// `host_start` on the host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(
+    eq,
+    rename_all = "camelCase",
+    description = "One `lxc.idmap` line: `count` ids from `container_start` map to `host_start` on the host."
+)]
 pub struct IdmapEntry {
-    /// `u` or `g`.
+    #[orca(description = "`u` or `g`.")]
     pub kind: String,
     pub container_start: u32,
     pub host_start: u32,
     pub count: u32,
 }
 
-/// An `lxc.cgroup*.devices.allow|deny` rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(
+    eq,
+    verbatim,
+    description = "An `lxc.cgroup*.devices.allow|deny` rule."
+)]
 pub struct DeviceRule {
     pub action: String,
     pub rule: String,
 }
 
-/// A `devN` passthrough.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(eq, rename_all = "camelCase", description = "A `devN` passthrough.")]
 pub struct DevicePassthrough {
     pub key: String,
-    /// The host device path; admins only.
+    #[orca(description = "The host device path; admins only.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,10 +94,11 @@ pub struct DevicePassthrough {
     pub mode: Option<String>,
 }
 
-/// What separates an LXC from its host. Non-admins get no idmap ranges,
-/// device rules or AppArmor/seccomp profile names.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(
+    eq,
+    rename_all = "camelCase",
+    description = "What separates an LXC from its host. Non-admins get no idmap ranges, device rules or AppArmor/seccomp profile names."
+)]
 pub struct LxcIsolation {
     pub privileged: bool,
     pub idmap: Vec<IdmapEntry>,
@@ -108,7 +112,7 @@ pub struct LxcIsolation {
     pub keyctl: bool,
     pub nesting: bool,
     pub fuse: bool,
-    /// Filesystems `features: mount=` allows.
+    #[orca(description = "Filesystems `features: mount=` allows.")]
     pub mount: Vec<String>,
 }
 
@@ -499,9 +503,10 @@ pub fn guest_detail(endpoint: &str, vmid: u64, full: bool) -> Result<GuestDetail
     })
 }
 
-/// The PVE config as PVE returns it, `cipassword` masked. Admin only.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(
+    rename_all = "camelCase",
+    description = "The PVE config as PVE returns it, `cipassword` masked. Admin only."
+)]
 pub struct RawGuestConfig {
     pub endpoint: String,
     pub node: String,
@@ -546,7 +551,7 @@ fn shows_host_detail(ctx: &ToolCtx) -> bool {
     description = "A VM or LXC's config as its typed model, by vmid; the node is resolved from cluster resources. Admins see host paths, device paths, raw `lxc.*` lines, descriptions, hook scripts, QEMU `args`/`cicustom`/`smbios1` and MACs; everyone else sees each host path's class only. Credentials are always redacted. An LXC also gets its isolation (idmap, device rules and passthrough, AppArmor, seccomp, caps, features) and every mount.",
     domain = "proxmox",
     verb = "guest.config",
-    execute_gated = false,
+    core_planned = false,
     role = "read",
     tool_callable = true,
     reaches = [
@@ -567,7 +572,7 @@ pub(crate) async fn proxmox_guest_config(
     description = "Read a VM or LXC's PVE config as PVE returns it, for debugging. Admin only, and not callable through `tool.call`.",
     domain = "proxmox",
     verb = "guest.config_raw",
-    execute_gated = false,
+    core_planned = false,
     role = "admin",
     reaches = [
         "proxmox.get_resources_cluster_resources",

@@ -30,11 +30,11 @@ use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::guest_exec::{
     ExecOutput, ExecRequest, GuestExec, GuestRef, OutputTruncation, WriteFileRequest,
 };
+use plugin_toolkit::prelude::orca_struct;
 
 use anyhow::{Context, Result, anyhow, bail};
 use plugin_toolkit::api;
 use plugin_toolkit::serde_json::json;
-use serde::Deserialize;
 use std::time::{Duration, Instant};
 
 /// Registry name this backend registers under (the `guest_exec` provider key).
@@ -49,12 +49,12 @@ pub const REACHES: [&str; 3] = [EXEC_OP, EXEC_STATUS_OP, FILE_WRITE_OP];
 const INPUT_DATA_MAX: usize = 65536;
 const FILE_CONTENT_MAX: usize = 61440;
 
-#[derive(Deserialize)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 struct ExecStarted {
     pid: i64,
 }
 
-#[derive(Deserialize)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 struct ExecStatus {
     exited: bool,
     exitcode: Option<i64>,

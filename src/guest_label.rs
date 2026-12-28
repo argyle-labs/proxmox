@@ -177,7 +177,7 @@ const GENERIC_NAMES: &[&str] = &[
     "localhost",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct GuestLabels {
     pub tags: Vec<String>,
     pub description: String,
@@ -466,7 +466,7 @@ pub(crate) fn guests(endpoint: &str, node: Option<&str>) -> Result<Vec<Located>>
         .collect())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct GuestLabelRow {
     pub endpoint: String,
     pub node: String,
@@ -544,23 +544,23 @@ fn audit_endpoint(
     Ok((rows, failures))
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct GuestLabelAuditArgs {
-    /// Registered endpoint. Omit to audit every enabled endpoint.
+    #[orca(description = "Registered endpoint. Omit to audit every enabled endpoint.")]
     #[arg(long)]
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Limit to one node.
+    #[orca(description = "Limit to one node.")]
     #[arg(long)]
     #[serde(default)]
     pub node: Option<String>,
-    /// Include guests with no issues.
+    #[orca(description = "Include guests with no issues.")]
     #[arg(long)]
     #[serde(default)]
     pub all: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct GuestLabelAudit {
     pub guests: Vec<GuestLabelRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -572,7 +572,7 @@ pub struct GuestLabelAudit {
     description = "List every VM and LXC missing tags or a description, or with a default or unclear name, with its current tags, name, whether it has a description and an orca block, orca unit id and the tags `proxmox.guest.label.apply` would add.",
     domain = "proxmox",
     verb = "guest.label.audit",
-    execute_gated = false,
+    core_planned = false,
     role = "read",
     tool_callable = true,
     reaches = [
@@ -610,45 +610,45 @@ async fn proxmox_guest_label_audit(
     Ok(out)
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct GuestLabelApplyArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// Guest ids (VM or LXC) to label.
+    #[orca(description = "Guest ids (VM or LXC) to label.")]
     #[arg(long)]
     #[serde(default)]
     pub vmid: Vec<u64>,
-    /// Label every guest on the endpoint (or `node`).
+    #[orca(description = "Label every guest on the endpoint (or `node`).")]
     #[arg(long)]
     #[serde(default)]
     pub all: bool,
-    /// Limit `all` to one node.
+    #[orca(description = "Limit `all` to one node.")]
     #[arg(long)]
     #[serde(default)]
     pub node: Option<String>,
-    /// Role tag; derived from the guest name or tags when omitted.
+    #[orca(description = "Role tag; derived from the guest name or tags when omitted.")]
     #[arg(long)]
     #[serde(default)]
     pub role: Option<String>,
-    /// What the service is, for the description.
+    #[orca(description = "What the service is, for the description.")]
     #[arg(long)]
     #[serde(default)]
     pub service: Option<String>,
-    /// Orca stack, tagged `stack-<stack>`.
+    #[orca(description = "Orca stack, tagged `stack-<stack>`.")]
     #[arg(long)]
     #[serde(default)]
     pub stack: Option<String>,
-    /// Extra tags (orca unit tags and the like).
+    #[orca(description = "Extra tags (orca unit tags and the like).")]
     #[arg(long)]
     #[serde(default)]
     pub tags: Vec<String>,
-    /// New clean name; only with a single `vmid`.
+    #[orca(description = "New clean name; only with a single `vmid`.")]
     #[arg(long)]
     #[serde(default)]
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct GuestLabelChange {
     pub node: String,
     pub kind: String,

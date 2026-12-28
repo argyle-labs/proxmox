@@ -45,7 +45,7 @@ fn grow_bytes(grow_gib: u64) -> Result<u64> {
         .ok_or_else(|| anyhow!("`grow_gib` {grow_gib} overflows"))
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct DiskGrowOutcome {
     pub endpoint: String,
     pub node: String,
@@ -55,17 +55,19 @@ pub struct DiskGrowOutcome {
     pub volume: String,
     pub storage: String,
     pub grow_gib: u64,
-    /// The thin pool before the grow; absent when the storage is not LVM-thin.
+    #[orca(
+        description = "The thin pool before the grow; absent when the storage is not LVM-thin."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolCommit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<MetadataUsage>,
-    /// Whether `force` overrode an overcommit refusal.
+    #[orca(description = "Whether `force` overrode an overcommit refusal.")]
     pub forced: bool,
-    /// Set when the pool re-read after the resize is past a limit or failed.
+    #[orca(description = "Set when the pool re-read after the resize is past a limit or failed.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// What is left for the operator after the block device grew.
+    #[orca(description = "What is left for the operator after the block device grew.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<String>,
 }
@@ -266,25 +268,27 @@ pub async fn grow_disk(
     })
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct GuestDiskGrowArgs {
     #[arg(long)]
     pub endpoint: String,
     #[arg(long)]
     pub node: String,
-    /// QEMU VM id.
+    #[orca(description = "QEMU VM id.")]
     #[arg(long)]
     pub vmid: Option<u64>,
-    /// LXC container id.
+    #[orca(description = "LXC container id.")]
     #[arg(long)]
     pub ctid: Option<u64>,
-    /// Config key of the disk (`rootfs`, `mp0`, `scsi0`, …).
+    #[orca(description = "Config key of the disk (`rootfs`, `mp0`, `scsi0`, …).")]
     #[arg(long)]
     pub disk: String,
-    /// GiB to add to the disk.
+    #[orca(description = "GiB to add to the disk.")]
     #[arg(long)]
     pub grow_gib: u64,
-    /// Grow past the thin pool overcommit refusal; never past the data usage limit.
+    #[orca(
+        description = "Grow past the thin pool overcommit refusal; never past the data usage limit."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub force: bool,

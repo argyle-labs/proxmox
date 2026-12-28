@@ -50,23 +50,22 @@ const DEPLOY_PREFIX: &str = "proxmox.__deploy";
 
 // ── Config row (plugin-owned table) ─────────────────────────────────────────
 
-/// One configured Proxmox deploy target: the placement + sizing a guest is
-/// provisioned with. Keyed by `(endpoint, kind)` — the same endpoint offers a
-/// distinct target for `lxc` vs `vm`. Persisted in `proxmox_deploy_target`; the
-/// synthetic `id` column is `"{endpoint}/{kind}"`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(
+    verbatim,
+    description = "One configured Proxmox deploy target: the placement + sizing a guest is provisioned with. Keyed by `(endpoint, kind)` — the same endpoint offers a distinct target for `lxc` vs `vm`. Persisted in `proxmox_deploy_target`; the synthetic `id` column is `\"{endpoint}/{kind}\"`."
+)]
 pub struct DeployTargetRow {
-    /// Registered proxmox endpoint the guest is provisioned on.
+    #[orca(description = "Registered proxmox endpoint the guest is provisioned on.")]
     pub endpoint: String,
-    /// `lxc` or `vm`.
+    #[orca(description = "`lxc` or `vm`.")]
     pub kind: String,
-    /// Proxmox node the guest lands on.
+    #[orca(description = "Proxmox node the guest lands on.")]
     pub node: String,
-    /// Storage pool for the guest's root volume.
+    #[orca(description = "Storage pool for the guest's root volume.")]
     pub storage: String,
-    /// CPU cores to allocate.
+    #[orca(description = "CPU cores to allocate.")]
     pub cores: u32,
-    /// Memory to allocate, in megabytes.
+    #[orca(description = "Memory to allocate, in megabytes.")]
     pub memory_mb: u64,
 }
 
@@ -212,19 +211,19 @@ fn normalize_kind(kind: &str) -> Result<&'static str> {
 
 // ── Config tools: proxmox.deploy_target_{upsert,list,delete} ────────────────
 
-#[derive(clap::Args, Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct DeployTargetUpsertArgs {
-    /// Registered proxmox endpoint the guest is provisioned on.
+    #[orca(description = "Registered proxmox endpoint the guest is provisioned on.")]
     pub endpoint: String,
-    /// `lxc` or `vm`.
+    #[orca(description = "`lxc` or `vm`.")]
     pub kind: String,
-    /// Proxmox node the guest lands on.
+    #[orca(description = "Proxmox node the guest lands on.")]
     pub node: String,
-    /// Storage pool for the guest's root volume.
+    #[orca(description = "Storage pool for the guest's root volume.")]
     pub storage: String,
-    /// CPU cores to allocate.
+    #[orca(description = "CPU cores to allocate.")]
     pub cores: u32,
-    /// Memory to allocate, in megabytes.
+    #[orca(description = "Memory to allocate, in megabytes.")]
     pub memory_mb: u64,
 }
 
@@ -259,7 +258,7 @@ pub(crate) async fn deploy_target_upsert(
     Ok(row)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct DeployTargetListResult {
     pub targets: Vec<DeployTargetRow>,
 }
@@ -269,7 +268,7 @@ pub struct DeployTargetListResult {
     description = "List every configured Proxmox deploy target.",
     domain = "proxmox",
     verb = "deploy_target_list",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn deploy_target_list(
@@ -281,16 +280,16 @@ async fn deploy_target_list(
     })
 }
 
-#[derive(clap::Args, Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+#[orca_struct(args, verbatim)]
 pub struct DeployTargetListArgs {}
 
-#[derive(clap::Args, Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct DeployTargetDeleteArgs {
     pub endpoint: String,
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct DeployTargetDeleteResult {
     pub removed: bool,
 }

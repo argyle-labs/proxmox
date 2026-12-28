@@ -30,8 +30,8 @@ const PRUNE_KEYS: [&str; 7] = [
 const MODES: [&str; 3] = ["snapshot", "suspend", "stop"];
 const COMPRESS: [&str; 5] = ["0", "1", "gzip", "lzo", "zstd"];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case", tag = "kind")]
+#[orca_struct(eq, rename_all = "snake_case")]
+#[serde(tag = "kind")]
 pub enum Selection {
     Vmids { vmids: Vec<u64> },
     All { exclude: Vec<u64> },
@@ -53,7 +53,7 @@ fn join_ids(ids: &[u64]) -> String {
     ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct BackupJob {
     pub id: String,
     pub enabled: bool,
@@ -63,7 +63,7 @@ pub struct BackupJob {
     pub storage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
-    /// The job only runs on this node.
+    #[orca(description = "The job only runs on this node.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,7 +72,7 @@ pub struct BackupJob {
     pub compress: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes_template: Option<String>,
-    /// Canonical `keep-*=N` list; `None` means the storage's own retention.
+    #[orca(description = "Canonical `keep-*=N` list; `None` means the storage's own retention.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prune_backups: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -230,7 +230,7 @@ pub struct JobSpec {
     pub comment: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct FieldChange {
     pub field: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -443,7 +443,7 @@ fn planned_changes(id: &str, w: &JobWrite) -> Vec<PlannedChange> {
         .collect()
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct BackupJobListArgs {
     #[arg(long)]
     pub endpoint: String,
@@ -454,7 +454,7 @@ pub struct BackupJobListArgs {
     description = "List the cluster's scheduled vzdump jobs.",
     domain = "proxmox",
     verb = "backup_job.list",
-    execute_gated = false,
+    core_planned = false,
     role = "read"
 )]
 async fn proxmox_backup_job_list(
@@ -468,66 +468,65 @@ fn default_prune() -> String {
     DEFAULT_PRUNE.to_string()
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct BackupJobUpsertArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// Job id. Created when no job has it.
+    #[orca(description = "Job id. Created when no job has it.")]
     #[arg(long)]
     pub id: String,
-    /// PVE calendar event, e.g. `sun 01:00` or `mon..fri 03:35`.
+    #[orca(description = "PVE calendar event, e.g. `sun 01:00` or `mon..fri 03:35`.")]
     #[arg(long)]
     #[serde(default)]
     pub schedule: Option<String>,
     #[arg(long)]
     #[serde(default)]
     pub storage: Option<String>,
-    /// Guests to back up. Repeatable or comma-separated.
+    #[orca(description = "Guests to back up. Repeatable or comma-separated.")]
     #[arg(long = "vmid", value_delimiter = ',')]
     #[serde(default)]
     pub vmids: Vec<u64>,
-    /// Back up every guest (minus `exclude`).
+    #[orca(description = "Back up every guest (minus `exclude`).")]
     #[arg(long)]
     #[serde(default)]
     pub all: bool,
-    /// With `all`: guests to skip.
+    #[orca(description = "With `all`: guests to skip.")]
     #[arg(long = "exclude", value_delimiter = ',')]
     #[serde(default)]
     pub exclude: Vec<u64>,
-    /// Back up every guest in this pool.
+    #[orca(description = "Back up every guest in this pool.")]
     #[arg(long)]
     #[serde(default)]
     pub pool: Option<String>,
-    /// Only run on this node.
+    #[orca(description = "Only run on this node.")]
     #[arg(long)]
     #[serde(default)]
     pub node: Option<String>,
     #[arg(long)]
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// `snapshot` | `suspend` | `stop`.
+    #[orca(description = "`snapshot` | `suspend` | `stop`.")]
     #[arg(long)]
     #[serde(default)]
     pub mode: Option<String>,
-    /// `0` | `1` | `gzip` | `lzo` | `zstd`.
+    #[orca(description = "`0` | `1` | `gzip` | `lzo` | `zstd`.")]
     #[arg(long)]
     #[serde(default)]
     pub compress: Option<String>,
-    /// e.g. `{{guestname}}`.
+    #[orca(description = "e.g. `{{guestname}}`.")]
     #[arg(long)]
     #[serde(default)]
     pub notes_template: Option<String>,
-    /// Retention; the fleet policy unless overridden.
+    #[orca(description = "Retention; the fleet policy unless overridden.")]
     #[arg(long, default_value = DEFAULT_PRUNE)]
     #[serde(default = "default_prune")]
     pub prune_backups: String,
     #[arg(long)]
     #[serde(default)]
     pub comment: Option<String>,
-    /// Apply. Omitted, returns the diff and changes nothing.
-    #[arg(long)]
-    #[serde(default)]
-    pub execute: bool,
+    #[arg(skip)]
+    #[orca(skip)]
+    pub dry_run: bool,
 }
 
 impl BackupJobUpsertArgs {
@@ -573,16 +572,15 @@ impl BackupJobUpsertArgs {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(rename_all = "camelCase")]
 pub struct BackupJobApplied {
-    /// Always `false`: changes were applied.
+    #[orca(description = "Always `false`: changes were applied.")]
     pub dry_run: bool,
     pub endpoint: String,
     pub id: String,
     pub action: String,
     pub changes: Vec<FieldChange>,
-    /// The job as re-read after the write.
+    #[orca(description = "The job as re-read after the write.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job: Option<BackupJob>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -599,7 +597,7 @@ pub async fn upsert(
     let current = jobs.iter().find(|j| j.id == spec.id);
     let w = plan_upsert(current, &spec)?;
     let verb = if w.create { "create" } else { "update" };
-    if !args.execute {
+    if args.dry_run {
         let summary = format!(
             "{verb} vzdump job '{}' on endpoint '{}'",
             spec.id, args.endpoint
@@ -611,7 +609,7 @@ pub async fn upsert(
             planned_changes(&spec.id, &w),
         )?));
     }
-    execute::authorize_execute(TOOL, caller)?;
+    execute::authorize_apply(TOOL, caller)?;
     let mut warnings = Vec::new();
     let mut job = current.cloned();
     if !w.is_noop() {
@@ -654,11 +652,12 @@ pub async fn upsert(
 
 #[orca_tool(
     id = "01a26423-0100-7103-b770-72b917a8a446",
-    description = "[MUTATES STATE] Create or update a scheduled vzdump job. Fields left out keep their current value; `prune_backups` always applies (default `keep-last=10`). Without `execute` returns the diff against the current job.",
+    description = "[MUTATES STATE] Create or update a scheduled vzdump job. Fields left out keep their current value; `prune_backups` always applies (default `keep-last=10`). With `dryRun` returns the diff against the current job.",
     domain = "proxmox",
     verb = "backup_job.upsert",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
+    dry_run_aware = true,
     reaches = [
         "proxmox.post_create_job_cluster_backup",
         "proxmox.put_update_job_cluster_backup_id"
@@ -669,19 +668,22 @@ pub(crate) async fn proxmox_backup_job_upsert(
     ctx: &ToolCtx,
 ) -> Result<Change<BackupJobApplied>> {
     plugin_toolkit::authz::require_admin("proxmox.backup_job.upsert", ctx)?;
+    let args = BackupJobUpsertArgs {
+        dry_run: ctx.dry_run(),
+        ..args
+    };
     upsert(&args, ctx.relay_caller().as_ref()).await
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct BackupJobDeleteArgs {
     #[arg(long)]
     pub endpoint: String,
     #[arg(long)]
     pub id: String,
-    /// Apply. Omitted, returns the plan and changes nothing.
-    #[arg(long)]
-    #[serde(default)]
-    pub execute: bool,
+    #[arg(skip)]
+    #[orca(skip)]
+    pub dry_run: bool,
 }
 
 pub async fn delete(
@@ -707,7 +709,7 @@ pub async fn delete(
         job.storage.as_deref().unwrap_or("(no storage)"),
         if job.enabled { "enabled" } else { "disabled" }
     );
-    if !args.execute {
+    if args.dry_run {
         return Ok(Change::from(execute::plan(
             TOOL,
             args,
@@ -721,7 +723,7 @@ pub async fn delete(
             ],
         )?));
     }
-    execute::authorize_execute(TOOL, caller)?;
+    execute::authorize_apply(TOOL, caller)?;
     crate::api_path::send(
         "DELETE",
         &args.endpoint,
@@ -741,11 +743,12 @@ pub async fn delete(
 
 #[orca_tool(
     id = "01a26423-0100-7354-b626-ab228e902c0a",
-    description = "[MUTATES STATE] Delete a scheduled vzdump job. Without `execute` returns the job that would be removed.",
+    description = "[MUTATES STATE] Delete a scheduled vzdump job. With `dryRun` returns the job that would be removed.",
     domain = "proxmox",
     verb = "backup_job.delete",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
+    dry_run_aware = true,
     reaches = ["proxmox.delete_delete_job_cluster_backup_id"]
 )]
 pub(crate) async fn proxmox_backup_job_delete(
@@ -753,32 +756,35 @@ pub(crate) async fn proxmox_backup_job_delete(
     ctx: &ToolCtx,
 ) -> Result<Change<BackupJobApplied>> {
     plugin_toolkit::authz::require_admin("proxmox.backup_job.delete", ctx)?;
+    let args = BackupJobDeleteArgs {
+        dry_run: ctx.dry_run(),
+        ..args
+    };
     delete(&args, ctx.relay_caller().as_ref()).await
 }
 
 const PXAREXCLUDE: &str = "/.pxarexclude";
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct PxarExcludeArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// LXC container id.
+    #[orca(description = "LXC container id.")]
     #[arg(long)]
     pub ctid: u64,
-    /// One `.pxarexclude` pattern (relative to the container root, e.g.
-    /// `/data`). Repeatable; the file is replaced with exactly these lines.
+    #[orca(
+        description = "One `.pxarexclude` pattern (relative to the container root, e.g. `/data`). Repeatable; the file is replaced with exactly these lines."
+    )]
     #[arg(long = "pattern", required = true)]
     pub patterns: Vec<String>,
-    /// Apply. Omitted, returns the diff and changes nothing.
-    #[arg(long)]
-    #[serde(default)]
-    pub execute: bool,
+    #[arg(skip)]
+    #[orca(skip)]
+    pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(rename_all = "camelCase")]
 pub struct PxarExcludeApplied {
-    /// Always `false`: changes were applied.
+    #[orca(description = "Always `false`: changes were applied.")]
     pub dry_run: bool,
     pub ctid: u64,
     pub path: String,
@@ -826,7 +832,7 @@ pub async fn pxarexclude(
     let vmid = ct.vmid as u32;
     let current = lxc_guest::read_file(io, vmid, PXAREXCLUDE).await?;
     let changed = current.as_deref().map(str::trim) != Some(want.trim());
-    if !args.execute {
+    if args.dry_run {
         let changes = if changed {
             let action = if current.is_some() {
                 "overwrite"
@@ -847,7 +853,7 @@ pub async fn pxarexclude(
             changes,
         )?));
     }
-    execute::authorize_execute(TOOL, caller)?;
+    execute::authorize_apply(TOOL, caller)?;
     if changed {
         lxc_guest::write_checked(io, vmid, PXAREXCLUDE, want.as_bytes(), Some("0644")).await?;
     }
@@ -866,7 +872,8 @@ pub async fn pxarexclude(
     domain = "proxmox",
     verb = "guest.pxarexclude",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
+    dry_run_aware = true,
     reaches = ["lxc.exec", "lxc.push"]
 )]
 pub(crate) async fn proxmox_guest_pxarexclude(
@@ -1259,7 +1266,7 @@ pub fn finding_uncovered(scope: &str, endpoint: &str, g: &GuestRow, jobs: &[Back
     }
     detail.push_str(&format!(
         " Add it to a job: `proxmox.backup_job.upsert --endpoint {endpoint} --id <job> --vmid \
-         {} --execute` (keep the job's other vmids in the list).",
+         {}` (keep the job's other vmids in the list).",
         g.vmid
     ));
     Finding {
@@ -1894,7 +1901,10 @@ mod tests {
     #[test]
     fn dry_run_upsert_returns_the_diff_and_never_writes() {
         let routes = vec![("GET", "/cluster/backup", vec![reply(200, jobs_fixture())])];
-        let args = upsert_args(json!({"endpoint": "pve", "id": "backup-71860b8f"}));
+        let args = BackupJobUpsertArgs {
+            dry_run: true,
+            ..upsert_args(json!({"endpoint": "pve", "id": "backup-71860b8f"}))
+        };
         let (res, seen) = run_against(routes, async || upsert(&args, None).await);
         let Change::Plan(plan) = res.unwrap() else {
             panic!("expected a plan")
@@ -1909,7 +1919,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_update_puts_changes_with_delete_and_rereads() {
+    fn apply_update_puts_changes_with_delete_and_rereads() {
         let after = json!([{"id": "backup-old", "enabled": 1, "schedule": "sat 02:00",
             "storage": "local", "vmid": "116", "prune-backups": "keep-last=10"}]);
         let routes = vec![
@@ -1925,8 +1935,7 @@ mod tests {
             ),
         ];
         let args = upsert_args(json!({
-            "endpoint": "pve", "id": "backup-old", "vmids": [116], "enabled": true,
-            "execute": true,
+            "endpoint": "pve", "id": "backup-old", "vmids": [116], "enabled": true
         }));
         let (res, seen) = run_against(routes, async || upsert(&args, Some(&admin())).await);
         let Change::Applied(out) = res.unwrap() else {
@@ -1946,14 +1955,14 @@ mod tests {
     }
 
     #[test]
-    fn execute_create_posts_the_id() {
+    fn apply_create_posts_the_id() {
         let routes = vec![
             ("GET", "/cluster/backup", vec![reply(200, json!([]))]),
             ("POST", "/cluster/backup", vec![reply(200, Value::Null)]),
         ];
         let args = upsert_args(json!({
             "endpoint": "pve", "id": "ct116", "vmids": [116], "schedule": "sun 01:00",
-            "storage": "pbs", "execute": true,
+            "storage": "pbs",
         }));
         let (res, seen) = run_against(routes, async || upsert(&args, Some(&admin())).await);
         let Change::Applied(out) = res.unwrap() else {
@@ -1967,10 +1976,10 @@ mod tests {
     }
 
     #[test]
-    fn execute_without_admin_is_refused_before_writing() {
+    fn apply_without_admin_is_refused_before_writing() {
         let routes = vec![("GET", "/cluster/backup", vec![reply(200, jobs_fixture())])];
         let args = upsert_args(json!({
-            "endpoint": "pve", "id": "backup-71860b8f", "execute": true,
+            "endpoint": "pve", "id": "backup-71860b8f",
         }));
         let (res, seen) = run_against(routes, async || upsert(&args, None).await);
         assert!(
@@ -1994,14 +2003,14 @@ mod tests {
         let plan_args = BackupJobDeleteArgs {
             endpoint: "pve".into(),
             id: "backup-old".into(),
-            execute: false,
+            dry_run: true,
         };
         let (res, seen) = run_against(routes.clone(), async || delete(&plan_args, None).await);
         assert!(matches!(res.unwrap(), Change::Plan(p) if p.changes[0].action == "delete"));
         assert!(seen.iter().all(|r| r["method"] == "GET"));
 
         let exec_args = BackupJobDeleteArgs {
-            execute: true,
+            dry_run: false,
             ..plan_args
         };
         let (res, seen) = run_against(routes, async || delete(&exec_args, Some(&admin())).await);
@@ -2015,7 +2024,7 @@ mod tests {
         let args = BackupJobDeleteArgs {
             endpoint: "pve".into(),
             id: "nope".into(),
-            execute: false,
+            dry_run: true,
         };
         let (res, _) = run_against(routes, async || delete(&args, None).await);
         assert!(res.unwrap_err().to_string().contains("no vzdump job"));
@@ -2148,7 +2157,7 @@ mod tests {
             endpoint: "pve".into(),
             ctid: 116,
             patterns: vec!["/data".into()],
-            execute: false,
+            dry_run: true,
         };
         let io = FakeIo::with(&[(
             "head -c 65536 -- /.pxarexclude",
@@ -2164,7 +2173,7 @@ mod tests {
         assert!(io.writes.lock().unwrap().is_empty());
 
         let exec = PxarExcludeArgs {
-            execute: true,
+            dry_run: false,
             ..args
         };
         let out = rt

@@ -126,32 +126,29 @@ fn resolve_ref(schema: &Value, root: &Value) -> Value {
     schema.clone()
 }
 
-/// Gate presence is read off the advertised input schema: the central execute
-/// gate injects `execute` into every gated verb.
-fn is_execute_gated(name: &str) -> bool {
-    proxmox_tools()
-        .into_iter()
-        .find(|t| t["name"] == name)
-        .unwrap_or_else(|| panic!("{name} not registered"))["input_schema"]["properties"]
-        .get("execute")
-        .is_some()
+fn is_core_planned(name: &str) -> bool {
+    plugin_toolkit::tool_registry::registered_tools()
+        .iter()
+        .find(|t| t.name() == name)
+        .unwrap_or_else(|| panic!("{name} not registered"))
+        .core_planned()
 }
 
 #[test]
 fn thin_audit_reads_and_enable_discard_is_dry_run_by_default() {
-    assert!(!is_execute_gated("proxmox.thin.audit"));
-    assert!(is_execute_gated("proxmox.thin.enable_discard"));
+    assert!(!is_core_planned("proxmox.thin.audit"));
+    assert!(is_core_planned("proxmox.thin.enable_discard"));
 }
 
 #[test]
 fn disk_grow_is_dry_run_by_default() {
-    assert!(is_execute_gated("proxmox.guest.disk.grow"));
+    assert!(is_core_planned("proxmox.guest.disk.grow"));
 }
 
-/// Hand-written reads plan nothing, so they must run without `execute` and be
+/// Hand-written reads plan nothing, so they are not core planned and are
 /// callable below admin.
 #[test]
-fn hand_written_reads_are_not_execute_gated() {
+fn hand_written_reads_are_not_core_planned() {
     for name in [
         "proxmox.nodes",
         "proxmox.node_detail",
@@ -163,7 +160,7 @@ fn hand_written_reads_are_not_execute_gated() {
         "proxmox.get_facts",
         "proxmox.lxc_data.plan",
     ] {
-        assert!(!is_execute_gated(name), "{name} is execute-gated");
+        assert!(!is_core_planned(name), "{name} is core planned");
         assert_eq!(
             plugin_toolkit::tool_registry::registered_tools()
                 .iter()
@@ -177,7 +174,7 @@ fn hand_written_reads_are_not_execute_gated() {
 
 #[test]
 fn host_logs_is_an_ungated_admin_read() {
-    assert!(!is_execute_gated("proxmox.host_logs"));
+    assert!(!is_core_planned("proxmox.host_logs"));
     assert_eq!(
         plugin_toolkit::tool_registry::registered_tools()
             .iter()
@@ -228,8 +225,8 @@ fn enable_discard_dispatch_with_dry_run_returns_a_plan() {
     assert_eq!(out["inputs"]["ctid"], serde_json::json!(101));
 }
 
-/// Verbs that own their `execute` opt-in: not centrally gated, admin-only, and
-/// an execute call with no caller identity is refused before any capability.
+/// Verbs that answer their own `dryRun`: not core planned, admin-only, and an
+/// apply with no caller identity is refused before any capability.
 const SELF_GATED: &[&str] = &[
     "proxmox.backup_job.upsert",
     "proxmox.backup_job.delete",
@@ -238,15 +235,15 @@ const SELF_GATED: &[&str] = &[
 ];
 
 #[test]
-fn self_gated_verbs_take_their_own_execute_and_need_admin() {
+fn self_gated_verbs_take_their_own_dry_run_and_need_admin() {
     for name in SELF_GATED {
         let tool = proxmox_tools()
             .into_iter()
             .find(|t| t["name"] == *name)
             .unwrap_or_else(|| panic!("{name} not registered"));
         assert!(
-            tool["input_schema"]["properties"].get("execute").is_some(),
-            "{name} takes execute"
+            tool["input_schema"]["properties"].get("dryRun").is_some(),
+            "{name} takes dryRun"
         );
         assert_eq!(
             plugin_toolkit::tool_registry::registered_tools()
@@ -264,31 +261,31 @@ fn self_gated_verbs_take_their_own_execute_and_need_admin() {
             .map(|t| t.required_role()),
         Some("read")
     );
-    assert!(!is_execute_gated("proxmox.backup_job.list"));
+    assert!(!is_core_planned("proxmox.backup_job.list"));
 }
 
 #[test]
-fn self_gated_execute_without_a_caller_is_refused_before_anything_runs() {
+fn self_gated_apply_without_a_caller_is_refused_before_anything_runs() {
     for (name, args) in [
         (
             "proxmox.backup_job.upsert",
-            serde_json::json!({"endpoint": "pve", "id": "j", "execute": true}),
+            serde_json::json!({"endpoint": "pve", "id": "j"}),
         ),
         (
             "proxmox.backup_job.delete",
-            serde_json::json!({"endpoint": "pve", "id": "j", "execute": true}),
+            serde_json::json!({"endpoint": "pve", "id": "j"}),
         ),
         (
             "proxmox.guest.pxarexclude",
-            serde_json::json!({"endpoint": "pve", "ctid": 1, "patterns": ["/data"], "execute": true}),
+            serde_json::json!({"endpoint": "pve", "ctid": 1, "patterns": ["/data"]}),
         ),
         (
             "proxmox.guest.standard.apply",
-            serde_json::json!({"endpoint": "pve", "ctid": 1, "execute": true}),
+            serde_json::json!({"endpoint": "pve", "ctid": 1}),
         ),
         (
             "proxmox.guest.update",
-            serde_json::json!({"endpoint": "pve", "ctid": 1, "execute": true}),
+            serde_json::json!({"endpoint": "pve", "ctid": 1}),
         ),
     ] {
         let err = plugin_toolkit::capsink::with_cap_sink(
@@ -460,8 +457,8 @@ fn in_guest_verbs_are_unsupported_before_any_capability() {
 }
 
 #[test]
-fn guest_update_is_execute_gated_and_plans_without_touching_the_guest() {
-    assert!(is_execute_gated("proxmox.guest.update"));
+fn guest_update_plans_itself_without_touching_the_guest() {
+    assert!(!is_core_planned("proxmox.guest.update"));
     let admin = plugin_toolkit::contract::CallerIdentity {
         user_id: "u".into(),
         username: "op".into(),
@@ -481,7 +478,7 @@ fn guest_update_is_execute_gated_and_plans_without_touching_the_guest() {
 .iter()
 .find(|t| t.name() == "proxmox.guest.update")
 .unwrap()
-.run_json(serde_json::json!({"endpoint": "pve", "ctid": 116, "updater": "apk"}), &ctx))
+.run_json(serde_json::json!({"endpoint": "pve", "ctid": 116, "updater": "apk", "dryRun": true}), &ctx))
             },
         )
         .unwrap();
