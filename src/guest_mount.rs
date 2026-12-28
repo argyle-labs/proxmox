@@ -21,6 +21,7 @@
 //! VM guests (their own kernel mounts via cloud-init/fstab) are a later phase;
 //! this domain handles LXC and returns a clear error for a VM vmid.
 
+use plugin_toolkit::prelude::orca_struct;
 use std::net::IpAddr;
 
 use plugin_toolkit::abi::{BackendDef, DbOp, DbRow, DbValue};
@@ -28,7 +29,6 @@ use plugin_toolkit::reqwest;
 use plugin_toolkit::runtime::{ToDbValue, db_op, field_from_row};
 use plugin_toolkit::serde_json::{self, Value};
 use plugin_toolkit::storage::{GuestMountSpec, MountHealth, parse_option_string};
-use serde::Deserialize;
 
 use crate::pve_config::{
     AbsPath, BindRoots, BindSource, Digest, DiskKey, GuestPath, LxcConfig, MountPoint, MountSource,
@@ -53,18 +53,15 @@ const MAX_SLUG_LEN: usize = 64;
 /// orca core's mount-placement table (`storage.mount.*`).
 const MOUNTS_TABLE: &str = "mounts";
 
-/// Wire args for `guest_mount_apply` — the whole spec crosses the boundary.
-#[derive(Deserialize)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 struct GuestApplyArgs {
     spec: GuestMountSpec,
 }
 
-/// Wire args for `guest_mount_remove`.
-#[derive(Deserialize)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 struct GuestRemoveArgs {
     guest: String,
     target: String,
-    /// The spec's host-path source; without it every path bind at `target` is removed.
     #[serde(default)]
     source: Option<String>,
 }

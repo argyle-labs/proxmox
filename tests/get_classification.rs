@@ -110,7 +110,7 @@ fn role_of(op: &Value) -> &str {
 }
 
 fn gated(op: &Value) -> bool {
-    op["policy"]["execute_gated"] == true
+    op["policy"]["core_planned"] == true
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn no_hand_written_tool_shadows_a_surface_op() {
 }
 
 #[test]
-fn only_action_gets_need_execute_and_no_get_is_a_mutation() {
+fn only_action_gets_are_core_planned_and_no_get_is_a_mutation() {
     let gets = surfaced_gets();
     assert_eq!(gets.len(), SURFACED_GETS);
     let gated_list = parse_list(GATED);
@@ -240,7 +240,7 @@ fn inventory_and_status_gets_are_read_role() {
 }
 
 #[test]
-fn writes_are_admin_execute_gated_and_not_data_mutations() {
+fn writes_are_admin_core_planned_and_not_data_mutations() {
     for op in ops().iter().filter(|op| op["method"] != "GET") {
         let name = op["tool"].as_str().unwrap();
         assert!(gated(op), "{name}");

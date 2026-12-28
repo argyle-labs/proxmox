@@ -32,14 +32,14 @@ pub const DATA_USAGE_MAX_PCT: f64 = 90.0;
 const PROVIDER: &str = "proxmox";
 const THIN_PLUGIN: &str = "lvmthin";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(partial_eq, verbatim)]
 pub struct PoolCommit {
     pub node: String,
     pub storage: String,
     pub size_bytes: u64,
-    /// Blocks actually allocated in the pool.
+    #[orca(description = "Blocks actually allocated in the pool.")]
     pub used_bytes: u64,
-    /// Sum of the virtual sizes of every volume on the pool.
+    #[orca(description = "Sum of the virtual sizes of every volume on the pool.")]
     pub provisioned_bytes: u64,
 }
 
@@ -91,7 +91,7 @@ pub fn check_data_usage(pool: &PoolCommit, grow_bytes: u64) -> std::result::Resu
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(copy, partial_eq, verbatim)]
 pub struct MetadataUsage {
     pub size_bytes: u64,
     pub used_bytes: u64,

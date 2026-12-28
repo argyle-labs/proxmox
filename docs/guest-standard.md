@@ -13,7 +13,7 @@ Every LXC is held to two things beyond its resource floor:
   backed the container up.
 
 `unit.detail` does not probe guests, so every guest is held to the resource
-floor only. The unit `update` action still returns its plan; executing it is
+floor only. The unit `update` action returns its plan under `dryRun`; applying it is
 unsupported.
 
 ## Security notes
@@ -30,8 +30,8 @@ unsupported.
 | --- | --- | --- |
 | `proxmox.guest.standard.audit` | read | unsupported |
 | `proxmox.guest.standard.apply` | admin | unsupported |
-| `proxmox.guest.update` | admin | plan; with `execute`, back up then update |
-| `unit.update action=update` (lxc) | admin | returns a plan; unsupported with `"execute": true` in the payload |
+| `proxmox.guest.update` | admin | back up then update; plan under `dryRun` |
+| `unit.update action=update` (lxc) | admin | returns a plan under `"dryRun": true` in the payload; applying is unsupported |
 
 The unit action's dry run touches nothing, not even a read in the container, so
 it names how the updater is chosen rather than the exact commands.

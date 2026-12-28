@@ -1,18 +1,20 @@
-//! Execute opt-in for verbs that plan their own changes.
+//! Dry-run plans for verbs that plan their own changes.
 //!
-//! These verbs set `execute_gated = false` and take their own `execute` flag,
-//! because orca's central gate can only echo the inputs while the verb can say
-//! exactly which config keys and files it would change. Opting out of the
-//! central gate also opts out of the role check orca runs inside it, so
-//! [`authorize_execute`] replaces it: execute is refused unless the call
+//! These verbs set `core_planned = false` and answer `dryRun` themselves,
+//! because orca's generic plan can only echo the inputs while the verb can say
+//! exactly which config keys and files it would change. Opting out of core
+//! planning also opts out of the role check core runs there, so
+//! [`authorize_apply`] replaces it: applying is refused unless the call
 //! carries an admin caller identity.
 
 use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::contract::plan::{ExecutionPlan, PlannedChange};
 use plugin_toolkit::prelude::*;
 
-/// A dry-run plan, or the verb's record of what it applied.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(
+    verbatim,
+    description = "A dry-run plan, or the verb's record of what it applied."
+)]
 #[serde(untagged)]
 pub enum Change<T> {
     Plan(Box<ExecutionPlan>),
@@ -27,8 +29,8 @@ impl<T> From<ExecutionPlan> for Change<T> {
 
 /// Fail closed: applying changes needs an identified admin caller. A call with
 /// no caller identity is refused, never assumed trusted.
-pub fn authorize_execute(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> {
-    plugin_toolkit::authz::require_caller_admin(&format!("{tool}: execute"), caller)
+pub fn authorize_apply(tool: &str, caller: Option<&CallerIdentity>) -> Result<()> {
+    plugin_toolkit::authz::require_caller_admin(&format!("{tool}: apply"), caller)
 }
 
 /// The detailed dry-run plan for `args`. An empty `changes` list is stated in

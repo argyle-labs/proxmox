@@ -15,15 +15,14 @@ use crate::pve_config::{Digest, LxcConfig, MountPoint, MountSource, PveStr, Volu
 const PENDING_COPY: &str = "copy the bind's data into the volume with the CT's idmap ownership: pending orca#762 \
      root host seam; the volume starts empty";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(eq, rename_all = "camelCase")]
 pub struct ToVolumePlan {
     pub vmid: u64,
     pub key: String,
     pub target: String,
-    /// The host path the slot binds now; left on the host.
+    #[orca(description = "The host path the slot binds now; left on the host.")]
     pub old_source: String,
-    /// The `mpN` value written.
+    #[orca(description = "The `mpN` value written.")]
     pub new_value: String,
     pub storage: String,
     pub read_only: bool,
@@ -87,12 +86,11 @@ pub(crate) trait ToVolumeIo {
     async fn running(&self) -> Result<bool>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(eq, rename_all = "camelCase")]
 pub struct ToVolumeApplied {
     pub vmid: u64,
     pub key: String,
-    /// The volume PVE allocated.
+    #[orca(description = "The volume PVE allocated.")]
     pub volume: String,
     pub old_source: String,
     pub pending: Vec<String>,
@@ -236,46 +234,43 @@ impl ToVolumeIo for PveToVolume {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct ToVolumeResult {
     pub swap: ToVolumePlan,
     pub outcome: Change<ToVolumeApplied>,
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(args, no_default, rename_all = "camelCase")]
 pub struct GuestMountToVolumeArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// LXC container id.
+    #[orca(description = "LXC container id.")]
     #[arg(long)]
     pub vmid: u64,
-    /// The host-path bind slot to replace, `mpN`.
+    #[orca(description = "The host-path bind slot to replace, `mpN`.")]
     #[arg(long)]
     pub key: String,
     #[arg(long)]
     pub storage: String,
     #[arg(long)]
     pub size_gib: u64,
-    /// Include the volume in vzdump backups.
+    #[orca(description = "Include the volume in vzdump backups.")]
     #[arg(long)]
     #[serde(default)]
     pub backup: bool,
-    /// Swap even though the volume starts empty until the data copy lands.
+    #[orca(description = "Swap even though the volume starts empty until the data copy lands.")]
     #[arg(long)]
     #[serde(default)]
     pub accept_empty_volume: bool,
-    #[arg(long)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
 #[orca_tool(
     id = "01a26423-00fb-7815-8baa-0002e4591bf9",
-    description = "[MUTATES STATE] Replace a host-path bind `mpN` with a new PVE volume of `sizeGib` on `storage` at the same target, with `backup` on or off, and verify the slot. The old host path stays on the host. The data copy waits on orca's root host seam, so executing needs `acceptEmptyVolume`. A running CT is refused: PVE would leave the swap pending until the next start.",
+    description = "[MUTATES STATE] Replace a host-path bind `mpN` with a new PVE volume of `sizeGib` on `storage` at the same target, with `backup` on or off, and verify the slot. The old host path stays on the host. The data copy waits on orca's root host seam, so applying needs `acceptEmptyVolume`. A running CT is refused: PVE would leave the swap pending until the next start.",
     domain = "proxmox",
     verb = "guest.mount.to_volume",
-    execute_gated = true,
+    core_planned = false,
+    dry_run_aware = true,
     role = "admin"
 )]
 pub(crate) async fn proxmox_guest_mount_to_volume(
@@ -301,7 +296,7 @@ pub(crate) async fn proxmox_guest_mount_to_volume(
         args.size_gib,
         args.backup,
     )?;
-    if !args.execute {
+    if ctx.dry_run() {
         let changes = vec![
             PlannedChange::new(format!("ct/{}/{}", args.vmid, p.key), "swap")
                 .with_detail(format!("{} -> {}", p.old_source, p.new_value)),
@@ -313,7 +308,7 @@ pub(crate) async fn proxmox_guest_mount_to_volume(
         });
     }
     let caller = ctx.relay_caller();
-    crate::execute::authorize_execute(TOOL, caller.as_ref())?;
+    crate::execute::authorize_apply(TOOL, caller.as_ref())?;
     if !args.accept_empty_volume {
         bail!("{PENDING_COPY}; pass acceptEmptyVolume to swap anyway");
     }

@@ -7,46 +7,50 @@ use crate::pve_config::{
     AbsPath, BindRoots, LxcConfig, MountSource, PveStr, ResolvedBind, check_bind_source,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
+#[orca_struct(copy, eq, rename_all = "kebab-case")]
 pub enum MountKind {
-    /// A PVE storage volume.
+    #[orca(description = "A PVE storage volume.")]
     Volume,
-    /// A host directory or file bound in.
+    #[orca(description = "A host directory or file bound in.")]
     HostPath,
-    /// A host device node bound in.
+    #[orca(description = "A host device node bound in.")]
     Device,
-    /// A raw `lxc.mount.entry` line.
+    #[orca(description = "A raw `lxc.mount.entry` line.")]
     RawEntry,
 }
 
-/// Whether a host path passes [`check_bind_source`] for this endpoint, or why
-/// not. `None` when it was not checked.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(
+    eq,
+    verbatim,
+    description = "Whether a host path passes [`check_bind_source`] for this endpoint, or why not. `None` when it was not checked."
+)]
 pub struct Coverage {
     pub allowed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
-/// Owner and permission bits of a host path, as stat'ed on the node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(
+    copy,
+    eq,
+    verbatim,
+    description = "Owner and permission bits of a host path, as stat'ed on the node."
+)]
 pub struct Owner {
     pub uid: u32,
     pub gid: u32,
     pub mode: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(eq, rename_all = "camelCase")]
 pub struct MountView {
-    /// `mpN`, `rootfs`, or `lxc.mount.entry[i]`.
+    #[orca(description = "`mpN`, `rootfs`, or `lxc.mount.entry[i]`.")]
     pub key: String,
     pub kind: MountKind,
-    /// Full source: a volume id or host path. Shown to admins only.
+    #[orca(description = "Full source: a volume id or host path. Shown to admins only.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// `sensitive` or `ordinary` for a host path, shown in place of it.
+    #[orca(description = "`sensitive` or `ordinary` for a host path, shown in place of it.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class: Option<String>,
     pub target: String,
@@ -59,14 +63,13 @@ pub struct MountView {
     pub owner: Option<Owner>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(eq, rename_all = "camelCase")]
 pub struct GuestMountsView {
     pub endpoint: String,
     pub node: String,
     pub vmid: u64,
     pub privileged: bool,
-    /// Why host paths were not checked or stat'ed, when they were not.
+    #[orca(description = "Why host paths were not checked or stat'ed, when they were not.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_unchecked: Option<String>,
     pub mounts: Vec<MountView>,
@@ -190,12 +193,11 @@ pub fn redacted(views: Vec<MountView>) -> Vec<MountView> {
         .collect()
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(args, no_default, rename_all = "camelCase")]
 pub struct GuestMountsArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// LXC container id.
+    #[orca(description = "LXC container id.")]
     #[arg(long)]
     pub vmid: u64,
 }
@@ -205,7 +207,7 @@ pub struct GuestMountsArgs {
     description = "Every `mpN` and `lxc.mount.entry` of an LXC: full source, target, read-only, volume vs host path vs device, whether the CT is privileged, and for host paths whether the endpoint's bind roots and the privileged-overlap rule allow them and who owns them. Host paths are checked and stat'ed only when this host is proven to be the CT's node.",
     domain = "proxmox",
     verb = "guest.mounts",
-    execute_gated = false,
+    core_planned = false,
     role = "admin",
     reaches = [
         "proxmox.get_resources_cluster_resources",

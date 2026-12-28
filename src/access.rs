@@ -49,35 +49,37 @@ pub const ORCA_ROLE: &str = "OrcaOps";
 pub const ORCA_USER: &str = "orca@pve";
 pub const ORCA_TOKEN: &str = "orca";
 
-/// The freshly-minted runtime credential. `secret` is shown by PVE exactly once
-/// (on token creation) and must be persisted immediately by the caller into the
-/// abstract secrets domain — never a plaintext endpoint column
-/// ([[plugins-use-abstract-secrets-domain]]).
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(
+    verbatim,
+    description = "The freshly-minted runtime credential. `secret` is shown by PVE exactly once (on token creation) and must be persisted immediately by the caller into the abstract secrets domain — never a plaintext endpoint column ([[plugins-use-abstract-secrets-domain]])."
+)]
 pub struct ProvisionedIdentity {
-    /// Full token id, e.g. `orca@pve!orca` — the `token_id` an endpoint uses.
+    #[orca(description = "Full token id, e.g. `orca@pve!orca` — the `token_id` an endpoint uses.")]
     pub token_id: String,
-    /// The token secret (UUID). Sensitive; hand straight to the secrets domain.
+    #[orca(
+        description = "The token secret (UUID). Sensitive; hand straight to the secrets domain."
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
-    /// The role granted to the token.
+    #[orca(description = "The role granted to the token.")]
     pub role: String,
-    /// True if privilege separation is on (token privileges are the
-    /// intersection of its own ACL and the user's).
+    #[orca(
+        description = "True if privilege separation is on (token privileges are the intersection of its own ACL and the user's)."
+    )]
     pub privsep: bool,
 }
 
-#[derive(Deserialize)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 struct RoleRow {
     roleid: String,
 }
 
-#[derive(Deserialize)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 struct UserRow {
     userid: String,
 }
 
-#[derive(Deserialize)]
+#[orca_struct(deserialize_only, no_schema, verbatim)]
 struct GeneratedToken {
     #[serde(rename = "full-tokenid")]
     full_tokenid: String,
@@ -216,15 +218,16 @@ pub fn bootstrap_orca_identity(endpoint: &str) -> Result<ProvisionedIdentity> {
 
 // ── Tool: proxmox.access_bootstrap ──────────────────────────────────────────
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct AccessBootstrapArgs {
-    /// Registered endpoint whose (currently elevated/root) credential is used to
-    /// mint the scoped runtime identity.
+    #[orca(
+        description = "Registered endpoint whose (currently elevated/root) credential is used to mint the scoped runtime identity."
+    )]
     #[arg(long)]
     pub endpoint: String,
-    /// Also repoint the endpoint at the new `orca@pve!orca` token and clear the
-    /// plaintext secret column (the secret moves to the secrets domain). Default
-    /// true; set false to mint + store without switching the live credential yet.
+    #[orca(
+        description = "Also repoint the endpoint at the new `orca@pve!orca` token and clear the plaintext secret column (the secret moves to the secrets domain). Default true; set false to mint + store without switching the live credential yet."
+    )]
     #[arg(long, default_value_t = true)]
     #[serde(default = "default_true")]
     pub repoint: bool,
@@ -234,14 +237,16 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct AccessBootstrapReport {
     pub endpoint: String,
     pub role: String,
     pub token_id: String,
-    /// Name under which the secret was stored in the abstract secrets domain.
+    #[orca(description = "Name under which the secret was stored in the abstract secrets domain.")]
     pub secret_ref: String,
-    /// True if the endpoint now uses the scoped token (root can be rotated away).
+    #[orca(
+        description = "True if the endpoint now uses the scoped token (root can be rotated away)."
+    )]
     pub repointed: bool,
 }
 
@@ -305,19 +310,19 @@ pub(crate) async fn proxmox_access_bootstrap(
     })
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct AccessCoverageArgs {
     #[arg(long)]
     pub endpoint: String,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct AccessGap {
     pub privilege: String,
     pub path: String,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct AccessCoverageReport {
     pub endpoint: String,
     pub token_id: String,

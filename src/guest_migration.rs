@@ -41,20 +41,23 @@ const KEEP_OWN_PREFIX: &[&str] = &[
     "unused", "scsi", "sata", "ide", "virtio", "efidisk", "tpmstate",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct CarryPlan {
-    /// Settings to write to the new guest.
+    #[orca(description = "Settings to write to the new guest.")]
     pub copy: BTreeMap<String, String>,
-    /// Settings the new guest keeps for itself; listed so nothing is dropped silently.
+    #[orca(
+        description = "Settings the new guest keeps for itself; listed so nothing is dropped silently."
+    )]
     pub skipped: Vec<String>,
-    /// `mpN` values that point at a guest volume, not a host path. They need
-    /// a data move, not a config copy.
+    #[orca(
+        description = "`mpN` values that point at a guest volume, not a host path. They need a data move, not a config copy."
+    )]
     pub volumes_to_move: Vec<String>,
-    /// Host-bound or privileged settings (bind mounts, passthrough, hookscript,
-    /// `args`, keyctl/mknod/mount features, …): never copied without an
-    /// explicit opt-in.
+    #[orca(
+        description = "Host-bound or privileged settings (bind mounts, passthrough, hookscript, `args`, keyctl/mknod/mount features, …): never copied without an explicit opt-in."
+    )]
     pub needs_opt_in: Vec<String>,
-    /// Credentials PVE returns masked; set them on the target by hand.
+    #[orca(description = "Credentials PVE returns masked; set them on the target by hand.")]
     pub reset_required: Vec<String>,
 }
 
@@ -129,36 +132,34 @@ fn scalar_string(v: &Value) -> Option<String> {
 
 const GATEWAY_NAMES: &[&str] = &["opnsense", "pfsense", "gateway"];
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(args, no_default, rename_all = "camelCase")]
 pub struct GuestMigrationPlanArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// The guest whose identity and config move.
+    #[orca(description = "The guest whose identity and config move.")]
     #[arg(long)]
     pub source_vmid: u64,
-    /// The replacement guest that takes them.
+    #[orca(description = "The replacement guest that takes them.")]
     #[arg(long)]
     pub target_vmid: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(eq, rename_all = "camelCase")]
 pub struct MigrationGuest {
     pub node: String,
     pub kind: String,
     pub vmid: u64,
     pub name: String,
     pub unit_id: String,
-    /// The orca system id (a UUID) found in the guest's description.
-    /// Will come from the core system registry once it exposes a plugin-callable lookup.
+    #[orca(
+        description = "The orca system id (a UUID) found in the guest's description. Will come from the core system registry once it exposes a plugin-callable lookup."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_id: Option<String>,
     pub tags: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(eq, rename_all = "camelCase")]
 pub struct FieldMove {
     pub field: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,8 +168,7 @@ pub struct FieldMove {
     pub to: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(eq, rename_all = "camelCase")]
 pub struct BackupJobMove {
     pub id: String,
     pub covers_source: bool,
@@ -176,8 +176,7 @@ pub struct BackupJobMove {
     pub action: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(partial_eq, rename_all = "camelCase")]
 pub struct FirewallMove {
     pub source_options: Value,
     pub source_rules: usize,
@@ -186,17 +185,16 @@ pub struct FirewallMove {
     pub target_ipsets: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[orca_struct(partial_eq, rename_all = "camelCase")]
 pub struct GuestMigrationPlan {
-    /// Always `true`: this tool only reads.
+    #[orca(description = "Always `true`: this tool only reads.")]
     pub dry_run: bool,
     pub endpoint: String,
     pub source: MigrationGuest,
     pub target: MigrationGuest,
-    /// Hostname, MAC and IP the target takes from the source.
+    #[orca(description = "Hostname, MAC and IP the target takes from the source.")]
     pub identity: Vec<FieldMove>,
-    /// The target's tags after the move: its own plus the source's.
+    #[orca(description = "The target's tags after the move: its own plus the source's.")]
     pub tags: Vec<String>,
     pub carry: CarryPlan,
     pub backup_jobs: Vec<BackupJobMove>,
@@ -539,7 +537,7 @@ pub fn plan(endpoint: &str, source_vmid: u64, target_vmid: u64) -> Result<GuestM
     description = "Plan moving a guest's identity and config onto a replacement guest: hostname, each `netN` MAC and IP, tags, the orca system id, the config keys and mounts that carry over, the vzdump jobs and firewall rules to follow it, and every conflict. Gateway guests (OPNsense, pfSense) are refused. Reads only; nothing changes. Admin only: the plan carries MACs, IPs and host paths.",
     domain = "proxmox",
     verb = "guest.migration.plan",
-    execute_gated = false,
+    core_planned = false,
     role = "admin",
     reaches = [
         "proxmox.get_resources_cluster_resources",
@@ -825,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_tool_is_admin_and_not_execute_gated() {
+    fn the_plan_tool_is_admin_and_not_core_planned() {
         use plugin_toolkit::abi::{ToolDef, ToolFlag, ToolRole};
         let manifest: Vec<ToolDef> = plugin_toolkit::serde_json::from_str(
             &plugin_toolkit::tool_registry::registered_manifest_json(),

@@ -43,8 +43,7 @@ pub const ALPINE_AUTOLOGIN_SH: &str = "#!/bin/sh
 exec login -f root
 ";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[orca_struct(eq, rename_all = "snake_case")]
 pub enum Os {
     Debian,
     Alpine,
@@ -73,21 +72,21 @@ pub fn os_from_release(release: &str) -> Os {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(eq, verbatim)]
 pub struct StandardFacts {
     pub os: Os,
     pub has_root_console: bool,
-    /// The orca `update` gate is installed.
+    #[orca(description = "The orca `update` gate is installed.")]
     pub has_update_command: bool,
-    /// community-scripts' `/usr/bin/update` is present.
+    #[orca(description = "community-scripts' `/usr/bin/update` is present.")]
     pub community_updater: bool,
-    /// The hand-rolled gate's ssh key is still in the container.
+    #[orca(description = "The hand-rolled gate's ssh key is still in the container.")]
     #[serde(default)]
     pub legacy_backup_key: bool,
-    /// A `/usr/local/bin/update` exists that is not orca's gate.
+    #[orca(description = "A `/usr/local/bin/update` exists that is not orca's gate.")]
     #[serde(default)]
     pub foreign_gate: bool,
-    /// inittab getty lines that already set another login program.
+    #[orca(description = "inittab getty lines that already set another login program.")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub console_drift: Vec<String>,
 }
@@ -326,7 +325,7 @@ pub fn gate_script(endpoint: &str, ctid: u64) -> Result<String> {
 marker={BACKUP_MARKER}
 if [ ! -f "$marker" ] || [ $(( $(date +%s) - $(stat -c %Y "$marker") )) -gt {GATE_WINDOW_SECS} ]; then
   echo "update: no orca backup of CT {ctid} in the last hour." >&2
-  echo "Run it through orca (backs up first): proxmox.guest.update --endpoint {endpoint} --ctid {ctid} --execute" >&2
+  echo "Run it through orca (backs up first): proxmox.guest.update --endpoint {endpoint} --ctid {ctid}" >&2
   exit 1
 fi
 if [ -x {COMMUNITY_UPDATER} ]; then
@@ -581,14 +580,14 @@ fn refuse_blocked(tool: &str, steps: &[Step]) -> Result<()> {
     let b = blockers(steps);
     if !b.is_empty() {
         bail!(
-            "{tool}: refusing to execute: {}; nothing was changed",
+            "{tool}: refusing to apply: {}; nothing was changed",
             b.join("; ")
         );
     }
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct StepOutcome {
     pub target: String,
     pub action: String,
@@ -869,7 +868,7 @@ pub async fn run_steps(io: &dyn GuestIo, ctid: u64, steps: &[Step]) -> Result<Ve
     Ok(done)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct GuestApplied {
     pub ctid: u64,
     pub steps: Vec<StepOutcome>,
@@ -877,10 +876,9 @@ pub struct GuestApplied {
     pub backup: Option<BackupRef>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[orca_struct(copy, default, eq, rename_all = "snake_case")]
 pub enum Updater {
-    /// community-scripts' updater when present, else the OS package manager.
+    #[orca(description = "community-scripts' updater when present, else the OS package manager.")]
     #[default]
     Auto,
     Community,
@@ -901,17 +899,21 @@ impl std::str::FromStr for Updater {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(default, verbatim)]
 pub struct GuestUpdatePayload {
     #[serde(default)]
     pub updater: Updater,
-    /// Backup storage for the pre-update vzdump; default: the node's first
-    /// backup storage.
+    #[orca(
+        description = "Backup storage for the pre-update vzdump; default: the node's first backup storage."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<String>,
-    /// Back up and update. Omitted, returns the plan and touches nothing.
     #[serde(default)]
-    pub execute: bool,
+    #[orca(
+        description = "Preview: return the plan and change nothing.",
+        rename = "dryRun"
+    )]
+    pub dry_run: bool,
 }
 
 pub fn updater_commands(updater: Updater, facts: &StandardFacts) -> Result<Vec<Step>> {
@@ -1125,7 +1127,7 @@ pub fn plan_update<A: Serialize>(
         }
         None => changes.push(
             PlannedChange::new(format!("ct/{ctid}: updater"), "exec").with_detail(format!(
-                "{:?}, resolved from a probe at execute: {COMMUNITY_UPDATER} when present, else \
+                "{:?}, resolved from a probe at apply time: {COMMUNITY_UPDATER} when present, else \
                  apt-get (Debian/Ubuntu, as {UPDATE_UNIT}) or apk (Alpine)",
                 payload.updater
             )),
@@ -1134,23 +1136,24 @@ pub fn plan_update<A: Serialize>(
     execute::plan(tool, inputs, summary, changes)
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct StandardAuditArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// LXC container id.
+    #[orca(description = "LXC container id.")]
     #[arg(long)]
     pub ctid: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(verbatim)]
 pub struct StandardAudit {
     pub ctid: u64,
     pub facts: StandardFacts,
-    /// Guard violations under the guest standard (empty = compliant).
+    #[orca(description = "Guard violations under the guest standard (empty = compliant).")]
     pub violations: Vec<String>,
-    /// What stands in the way of the standard, or that it replaces, which
-    /// `apply` will not change on its own.
+    #[orca(
+        description = "What stands in the way of the standard, or that it replaces, which `apply` will not change on its own."
+    )]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drift: Vec<String>,
 }
@@ -1160,7 +1163,7 @@ pub struct StandardAudit {
     description = "Probe one container's guest standard: OS, root console autologin, the orca `update` gate, and community-scripts' updater. Unsupported: needs in-guest orca member.",
     domain = "proxmox",
     verb = "guest.standard.audit",
-    execute_gated = false,
+    core_planned = false,
     role = "read",
     reaches = ["lxc.exec"]
 )]
@@ -1175,30 +1178,30 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct StandardApplyArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// LXC container id.
+    #[orca(description = "LXC container id.")]
     #[arg(long)]
     pub ctid: u64,
-    /// Install root console autologin.
+    #[orca(description = "Install root console autologin.")]
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     #[serde(default = "default_true")]
     pub console: bool,
-    /// Install the `update` gate at /usr/local/bin/update.
+    #[orca(description = "Install the `update` gate at /usr/local/bin/update.")]
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     #[serde(default = "default_true")]
     pub update_gate: bool,
-    /// Replace an existing /usr/local/bin/update that is not orca's gate,
-    /// keeping it as /usr/local/bin/update.orca-replaced.
+    #[orca(
+        description = "Replace an existing /usr/local/bin/update that is not orca's gate, keeping it as /usr/local/bin/update.orca-replaced."
+    )]
     #[arg(long)]
     #[serde(default)]
     pub replace_gate: bool,
-    /// Apply. Omitted, returns the plan and changes nothing.
-    #[arg(long)]
-    #[serde(default)]
-    pub execute: bool,
+    #[arg(skip)]
+    #[orca(skip)]
+    pub dry_run: bool,
 }
 
 pub async fn apply(
@@ -1208,7 +1211,7 @@ pub async fn apply(
 ) -> Result<Change<GuestApplied>> {
     const TOOL: &str = "proxmox.guest.standard.apply";
     let (steps, drift) = plan_apply(io, args).await?;
-    if !args.execute {
+    if args.dry_run {
         let mut summary = format!("apply the guest standard to CT {}", args.ctid);
         for n in blockers(&steps).into_iter().chain(drift) {
             summary.push_str("; ");
@@ -1221,7 +1224,7 @@ pub async fn apply(
             steps.iter().map(|s| s.to_change(args.ctid)).collect(),
         )?));
     }
-    execute::authorize_execute(TOOL, caller)?;
+    execute::authorize_apply(TOOL, caller)?;
     refuse_blocked(TOOL, &steps)?;
     Ok(Change::Applied(GuestApplied {
         ctid: args.ctid,
@@ -1236,7 +1239,8 @@ pub async fn apply(
     domain = "proxmox",
     verb = "guest.standard.apply",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
+    dry_run_aware = true,
     reaches = ["lxc.exec", "lxc.push"]
 )]
 pub(crate) async fn proxmox_guest_standard_apply(
@@ -1247,25 +1251,21 @@ pub(crate) async fn proxmox_guest_standard_apply(
     Err(lxc_guest::unsupported(args.ctid))
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+#[orca_struct(args, no_default, verbatim)]
 pub struct GuestUpdateArgs {
     #[arg(long)]
     pub endpoint: String,
-    /// LXC container id.
+    #[orca(description = "LXC container id.")]
     #[arg(long)]
     pub ctid: u64,
-    /// `auto` | `community` | `apt` | `apk`.
+    #[orca(description = "`auto` | `community` | `apt` | `apk`.")]
     #[arg(long, default_value = "auto")]
     #[serde(default)]
     pub updater: Updater,
-    /// Backup storage for the pre-update vzdump.
+    #[orca(description = "Backup storage for the pre-update vzdump.")]
     #[arg(long)]
     #[serde(default)]
     pub storage: Option<String>,
-    /// Apply. Omitted, returns the plan and changes nothing.
-    #[arg(long)]
-    #[serde(default)]
-    pub execute: bool,
 }
 
 #[orca_tool(
@@ -1273,8 +1273,9 @@ pub struct GuestUpdateArgs {
     description = "[MUTATES STATE] Back an LXC up through the PVE API (vzdump, waited on), record the backup in the container so its `update` gate opens for an hour, then run the updater through `guest.exec` on the CT's node.",
     domain = "proxmox",
     verb = "guest.update",
+    core_planned = false,
+    dry_run_aware = true,
     role = "admin",
-    execute_gated = true,
     reaches = ["proxmox.post_vzdump_nodes_node_vzdump"],
     tool_calls = ["guest.exec", "guest.write_file"]
 )]
@@ -1287,14 +1288,14 @@ pub(crate) async fn proxmox_guest_update(
     let payload = GuestUpdatePayload {
         updater: args.updater,
         storage: args.storage.clone(),
-        execute: args.execute,
+        dry_run: ctx.dry_run(),
     };
-    if !args.execute {
+    if ctx.dry_run() {
         return Ok(Change::from(plan_update(
             TOOL, &args, args.ctid, &payload, None,
         )?));
     }
-    execute::authorize_execute(TOOL, ctx.relay_caller().as_ref())?;
+    execute::authorize_apply(TOOL, ctx.relay_caller().as_ref())?;
     let io = lxc_guest::SeamIo::for_ct(&args.endpoint, args.ctid)?;
     let backup = UnitBackup {
         endpoint: args.endpoint.clone(),
@@ -1417,7 +1418,7 @@ ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud tty%I 115200,3840
             console: true,
             update_gate: true,
             replace_gate: false,
-            execute: false,
+            dry_run: true,
         }
     }
 
@@ -1652,7 +1653,7 @@ ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud tty%I 115200,3840
         assert_eq!(p.changes.len(), 4, "{:?}", p.changes);
         assert!(io.writes.lock().unwrap().is_empty());
 
-        args.execute = true;
+        args.dry_run = false;
         let Change::Applied(a) = rt().block_on(apply(&io, &args, Some(&admin()))).unwrap() else {
             panic!()
         };
@@ -1713,7 +1714,7 @@ ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud tty%I 115200,3840
         );
 
         let args = StandardApplyArgs {
-            execute: true,
+            dry_run: false,
             ..args
         };
         rt().block_on(apply(&io, &args, Some(&admin()))).unwrap();
