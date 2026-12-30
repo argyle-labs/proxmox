@@ -302,37 +302,6 @@ pub struct BackupJob {
     pub comment: Option<String>,
 }
 
-// ── /nodes/{node}/journal ───────────────────────────────────────────────────
-
-#[orca_struct(
-    default,
-    verbatim,
-    description = "Optional filters for `Client::journal`. All `None` → default window."
-)]
-pub struct JournalQuery {
-    #[orca(description = "Unix timestamp lower bound.")]
-    #[serde(default)]
-    pub since: Option<u64>,
-    #[orca(description = "Unix timestamp upper bound.")]
-    #[serde(default)]
-    pub until: Option<u64>,
-    #[orca(description = "Cap on lines returned from the tail.")]
-    #[serde(default)]
-    pub lastentries: Option<u32>,
-    #[orca(description = "Narrow to one unit / service name.")]
-    #[serde(default)]
-    pub service: Option<String>,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct JournalResponse {
-    #[orca(
-        description = "Journal lines, oldest first. Proxmox returns `{ \"data\": [\"line1\", \"line2\", ...] }`."
-    )]
-    #[serde(default)]
-    pub data: Vec<String>,
-}
-
 // ── /nodes/{node}/lxc/{vmid}/exec ───────────────────────────────────────────
 
 #[orca_struct(default, verbatim)]
@@ -381,13 +350,6 @@ mod tests {
         assert_eq!(guests.len(), 2);
         assert_eq!(resp.vms().count(), 1);
         assert_eq!(resp.lxcs().count(), 1);
-    }
-
-    #[test]
-    fn journal_lines_round_trip() {
-        let raw = r#"{"data": ["line a", "line b", "line c"]}"#;
-        let resp: JournalResponse = serde_json::from_str(raw).unwrap();
-        assert_eq!(resp.data, vec!["line a", "line b", "line c"]);
     }
 
     #[test]

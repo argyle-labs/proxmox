@@ -23,19 +23,16 @@ name = "proxmox"
 path = "src/main.rs"
 
 # Proxmox VE plugin. `build.rs` turns the vendored upstream spec
-# (`specs/proxmox.openapi.json`, derived from a cluster node's `apidoc.js`) into
-# the api-surface table orca core's executor runs every `api::call` against.
-# Refresh by overwriting `specs/apidoc.js` + `specs/proxmox.openapi.json`.
+# (`specs/proxmox.openapi.json`, pruned to `specs/client_paths.txt`, every op
+# `x-orca-no-tool`) into the private api-surface table orca core's executor runs
+# every `api::call` against. Refresh with `examples/pve_to_openapi.rs`.
 #
-# Beyond its tool surface, this plugin contributes three domain backends over the
-# subprocess wire protocol (see `src/registration.rs` + `src/main.rs`): a
-# `cluster_roster` provider, a `topology` collector, and a `unit` provider (the
-# five-verb vm/lxc surface). orca's loader registers all three into the matching `contract`
-# registries, so a loaded proxmox plugin restores fleet cluster grouping +
-# parent-host topology + guest lifecycle with no static link into orca.
+# The plugin registers no tools. It serves orca's seams over the subprocess wire
+# protocol (see `src/main.rs`): unit, cluster_roster, topology, host_facts,
+# diagnostics, guest_exec, guest_mount, backup kinds and deploy targets.
 
 [dependencies]
-# The SOLE orca dependency. All macro-emitted paths (`#[orca_tool]`,
+# The SOLE orca dependency, from orca git main. All macro-emitted paths (
 # `endpoint_resource!`, dispatch's `register_op!`) resolve through
 # `::plugin_toolkit::*`, and every orca primitive the plugin source touches
 # (schemars / clap / anyhow / inventory / db / rusqlite / async-trait /
@@ -47,10 +44,10 @@ path = "src/main.rs"
 # (`api::call`); `delegated-http` carries the remaining raw-URL calls over orca's
 # `http.request` capability, so this plugin links NO reqwest/rustls/hyper.
 # `default-features = false` drops the real `http`/`openapi` stacks; `tools`
-# (orca_tool anchors) + `db` (thin endpoint_resource CRUD over db_op) +
+# (the contract crate) + `db` (the endpoint_resource table over db_op) +
 # `containers` (the domain proxmox registers) + `delegated-http` are all it
 # needs. `secrets`/`serve`/`storage` are always-on. See [[plugins-stay-thin]].
-plugin-toolkit = { version = ">=0.2.15", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "containers", "delegated-http"] }
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "containers", "delegated-http"] }
 
 # Light, genuinely-external deps the plugin source names at the crate root. None
 # drags a transitive heavyweight.
@@ -82,13 +79,11 @@ tokio    = { version = "1", features = ["macros", "rt-multi-thread"] }
 openapiv3 = "2"
 indexmap  = "2"
 anyhow    = "1"
-# PVE's own inittab getty regex, run in the guest-standard tests.
-regex     = "1"
 # Tests decode replies through the embedded api surface.
-plugin-toolkit = { version = ">=0.2.15", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["openapi"] }
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["openapi"] }
 
 [build-dependencies]
-plugin-toolkit-build = { version = ">=0.2.15", registry = "gitea", package = "orca-plugin-toolkit-build" }
+plugin-toolkit-build = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit-build" }
 
 [profile.release]
 opt-level = "z"

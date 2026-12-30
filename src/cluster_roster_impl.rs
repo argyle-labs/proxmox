@@ -4,8 +4,7 @@
 //! the typed result into the plugin-neutral `ClusterEntry` shape that
 //! domain crates consume via `ToolCtx::service::<Arc<dyn ClusterRoster>>`.
 //! Endpoints whose client build or status fetch fails are skipped with a
-//! `warn!` — matching the resilience pattern in
-//! `tools::proxmox_cluster_list`.
+//! `warn!`.
 
 use plugin_toolkit::contract::host_facts::HostFactsProvider;
 use plugin_toolkit::contract::{ClusterEntry, ClusterNode, ClusterRoster, HostFacts};
@@ -18,8 +17,8 @@ pub struct ProxmoxClusterRoster;
 /// Typed `host_facts` facet for the `Plugin` builder. Reports THIS host's
 /// corosync cluster membership (via the PVE API) for its mesh-propagated
 /// `system` snapshot. Takes the first named cluster across enabled endpoints
-/// (the fleet runs one cluster); `None` when standalone. Mirrors the
-/// `proxmox.get_facts` tool, reusing [`ProxmoxClusterRoster`].
+/// (the fleet runs one cluster); `None` when standalone. Reuses
+/// [`ProxmoxClusterRoster`].
 pub struct ProxmoxHostFacts;
 
 #[orca_async]

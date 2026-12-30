@@ -2257,33 +2257,6 @@ impl GuestConfig {
     }
 }
 
-/// `tags` as PVE stores them: `;`-joined, each `^[A-Za-z0-9_][A-Za-z0-9_+.-]{0,63}$`.
-pub fn tag_list(tags: &[String]) -> Result<String, Invalid> {
-    for t in tags {
-        let ok = (1..=64).contains(&t.len())
-            && (t.as_bytes()[0].is_ascii_alphanumeric() || t.starts_with('_'))
-            && all_bytes(t, |b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'.' | b'-')
-            });
-        if !ok {
-            return Err("tag must match [A-Za-z0-9_][A-Za-z0-9_+.-]{0,63}");
-        }
-    }
-    Ok(tags.join(";"))
-}
-
-/// A `net[n]` value (LXC or QEMU) re-rendered without its MAC so PVE assigns
-/// a new one; `None` when it is neither NIC shape.
-pub fn without_mac(value: &str) -> Option<String> {
-    if let Ok(mut n) = LxcNet::parse_str(value) {
-        n.hwaddr = None;
-        return Some(n.render());
-    }
-    let mut n = QemuNet::parse_str(value).ok()?;
-    n.macaddr = None;
-    Some(n.render())
-}
-
 // ── Writing captured config back ───────────────────────────────────────────
 
 /// PUT parameters that act instead of set (`delete=unused0` destroys a disk).
@@ -2433,8 +2406,8 @@ fn put_refusals(cfg: &GuestConfig, vmid: u64, opt_in: &[Privileged]) -> Vec<Stri
                 match &m.volume {
                     MountSource::Volume(v) => volumes.extend(foreign(key, v)),
                     MountSource::Path(p) => volumes.push(format!(
-                        "{key} binds host path {p}; host-path binds are set with \
-                         proxmox.guest.mount, which checks the endpoint's bind roots"
+                        "{key} binds host path {p}; host-path binds are set through \
+                         the guest_mount seam, which checks the endpoint's bind roots"
                     )),
                 }
             }
@@ -3313,31 +3286,6 @@ mod tests {
             vm.with_discard().render(),
             "local-lvm:vm-106-disk-0,discard=on,size=32G"
         );
-    }
-
-    #[test]
-    fn tag_list_refuses_separator_and_value_smuggling() {
-        assert_eq!(
-            tag_list(&["lxc".into(), "media".into()]).unwrap(),
-            "lxc;media"
-        );
-        for bad in ["a;b", "a,delete=rootfs", "a\nb", "a b", "", "-x"] {
-            assert!(tag_list(&[bad.to_string()]).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn without_mac_drops_only_the_mac_and_refuses_bad_values() {
-        assert_eq!(
-            without_mac("name=eth0,bridge=vmbr0,hwaddr=BC:24:11:AA:BB:CC,ip=dhcp").unwrap(),
-            "name=eth0,bridge=vmbr0,ip=dhcp"
-        );
-        assert_eq!(
-            without_mac("virtio=BC:24:11:00:00:01,bridge=vmbr0").unwrap(),
-            "model=virtio,bridge=vmbr0"
-        );
-        assert!(without_mac("name=eth0,bridge=vmbr0;rm").is_none());
-        assert!(without_mac("name=eth0,bridge=vmbr0,bridge=vmbr1").is_none());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 plugin_toolkit::instrument::bootstrap!();
 
 use plugin_toolkit::abi::BackendDef;
+use plugin_toolkit::contract::ClusterRoster;
+use plugin_toolkit::contract::cluster_roster::ROSTER_OP;
 use plugin_toolkit::contract::diagnostics::DiagnosticsProvider;
 use plugin_toolkit::contract::guest_exec::GuestExec;
 use plugin_toolkit::contract::unit::UnitProvider;
@@ -19,16 +21,8 @@ where
     })
 }
 
-// Force-link the `proxmox.` #[orca_tool] surface so its inventory (a separate
-// module from the facets referenced below) isn't dead-stripped at link time.
-// Other `proxmox::` refs below already pull the rlib today, but keep this guard
-// so the inventory survives if those refs ever change.
-#[allow(unused_imports)]
-use proxmox::tools as _;
-
 fn main() -> plugin_toolkit::anyhow::Result<()> {
     let mut plugin = Plugin::named("proxmox")
-        .tools(["proxmox."])
         .api_surface("proxmox", proxmox::API_SURFACE)
         .schema_json(proxmox::deploy::schemas_json())
         .topology(proxmox::topology::ProxmoxTopology)
@@ -36,15 +30,26 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
         .backend(
             proxmox::guest_mount::guest_mount_backend_def(),
             Box::new(proxmox::guest_mount::dispatch),
-        )
-        // cluster_roster: def only — its op is the `proxmox.list_clusters` tool,
-        // so dispatch falls through to the `#[orca_tool]` surface.
-        .tool_backend(BackendDef {
+        );
+
+    let roster = proxmox::cluster_roster_impl::ProxmoxClusterRoster;
+    let prefix = format!("cluster_roster.__backend.{}", roster.name());
+    plugin = plugin.backend(
+        BackendDef {
             domain: "cluster_roster".to_string(),
-            name: "proxmox".to_string(),
-            invoke_prefix: "proxmox".to_string(),
+            name: roster.name().to_string(),
+            invoke_prefix: prefix.clone(),
             ..Default::default()
-        });
+        },
+        route(prefix, move |op, _args| match op {
+            ROSTER_OP => plugin_toolkit::reactor::block_on(roster.list_clusters())
+                .and_then(|clusters| {
+                    plugin_toolkit::serde_json::to_value(clusters).map_err(Into::into)
+                })
+                .map_err(|e| Value::String(format!("{e:#}"))),
+            other => Err(Value::String(format!("unknown cluster_roster op: {other}"))),
+        }),
+    );
 
     let unit = proxmox::unit_provider::ProxmoxUnitProvider::new();
     let prefix = format!("unit.__backend.{}", unit.name());

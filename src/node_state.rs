@@ -911,65 +911,6 @@ mod tests {
     }
 
     #[test]
-    fn reads_are_permitted_to_the_runtime_role_per_apidoc() {
-        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/specs/apidoc.js"))
-            .unwrap();
-        let start = raw.find('[').unwrap();
-        let end = raw.find("\n]").unwrap() + 2;
-        let schema: Vec<Value> = plugin_toolkit::serde_json::from_str(&raw[start..end]).unwrap();
-        fn find<'a>(nodes: &'a [Value], path: &str) -> Option<&'a Value> {
-            for n in nodes {
-                if n["path"] == path {
-                    return Some(n);
-                }
-                if let Some(hit) = n["children"].as_array().and_then(|c| find(c, path)) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
-        fn privs(v: &Value, out: &mut Vec<String>) {
-            match v {
-                Value::String(s)
-                    if s.contains('.') && s.starts_with(|c: char| c.is_ascii_uppercase()) =>
-                {
-                    out.push(s.clone())
-                }
-                Value::Array(a) => a.iter().for_each(|x| privs(x, out)),
-                _ => {}
-            }
-        }
-        let granted: Vec<&str> = crate::access::ORCA_OPS_PRIVS.split_whitespace().collect();
-        for r in NODE_READS.iter().chain(CLUSTER_READS) {
-            let path = format!("/{}", r.path);
-            let node = find(&schema, &path).unwrap_or_else(|| panic!("{path} not in apidoc"));
-            let get = &node["info"]["GET"];
-            assert_eq!(get["allowtoken"], 1, "{path} refuses tokens");
-            let perms = &get["permissions"];
-            let mut needed = Vec::new();
-            privs(&perms["check"], &mut needed);
-            if needed.is_empty() {
-                assert!(
-                    r.rule == Rule::Filtered
-                        || perms["user"] == "all"
-                        || perms["user"] == "world"
-                        || perms.is_null(),
-                    "{path}: no privilege check, so it filters; mark it Filtered ({perms})"
-                );
-            } else {
-                assert!(
-                    needed.iter().any(|p| granted.contains(&p.as_str())),
-                    "{path} needs one of {needed:?}, ORCA_OPS_PRIVS grants none"
-                );
-            }
-        }
-        for (path, _) in NOT_CAPTURABLE {
-            assert!(find(&schema, &format!("/{path}")).is_some());
-        }
-        assert!(!granted.contains(&"Permissions.Modify"));
-    }
-
-    #[test]
     fn node_names_reads_the_nodes_list() {
         let nodes = json!([{"node": "thor"}, {"node": "odin"}, {"status": "x"}]);
         assert_eq!(node_names(&nodes), ["thor", "odin"]);

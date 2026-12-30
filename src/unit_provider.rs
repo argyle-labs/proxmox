@@ -685,14 +685,6 @@ async fn wait_for_task(
     }
 }
 
-/// Wait for a restore task to finish OK.
-pub(crate) async fn wait_for_restore(endpoint: &str, node: &str, upid: &str) -> Result<()> {
-    let deadline = plugin_toolkit::time::Deadline::after(RESTORE_TASK_DEADLINE);
-    wait_for_task(endpoint, node, upid, deadline)
-        .await
-        .map(drop)
-}
-
 /// Resolve a completed vzdump task to the archive it produced by scanning its
 /// log for the `creating … archive '<path>'` line PVE emits. This turns the
 /// task UPID into a concrete restore locator (an absolute archive path the

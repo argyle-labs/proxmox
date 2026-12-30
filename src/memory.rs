@@ -29,7 +29,6 @@ const PROVIDER: &str = "proxmox";
 const MIB: f64 = 1024.0 * 1024.0;
 /// PVE's memory default when a create omits `memory`.
 pub const PVE_DEFAULT_MEMORY_MIB: u64 = 512;
-const TIMEFRAMES: [&str; 5] = ["hour", "day", "week", "month", "year"];
 
 #[orca_struct(partial_eq, verbatim)]
 pub struct MemoryThresholds {
@@ -604,62 +603,6 @@ pub async fn diagnose_memory() -> Vec<Finding> {
     let mut seen = std::collections::HashSet::new();
     findings.retain(|f| seen.insert(f.id.clone()));
     findings
-}
-
-// ── read verb ──────────────────────────────────────────────────────────────
-
-#[orca_struct(args, no_default, verbatim)]
-pub struct ProxmoxMemoryArgs {
-    #[arg(long)]
-    pub endpoint: String,
-    #[orca(description = "One node; every online node when omitted.")]
-    #[arg(long)]
-    pub node: Option<String>,
-    #[arg(long, default_value_t = 4096)]
-    pub reserve_mib: u64,
-    #[orca(description = "RRD window for under-use: hour, day, week, month or year.")]
-    #[arg(long, default_value = "week")]
-    pub timeframe: String,
-    #[arg(long, default_value_t = 40.0)]
-    pub idle_pct: f64,
-    #[arg(long, default_value_t = 20.0)]
-    pub headroom_pct: f64,
-    #[arg(long, default_value_t = 90.0)]
-    pub mem_pressure_pct: f64,
-    #[arg(long, default_value_t = 25.0)]
-    pub swap_pressure_pct: f64,
-}
-
-#[orca_tool(
-    id = "01a26423-00ff-7b0a-911e-18a03705bcca",
-    description = "Per-node memory: allocation vs physical (with host reserve), per-guest usage over an RRD window, and live RAM/swap pressure.",
-    domain = "proxmox",
-    verb = "memory",
-    core_planned = false,
-    role = "read"
-)]
-async fn proxmox_memory(args: ProxmoxMemoryArgs, _ctx: &ToolCtx) -> Result<Vec<NodeMemoryReport>> {
-    if !TIMEFRAMES.contains(&args.timeframe.as_str()) {
-        bail!("timeframe must be one of {}", TIMEFRAMES.join(", "));
-    }
-    let t = MemoryThresholds {
-        reserve_mib: args.reserve_mib,
-        timeframe: args.timeframe,
-        idle_pct: args.idle_pct,
-        headroom_pct: args.headroom_pct,
-        mem_pressure_pct: args.mem_pressure_pct,
-        swap_pressure_pct: args.swap_pressure_pct,
-    };
-    let cfg = resolve_config(&args.endpoint).await?;
-    let nodes = match args.node {
-        Some(n) => vec![n],
-        None => node_names(&cfg).await?,
-    };
-    let mut out = Vec::new();
-    for node in nodes {
-        out.push(node_report(&cfg, &args.endpoint, &node, &t).await?);
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

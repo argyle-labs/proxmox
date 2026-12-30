@@ -28,8 +28,8 @@ fn main() {
                 columns: vec!["token_id".to_string()],
                 ..EndpointBinding::default()
             },
-            read_allowlist: Some(specs_dir.join("read_allowlist.txt")),
-            gated_gets: Some(specs_dir.join("gated_gets.txt")),
+            read_allowlist: None,
+            gated_gets: None,
             renames: Default::default(),
         },
     )

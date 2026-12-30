@@ -1050,8 +1050,8 @@ pub(crate) fn endpoint_bind_roots(
     let name = &row.name;
     match row.bind_roots.as_deref() {
         None => Err(format!(
-            "endpoint '{name}' has no bind_roots, so no host path is bound; set them with \
-             `proxmox.update --name {name} --bind-roots <paths>`"
+            "endpoint '{name}' has no bind_roots, so no host path is bound; set `bind_roots` \
+             in the endpoint's config"
         )),
         Some(raw) => BindRoots::parse(raw).map_err(|e| {
             format!("endpoint '{name}' bind_roots is invalid, so no host path is bound: {e}")

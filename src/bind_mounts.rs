@@ -679,32 +679,6 @@ pub fn diagnose_bind_mounts() -> Vec<Finding> {
         .collect()
 }
 
-// ── proxmox.lxc_data.plan ───────────────────────────────────────────────────
-
-#[orca_struct(args, no_default, verbatim)]
-pub struct LxcDataPlanArgs {
-    #[orca(description = "Limit to one container.")]
-    #[arg(long)]
-    #[serde(default)]
-    pub ctid: Option<u64>,
-}
-
-#[orca_tool(
-    id = "01a26423-00fc-7d71-b28d-df7bdbb42bd4",
-    description = "Per container on this node: its mounts, the app's data paths, where each lives (rootfs / volume / bind) and how it is backed up (vzdump / lxc-bind host capture / uncovered). Read-only; empty off a PVE node.",
-    domain = "proxmox",
-    verb = "lxc_data.plan",
-    core_planned = false,
-    role = "read"
-)]
-async fn proxmox_lxc_data_plan(args: LxcDataPlanArgs, _ctx: &ToolCtx) -> Result<Vec<GuestPlan>> {
-    let mut plans = local_plans();
-    if let Some(ct) = args.ctid {
-        plans.retain(|p| p.vmid == ct);
-    }
-    Ok(plans)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

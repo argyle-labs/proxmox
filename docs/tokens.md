@@ -5,18 +5,8 @@ Every call authenticates with an **API token** — an `USER@REALM!TOKENID` id pa
 with a secret UUID. Tokens are preferred over a password login: they can be scoped,
 revoked independently, and never expire a session.
 
-There are two ways to get one:
-
-- **Manual** — you generate the token by hand on the node (console or root SSH) and
-  hand orca the id + secret. Use this to bootstrap, or when you want to mint the
-  credential yourself.
-- **Self-provisioned (`proxmox.access_bootstrap`)** — give the plugin a root/admin
-  token once, and it mints a dedicated least-privilege `orca@pve!orca` token for
-  itself over the PVE **REST `/access` API** and stores it through orca's secrets
-  domain. This is network-first: it runs from your laptop against a live node — no
-  SSH or on-node shell required.
-
-Either way the secret is held in orca's encrypted store (SQLCipher-backed) and marked
+You generate the token by hand on the node (console or root SSH) and give orca the
+id + secret. The secret is held in orca's encrypted store (SQLCipher-backed) and marked
 `#[secret]` on the endpoint — it is never written to disk in plaintext and never logged.
 
 ---
@@ -45,8 +35,8 @@ Give orca:
 
 | field          | value                                            |
 | -------------- | ------------------------------------------------ |
-| `name`         | a label for this endpoint in the registry (e.g. `pve-node1`) |
-| `address`      | one or more `--address kind=url` (e.g. `--address lan=https://192.0.2.10:8006`); repeat for fallback paths, tried in registered order |
+| `name`         | a label for this endpoint (e.g. `pve-node1`) |
+| `routes`       | one or more `kind` → url (e.g. `lan` → `https://<node>:8006`), tried in order |
 | `token_id`     | the `full-tokenid`, e.g. `root@pam!orca`         |
 | `token_secret` | the `value` UUID (secret — stored in the secrets domain) |
 | `insecure`     | `true` for the default self-signed certificate   |
@@ -65,11 +55,6 @@ curl -sk https://<node>:8006/api2/json/version \
 `--privsep 0` is convenient for a quick validation but grants root. For a token orca
 keeps, create a dedicated user + role with only the privileges the plugin needs and
 leave privilege separation on (`--privsep 1`, the default):
-
-This is the **exact identity `proxmox.access_bootstrap` mints** (role name,
-privilege set, privsep, and ACL) — do it by hand when you'd rather not hand the
-plugin a root token first. The `OrcaOps` privilege set below is verbatim from
-`ORCA_OPS_PRIVS` in `src/access.rs`; keep the two in sync.
 
 ```sh
 # OrcaOps: every privilege the plugin's runtime operations check (guest
@@ -100,11 +85,6 @@ A privilege-separated token only gets privileges its user also has, so every
 grant goes to both `orca@pve` and `orca@pve!orca`. `pveum` is not on a non-root
 user's `PATH`: run it as `sudo /usr/sbin/pveum`.
 
-`orca proxmox.access_coverage --endpoint <cluster>` compares `OrcaOps` with what
-the token actually holds (`/access/permissions` at `/` and `/sdn/zones`) and
-returns the `pveum` commands that close each gap as a pending orca action item;
-marking it done re-runs the check.
-
 On a **cluster**, users / roles / ACLs / tokens live in the shared config
 (`/etc/pve`), so run this once on any member node and it applies fleet-wide.
 `role add` / `acl modify` are idempotent; re-running only rotates the token.
@@ -124,21 +104,11 @@ op item create --vault orca --category "API Credential" \
 
 ### Register the cluster in orca
 
-A PVE cluster answers the same API on every member node, so register it as **one
-endpoint with one `--address` per node** — orca tries them in registered order and
-falls through on a dead node. The secret lands in orca's secrets domain, never a
-plaintext column.
-
-```sh
-proxmox.create --name <cluster> \
-  --address lan=https://<node-a>:8006 \
-  --address lan=https://<node-b>:8006 \
-  --address lan=https://<node-c>:8006 \
-  --token-id 'orca@pve!orca' --token-secret <value> --insecure true
-
-proxmox.nodes --endpoint <cluster>   # verify: lists every cluster member online
-unit.list --kind lxc                  # verify: enumerates the cluster's guests
-```
+A PVE cluster answers the same API on every member node, so declare it in your
+config repo as **one endpoint with one route per node** — orca tries them in order
+and falls through on a dead node. The token secret is a secret reference, never a
+plaintext value. Verify with `unit.list --kind lxc`, which enumerates the cluster's
+guests.
 
 ### Managing tokens
 
@@ -149,37 +119,12 @@ pveum user token remove root@pam orca                  # revoke
 
 ---
 
-## 2. Self-provisioning via `proxmox.access_bootstrap`
-
-Instead of crafting the least-privilege identity above by hand, register an endpoint
-with a **root/admin** token once and call `proxmox.access_bootstrap`. The plugin then
-builds the whole least-privilege identity for itself over the PVE **REST `/access`
-API** — no `pveum` shell, no SSH, works from your laptop against a live node:
-
-1. **Ensure the role** — creates/updates an `OrcaOps` role with the audit +
-   power-management privileges the plugin needs (`ensure_role`).
-2. **Ensure the user** — creates the token-only `orca@pve` user (`ensure_user`).
-3. **Grant the ACL** — binds the role to the user (and the token id) at `/`
-   (`grant_acl`).
-4. **Generate the token** — mints a privilege-separated `orca@pve!orca` token and
-   returns the one-time secret (`generate_token`).
-5. **Store + repoint** — the secret is saved through orca's **secrets domain** (the
-   plugin never learns which backend — 1Password / native / … — holds it), and the
-   endpoint is repointed from the bootstrap root token to `orca@pve!orca`.
-
-Rotation re-runs the mint with a fresh token and deletes the old one (`delete_token`),
-so a leaked token has a bounded lifetime. The plugin owns its Proxmox credential
-end-to-end; orca just provides the encrypted place to keep it. Because it is pure REST,
-this is the same path whether orca runs remotely or on the node itself.
-
----
-
 ## Notes
 
 - Proxmox ships a self-signed cert on `:8006`. Set `insecure = true`, or install the
   node's CA and leave it `false`.
 - Token ids are permanent once issued; to "rotate" you add a new token and remove the
-  old one (there is no in-place secret reset) — `proxmox.access_bootstrap` automates this.
-- A PVE cluster exposes the same API on every member node's `:8006`; register one
-  `--address` per node you can reach and orca falls through them in order, so the
+  old one (there is no in-place secret reset).
+- A PVE cluster exposes the same API on every member node's `:8006`; declare one
+  route per node you can reach and orca falls through them in order, so the
   endpoint stays live even when one node is down.

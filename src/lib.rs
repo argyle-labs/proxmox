@@ -1,4 +1,3 @@
-pub mod access;
 mod api_path;
 pub mod backup;
 pub mod backup_jobs;
@@ -8,23 +7,16 @@ pub mod cluster;
 pub mod cluster_roster_impl;
 pub mod deploy;
 pub mod diagnostics;
-pub mod disk_grow;
 pub mod execute;
 mod fd_tree;
-pub mod guest_config;
 pub mod guest_exec;
-pub mod guest_file;
 pub mod guest_label;
-pub mod guest_migration;
 pub mod guest_mount;
-pub mod guest_mounts;
 pub mod guest_standard;
-pub mod guest_unprivileged;
 pub mod host_workloads;
 pub mod lxc_guest;
 pub mod memory;
 pub mod mount_scan;
-pub mod mount_to_volume;
 pub mod node_state;
 pub mod overallocation;
 pub mod pve_config;
@@ -32,7 +24,6 @@ pub mod remediation;
 pub mod responses;
 pub mod shm_trap;
 pub mod stale_snapshots;
-pub mod thin_discard;
 pub mod thin_pool;
 pub mod tools;
 pub mod topology;
@@ -163,15 +154,6 @@ impl std::str::FromStr for ProxmoxAction {
     }
 }
 
-#[orca_struct(no_schema, verbatim)]
-pub struct ProxmoxActionResult {
-    pub node: String,
-    pub vmid: u64,
-    pub action: String,
-    pub upid: Option<String>,
-    pub status: u16,
-}
-
 pub async fn fetch_guest_config(
     http: &reqwest::Client,
     base_url: &str,
@@ -248,28 +230,6 @@ pub fn args(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-pub fn fetch_journal(
-    endpoint: &str,
-    node: &str,
-    q: responses::JournalQuery,
-) -> Result<responses::JournalResponse, ProxmoxError> {
-    if node.is_empty() {
-        return Err(ProxmoxError::Missing("node"));
-    }
-    let lines = plugin_toolkit::api::call::<Vec<String>>(
-        "proxmox.get_journal_nodes_node_journal",
-        endpoint,
-        args(serde_json::json!({
-            "node": node,
-            "lastentries": q.lastentries,
-            "since": q.since,
-            "until": q.until,
-        })),
-    )
-    .map_err(|e| ProxmoxError::Transport(format!("journal: {e}")))?;
-    Ok(responses::JournalResponse { data: lines })
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use serde_json::Value;
@@ -334,7 +294,6 @@ pub(crate) mod test_support {
         Ok(body["data"].to_string())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,12 +312,8 @@ mod tests {
             .chain(guest_exec::REACHES.map(String::from))
             .chain(diagnostics::REACHES.map(String::from))
             .chain(backup::backend_defs().into_iter().flat_map(|d| d.reaches))
-            .chain(tool_reaches(include_str!("backup_jobs.rs")))
-            .chain(tool_reaches(include_str!("thin_discard.rs")))
             .chain(deploy::reaches(GuestKind::Qemu))
             .chain(deploy::reaches(GuestKind::Lxc))
-            .chain(tool_reaches(include_str!("tools.rs")))
-            .chain(tool_reaches(include_str!("access.rs")))
             .chain(lifecycle_permutations())
             .chain(KINDS.map(destroy_op));
         for op in declared {
@@ -376,19 +331,6 @@ mod tests {
             .collect()
     }
 
-    fn tool_reaches(src: &str) -> Vec<String> {
-        src.split("reaches = [")
-            .skip(1)
-            .flat_map(|rest| {
-                rest[..rest.find(']').unwrap()]
-                    .split(',')
-                    .map(|s| s.trim().trim_matches('"').to_string())
-                    .filter(|s| s.starts_with("proxmox."))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
     #[test]
     fn declared_lifecycle_and_destroy_lists_cover_every_permutation() {
         let mut lifecycle = lifecycle_permutations();
@@ -396,16 +338,11 @@ mod tests {
         let mut declared: Vec<String> = unit_provider::LIFECYCLE_OPS.map(String::from).to_vec();
         declared.sort();
         assert_eq!(declared, lifecycle);
-        let mut action = tool_reaches(include_str!("tools.rs"));
-        action.retain(|op| op.contains("_status_"));
-        action.sort();
-        assert_eq!(action, lifecycle);
         let mut destroy = KINDS.map(destroy_op).to_vec();
         destroy.sort();
         let mut declared = unit_provider::DESTROY_OPS.map(String::from).to_vec();
         declared.sort();
         assert_eq!(declared, destroy);
-        assert!(!tool_reaches(include_str!("access.rs")).is_empty());
     }
 
     #[test]
