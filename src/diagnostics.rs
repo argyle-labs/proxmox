@@ -5,7 +5,7 @@ use crate::tools::for_each_enabled_endpoint;
 use plugin_toolkit::abi::BackendDef;
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::diagnostics::{
-    DIAGNOSE_OP, DiagnoseArgs, DiagnosticsProvider, Finding, REPAIR_OP, RepairArgs, RepairOutcome,
+    DiagnoseArgs, DiagnosticsProvider, DiagnosticsProviderOp, Finding, RepairArgs, RepairOutcome,
     RepairSpec, Severity,
 };
 use plugin_toolkit::serde_json;
@@ -51,12 +51,12 @@ pub fn dispatch(
         .strip_prefix('.')?
         .to_string();
     Some(plugin_toolkit::reactor::block_on(async move {
-        if op == DIAGNOSE_OP {
+        if op == DiagnosticsProviderOp::DIAGNOSE {
             let args: DiagnoseArgs =
                 serde_json::from_value(args).map_err(|e| err_val(format!("diagnose args: {e}")))?;
             let findings = diagnose(args).await;
             serde_json::to_value(&findings).map_err(|e| err_val(e.to_string()))
-        } else if op == REPAIR_OP {
+        } else if op == DiagnosticsProviderOp::REPAIR {
             let args: RepairArgs =
                 serde_json::from_value(args).map_err(|e| err_val(format!("repair args: {e}")))?;
             let outcome = repair(args).await;
