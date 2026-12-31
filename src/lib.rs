@@ -79,13 +79,17 @@ impl Config {
         self
     }
 
-    fn auth_header_value(&self) -> String {
-        format!("PVEAPIToken={}={}", self.token_id, self.token_secret)
+    fn api_token(&self) -> plugin_toolkit::secrets::Secret<String> {
+        plugin_toolkit::secrets::Secret::from(format!("{}={}", self.token_id, self.token_secret))
     }
 
     pub fn build_reqwest_client(&self) -> Result<reqwest::Client, ProxmoxError> {
         plugin_toolkit::api_client::ApiClientBuilder::new()
-            .header("authorization", self.auth_header_value())
+            .custom_authorization(
+                &reqwest::header::HeaderName::from_static("authorization"),
+                "PVEAPIToken={}",
+                &self.api_token(),
+            )
             .and_then(|b| b.insecure(self.insecure).build())
             .map_err(|e| ProxmoxError::Malformed(format!("reqwest build: {e}")))
     }
