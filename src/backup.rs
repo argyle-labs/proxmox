@@ -209,7 +209,7 @@ async fn guest_instances(kind: GuestKind) -> Result<String> {
         GuestKind::Lxc => ResourceType::Lxc,
     };
     let mut ids = Vec::new();
-    for name in crate::tools::enabled_endpoint_names() {
+    for name in crate::endpoints::enabled_endpoint_names() {
         let items = match crate::responses::cluster_resources(&name, Some("vm")) {
             Ok(r) => r,
             Err(e) => {
@@ -238,7 +238,7 @@ async fn guest_instances(kind: GuestKind) -> Result<String> {
 async fn guest_backup(kind: GuestKind, instance: &str, dir: &str) -> Result<String> {
     let (node, vmid) = parse_instance(instance)?;
     let endpoint = resolve_endpoint_for_node(&node).await?;
-    let data = plugin_toolkit::api::call::<Value>(
+    let data = crate::pve::call::<Value>(
         config_op(kind, "get"),
         &endpoint,
         json!({ "node": node, "vmid": vmid }),
@@ -264,7 +264,7 @@ async fn guest_restore(kind: GuestKind, instance: &str, dir: &str) -> Result<Str
     let args = json!({ "node": node, "vmid": vmid, "body": plan.body });
 
     let endpoint = resolve_endpoint_for_node(&node).await?;
-    plugin_toolkit::api::call::<Value>(config_op(kind, "put"), &endpoint, args)
+    crate::pve::call::<Value>(config_op(kind, "put"), &endpoint, args)
         .with_context(|| format!("restore: put config for {instance}"))?;
     Ok(json!({
         "omitted": plan.omitted.iter().map(|(k, why)| format!("{k}: {why}")).collect::<Vec<_>>(),
@@ -286,7 +286,7 @@ async fn pveconfig_backup(dir: &str) -> Result<String> {
         .context("pve-config backup: no reachable endpoint")?;
     let mut captured = Vec::new();
     for (path, file) in PVECONFIG_CAPTURES {
-        match crate::api_path::get(&endpoint, path) {
+        match crate::pve::get(&endpoint, path) {
             Ok(data) => {
                 write_json(dir, file, &data)?;
                 captured.push(*file);
@@ -319,12 +319,8 @@ async fn pveconfig_restore(dir: &str) -> Result<String> {
         let endpoint = first_enabled_endpoint()
             .await
             .context("pve-config restore: no reachable endpoint")?;
-        plugin_toolkit::api::call::<Value>(
-            PUT_CLUSTER_OPTIONS_OP,
-            &endpoint,
-            json!({ "body": args }),
-        )
-        .context("pve-config restore: put cluster options")?;
+        crate::pve::call::<Value>(PUT_CLUSTER_OPTIONS_OP, &endpoint, json!({ "body": args }))
+            .context("pve-config restore: put cluster options")?;
     }
     Ok(Value::Null.to_string())
 }
@@ -421,8 +417,8 @@ fn parse_instance(instance: &str) -> Result<(String, u64)> {
 }
 
 pub(crate) async fn resolve_endpoint_for_node(node: &str) -> Result<String> {
-    for name in crate::tools::enabled_endpoint_names() {
-        match crate::api_path::get(&name, "nodes") {
+    for name in crate::endpoints::enabled_endpoint_names() {
+        match crate::pve::get(&name, "nodes") {
             Ok(nodes) => {
                 let hit = nodes.as_array().is_some_and(|arr| {
                     arr.iter()
@@ -441,8 +437,8 @@ pub(crate) async fn resolve_endpoint_for_node(node: &str) -> Result<String> {
 }
 
 async fn first_enabled_endpoint() -> Result<String> {
-    for name in crate::tools::enabled_endpoint_names() {
-        match crate::api_path::get(&name, "nodes") {
+    for name in crate::endpoints::enabled_endpoint_names() {
+        match crate::pve::get(&name, "nodes") {
             Ok(_) => return Ok(name),
             Err(e) => {
                 tracing::warn!(endpoint = %name, error = %e, "backup: endpoint unreachable");
@@ -461,11 +457,6 @@ pub(crate) fn config_op(kind: GuestKind, method: &str) -> &'static str {
     }
 }
 
-/// The config PUT body for a restore: the captured config re-parsed through the
-/// typed guest config and re-rendered, refusing any key that fails validation.
-/// The restore PUT for guest `vmid`: the captured config through
-/// [`crate::pve_config::put_plan`] with no privileged opt-ins, since the backup
-/// backend carries no operator arguments.
 fn restore_plan(
     kind: GuestKind,
     vmid: u64,
@@ -507,7 +498,6 @@ fn sum_path(dir: &str, file: &str) -> std::path::PathBuf {
     Path::new(dir).join(format!("{file}.sha256"))
 }
 
-/// Write `value` as `file` plus a `file.sha256` sidecar; returns the hex sum.
 fn write_json(dir: &str, file: &str, value: &Value) -> Result<String> {
     let path = Path::new(dir).join(file);
     let bytes = serde_json::to_vec_pretty(value).context("backup: serialize json")?;
@@ -519,7 +509,6 @@ fn write_json(dir: &str, file: &str, value: &Value) -> Result<String> {
     Ok(sum)
 }
 
-/// Read `file`, refusing it unless it matches its `file.sha256` sidecar.
 fn read_json(dir: &str, file: &str) -> Result<Value> {
     let path = Path::new(dir).join(file);
     let bytes =

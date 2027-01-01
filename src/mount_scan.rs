@@ -1,52 +1,19 @@
-//! Parse LXC mountpoint entries into [`plugin_toolkit::mount_audit::MountSpec`].
-//!
-//! The fact-gathering half of orca#563 Gap 3. orca owns the judgement — whether
-//! an uncapped bind mount on the hypervisor root means "a guest can fill the
-//! host" is a severity rule that must not be reimplemented per plugin — but only
-//! a node-local plugin can gather the facts: the `mp` lines in
-//! `/etc/pve/lxc/<vmid>.conf`, and whether a mount's host source shares a
-//! filesystem with `/`.
-//!
-//! That last one is the whole point of the check. A bind mount cannot be
-//! quota'd, so a guest writes straight into the host filesystem bounded only by
-//! its free space. frigg CT113 carries
-//! `mp2: /srv/jellyfin-transcode,mp=/transcode` with no cap, and
-//! `/srv/jellyfin-transcode` lives on `pve-root` — so one long transcode does not
-//! fill a container, it fills the hypervisor and takes down every guest on the
-//! node. It measures 0 bytes at rest, which is exactly why no level-based check
-//! has ever flagged it.
-
 use std::os::unix::fs::MetadataExt;
 
 use plugin_toolkit::mount_audit::{MountKind, MountSpec};
 
 use crate::pve_config::PveStr;
 
-/// One parsed `mp<N>:` entry, before the host-filesystem comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawMount {
-    /// Config key (`mp0`, `mp2`, …), used to build the reported id.
     pub key: String,
-    /// The volume field: a host path for a bind mount, `storage:volume`
-    /// otherwise.
     pub source: String,
-    /// In-guest mountpoint from `mp=`.
     pub target: String,
-    /// `size=` in bytes when present. Absent on bind mounts, which cannot carry
-    /// one — that absence is the risk the audit classifies.
     pub size_bytes: Option<u64>,
-    /// `ro=1`.
     pub read_only: bool,
-    /// `backup=1`: vzdump includes the volume. Never set on a bind mount, which
-    /// vzdump cannot include.
     pub backup: bool,
 }
 
-/// Parse a Proxmox size suffix (`32G`, `512M`, `1T`, bare bytes) into bytes.
-///
-/// Returns `None` for anything unrecognised rather than guessing: a
-/// misparsed cap would report a capped mount as unbounded and cry wolf, and a
-/// wolf-crying check is one an operator learns to ignore.
 fn parse_size(v: &str) -> Option<u64> {
     let v = v.trim();
     let (num, mult) = match v.chars().last()? {
@@ -66,11 +33,6 @@ fn parse_size(v: &str) -> Option<u64> {
     })
 }
 
-/// Every `mp<N>:` mount point in the live section of an
-/// `/etc/pve/lxc/<vmid>.conf`, parsed through the typed LXC config. A mount
-/// point that fails validation or has no `mp=` is not reported. `rootfs` is
-/// deliberately not included: it always has its own volume and size, so it is
-/// not the unbounded-scratch shape.
 pub fn parse_mountpoints(conf: &str) -> Vec<RawMount> {
     let cfg = crate::pve_config::lxc_from_conf("lxc.conf", conf);
     cfg.mp
@@ -88,40 +50,18 @@ pub fn parse_mountpoints(conf: &str) -> Vec<RawMount> {
         .collect()
 }
 
-/// Classify how a mount is backed, from its volume field.
-///
-/// A leading `/` is a host bind mount. Anything of the form `storage:volume` is a
-/// managed volume, which bounds itself. Network shares reach a guest through a
-/// host mount (so they appear as binds); the audit treats bind-on-network as a
-/// bind, which is correct — the bound resource is the host's mountpoint.
 pub fn kind_of(source: &str) -> MountKind {
     if source.starts_with('/') {
         MountKind::Bind
-    } else if source.contains(':') {
-        MountKind::Volume
     } else {
-        // Neither a path nor `storage:volume` — unrecognised. Volume is the
-        // conservative call: it yields no unbounded finding, so an unparsed
-        // format stays silent instead of inventing an alert.
         MountKind::Volume
     }
 }
 
-/// Device id of the filesystem hosting `path`, following symlinks.
 fn dev_of(path: &str) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.dev())
 }
 
-/// Build the audit input for one guest.
-///
-/// `root_dev` is the device of the node's `/`, passed in so a caller stats it
-/// once per sweep rather than per mount, and so tests can drive the comparison
-/// without touching a real filesystem.
-///
-/// A source that cannot be stat'ed yields `on_host_root_fs: false` — unknown must
-/// not be reported as the most severe case. `consumed` is always `None`: this
-/// plugin cannot tell whether anything inside a guest reads a mount, and orca's
-/// audit reports unused only on `Some(false)`, so `None` correctly stays silent.
 pub fn specs_for_guest(vmid: u64, conf: &str, root_dev: Option<u64>) -> Vec<MountSpec> {
     parse_mountpoints(conf)
         .into_iter()
@@ -146,7 +86,6 @@ pub fn specs_for_guest(vmid: u64, conf: &str, root_dev: Option<u64>) -> Vec<Moun
         .collect()
 }
 
-/// Device of the node root, for [`specs_for_guest`].
 pub fn root_device() -> Option<u64> {
     dev_of("/")
 }
@@ -155,7 +94,6 @@ pub fn root_device() -> Option<u64> {
 mod tests {
     use super::*;
 
-    /// frigg CT113, verbatim from the node.
     const CT113: &str = "\
 arch: amd64
 hostname: jellyfin
@@ -177,27 +115,22 @@ rootfs: local-lvm:vm-113-disk-0,size=64G,mountoptions=discard
         assert!(!got[2].read_only);
     }
 
-    /// The severity hinge: same mount, on the node root vs elsewhere.
     #[test]
     fn a_bind_mount_on_the_root_device_is_marked_and_off_it_is_not() {
-        // `/` is guaranteed to exist and stat, in any test environment.
         let root = dev_of("/").expect("root must stat");
         let conf = "mp0: /,mp=/host-root\n";
         let on = specs_for_guest(113, conf, Some(root));
         assert!(on[0].on_host_root_fs, "source IS the root fs");
 
-        // A deliberately wrong root device: same mount must not be flagged.
         let off = specs_for_guest(113, conf, Some(root.wrapping_add(1)));
         assert!(!off[0].on_host_root_fs);
     }
 
-    /// Unknown must not become the most severe case.
     #[test]
     fn an_unstattable_source_is_not_assumed_to_be_on_the_root_fs() {
         let conf = "mp0: /nonexistent/path/that/cannot/exist,mp=/x\n";
         let got = specs_for_guest(1, conf, dev_of("/"));
         assert!(!got[0].on_host_root_fs);
-        // And it is still reported as a bind mount, so the uncapped finding holds.
         assert_eq!(got[0].kind, MountKind::Bind);
     }
 
@@ -238,14 +171,11 @@ rootfs: local-lvm:vm-113-disk-0,size=64G,mountoptions=discard
         assert_eq!(parse_size("512M"), Some(512 << 20));
         assert_eq!(parse_size("8k"), Some(8 << 10));
         assert_eq!(parse_size("4096"), Some(4096));
-        // Unrecognised must be None, not a wrong number — a misparsed cap would
-        // report a capped mount as unbounded.
         assert_eq!(parse_size("lots"), None);
         assert_eq!(parse_size(""), None);
         assert_eq!(parse_size("G"), None);
     }
 
-    /// `mp` must match only `mp<digits>`, never a lookalike key.
     #[test]
     fn only_numbered_mp_keys_are_mountpoints() {
         let conf = "\
@@ -272,13 +202,10 @@ mp10: /d,mp=/d
         assert_eq!(parse_mountpoints(""), vec![]);
     }
 
-    /// End-to-end through orca's classifier: the CT113 shape must come out as the
-    /// top risk once the root-device comparison says so.
     #[test]
     fn the_ct113_transcode_mount_classifies_as_the_top_risk() {
         use plugin_toolkit::mount_audit::{Risk, audit};
         let root = dev_of("/").expect("root must stat");
-        // Model the node condition: the scratch source sits on the root fs.
         let conf = "mp2: /,mp=/transcode\n";
         let findings = audit(&specs_for_guest(113, conf, Some(root)));
         assert_eq!(findings.len(), 1);
@@ -286,8 +213,6 @@ mp10: /d,mp=/d
         assert_eq!(findings[0].id, "113:mp2");
     }
 
-    /// The read-only shares (CT113 mp0/mp1 style) must not produce noise, or the
-    /// check fires on nearly every guest the fleet has.
     #[test]
     fn capped_and_readonly_mounts_produce_no_findings() {
         use plugin_toolkit::mount_audit::audit;

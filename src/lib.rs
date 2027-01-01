@@ -1,47 +1,38 @@
-pub mod access;
-mod api_path;
+use plugin_toolkit::prelude::orca;
 pub mod backup;
-pub mod backup_jobs;
+mod backup_jobs;
 mod bind_host;
-pub mod bind_mounts;
-pub mod cluster;
+mod bind_mounts;
+mod cluster;
 pub mod cluster_roster_impl;
 pub mod deploy;
 pub mod diagnostics;
-pub mod disk_grow;
-pub mod execute;
+pub mod endpoints;
+mod execute;
 mod fd_tree;
-pub mod guest_config;
 pub mod guest_exec;
-pub mod guest_file;
-pub mod guest_label;
-pub mod guest_migration;
+mod guest_label;
 pub mod guest_mount;
-pub mod guest_mounts;
-pub mod guest_standard;
-pub mod guest_unprivileged;
-pub mod host_workloads;
-pub mod lxc_guest;
-pub mod memory;
-pub mod mount_scan;
-pub mod mount_to_volume;
-pub mod node_state;
-pub mod overallocation;
-pub mod pve_config;
-pub mod remediation;
-pub mod responses;
-pub mod shm_trap;
-pub mod stale_snapshots;
-pub mod thin_discard;
-pub mod thin_pool;
-pub mod tools;
+mod guest_standard;
+mod host_workloads;
+mod lxc_guest;
+mod memory;
+mod mount_scan;
+mod node_state;
+mod overallocation;
+mod pve;
+mod pve_config;
+mod remediation;
+mod responses;
+mod shm_trap;
+mod stale_snapshots;
+mod thin_pool;
 pub mod topology;
 pub mod unit_provider;
 
 pub const API_SURFACE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/proxmox.api-surface.json"));
 
-use plugin_toolkit::prelude::orca_struct;
 use plugin_toolkit::reqwest;
 use thiserror::Error;
 
@@ -79,13 +70,17 @@ impl Config {
         self
     }
 
-    fn auth_header_value(&self) -> String {
-        format!("PVEAPIToken={}={}", self.token_id, self.token_secret)
-    }
-
     pub fn build_reqwest_client(&self) -> Result<reqwest::Client, ProxmoxError> {
+        let token = plugin_toolkit::secrets::Secret::new(format!(
+            "{}={}",
+            self.token_id, self.token_secret
+        ));
         plugin_toolkit::api_client::ApiClientBuilder::new()
-            .header("authorization", self.auth_header_value())
+            .custom_authorization(
+                &plugin_toolkit::api_client::HeaderName::from_static("authorization"),
+                "PVEAPIToken={}",
+                &token,
+            )
             .and_then(|b| b.insecure(self.insecure).build())
             .map_err(|e| ProxmoxError::Malformed(format!("reqwest build: {e}")))
     }
@@ -105,7 +100,7 @@ pub enum ProxmoxError {
     Transport(String),
 }
 
-#[orca_struct(copy, no_schema, verbatim)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxmoxAction {
     Start,
     Stop,
@@ -163,7 +158,7 @@ impl std::str::FromStr for ProxmoxAction {
     }
 }
 
-#[orca_struct(no_schema, verbatim)]
+#[orca::object(no_schema, verbatim)]
 pub struct ProxmoxActionResult {
     pub node: String,
     pub vmid: u64,
@@ -198,9 +193,9 @@ pub async fn fetch_guest_config(
         .text()
         .await
         .map_err(|e| ProxmoxError::Transport(e.to_string()))?;
-    #[orca_struct(deserialize_only, no_schema, verbatim)]
+    #[orca::object(deserialize_only, no_schema, verbatim)]
     struct Envelope {
-        #[serde(default)]
+        #[orca(default)]
         data: serde_json::Map<String, serde_json::Value>,
     }
     serde_json::from_str::<Envelope>(&body)
@@ -215,7 +210,7 @@ pub fn run_lifecycle(
     vmid: u64,
     action: ProxmoxAction,
 ) -> anyhow::Result<String> {
-    plugin_toolkit::api::call(
+    crate::pve::call(
         &lifecycle_op(kind, action),
         endpoint,
         serde_json::json!({ "node": node, "vmid": vmid }),
@@ -256,7 +251,7 @@ pub fn fetch_journal(
     if node.is_empty() {
         return Err(ProxmoxError::Missing("node"));
     }
-    let lines = plugin_toolkit::api::call::<Vec<String>>(
+    let lines = crate::pve::call::<Vec<String>>(
         "proxmox.get_journal_nodes_node_journal",
         endpoint,
         args(serde_json::json!({
@@ -338,75 +333,6 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn backend_reaches_name_real_surface_ops() {
-        let surface: serde_json::Value = serde_json::from_slice(API_SURFACE).unwrap();
-        let ops: Vec<&str> = surface["ops"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| o["tool"].as_str().unwrap())
-            .collect();
-        let declared = unit_provider::reaches()
-            .into_iter()
-            .chain(guest_exec::REACHES.map(String::from))
-            .chain(diagnostics::REACHES.map(String::from))
-            .chain(backup::backend_defs().into_iter().flat_map(|d| d.reaches))
-            .chain(tool_reaches(include_str!("backup_jobs.rs")))
-            .chain(tool_reaches(include_str!("thin_discard.rs")))
-            .chain(deploy::reaches(GuestKind::Qemu))
-            .chain(deploy::reaches(GuestKind::Lxc))
-            .chain(tool_reaches(include_str!("tools.rs")))
-            .chain(tool_reaches(include_str!("access.rs")))
-            .chain(lifecycle_permutations())
-            .chain(KINDS.map(destroy_op));
-        for op in declared {
-            assert!(ops.contains(&op.as_str()), "{op} is not an api-surface op");
-        }
-    }
-
-    const KINDS: [GuestKind; 2] = [GuestKind::Qemu, GuestKind::Lxc];
-
-    fn lifecycle_permutations() -> Vec<String> {
-        use ProxmoxAction::*;
-        KINDS
-            .iter()
-            .flat_map(|&k| [Start, Stop, Shutdown, Reboot].map(|a| lifecycle_op(k, a)))
-            .collect()
-    }
-
-    fn tool_reaches(src: &str) -> Vec<String> {
-        src.split("reaches = [")
-            .skip(1)
-            .flat_map(|rest| {
-                rest[..rest.find(']').unwrap()]
-                    .split(',')
-                    .map(|s| s.trim().trim_matches('"').to_string())
-                    .filter(|s| s.starts_with("proxmox."))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn declared_lifecycle_and_destroy_lists_cover_every_permutation() {
-        let mut lifecycle = lifecycle_permutations();
-        lifecycle.sort();
-        let mut declared: Vec<String> = unit_provider::LIFECYCLE_OPS.map(String::from).to_vec();
-        declared.sort();
-        assert_eq!(declared, lifecycle);
-        let mut action = tool_reaches(include_str!("tools.rs"));
-        action.retain(|op| op.contains("_status_"));
-        action.sort();
-        assert_eq!(action, lifecycle);
-        let mut destroy = KINDS.map(destroy_op).to_vec();
-        destroy.sort();
-        let mut declared = unit_provider::DESTROY_OPS.map(String::from).to_vec();
-        declared.sort();
-        assert_eq!(declared, destroy);
-        assert!(!tool_reaches(include_str!("access.rs")).is_empty());
-    }
 
     #[test]
     fn lifecycle_posts_to_the_guest_status_path_without_a_body() {

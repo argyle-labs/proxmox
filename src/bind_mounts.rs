@@ -1,27 +1,4 @@
-//! LXC app state that vzdump misses.
-//!
-//! vzdump (and so PBS) never includes an LXC bind mount (`mpN: /host/path,…`),
-//! and includes a volume mount only with `backup=1`. An app whose live state
-//! sits in a bind mount therefore has no backup at all, however healthy its
-//! vzdump job looks: zigbee2mqtt's live `/etc/zigbee2mqtt` is a bind mount,
-//! while the `/opt/zigbee2mqtt/data` inside the rootfs is stale.
-//!
-//! This module:
-//!
-//! * resolves every `mpN` of a container from its config (node-local, from
-//!   `/etc/pve/lxc/<vmid>.conf`, where the bind sources are host paths);
-//! * maps the container to an app through [`APP_PROFILES`] and locates each of
-//!   the app's data paths: rootfs, a volume mount, or a bind mount;
-//! * assigns each a [`Method`]. Data in a bind mount is always
-//!   [`Method::HostCapture`], never [`Method::Vzdump`], the only method that can
-//!   land on PBS;
-//! * contributes the `lxc-bind` backup kind, which copies those host paths, and
-//!   the `bind-uncovered` diagnostic.
-//!
-//! Reading a bind source usually needs root (container-owned files map to
-//! uid 100000+). [`HostTree`] is the seam: [`UnprivilegedTree`] copies what the
-//! plugin user can read and fails naming orca#762 (the privileged host-read
-//! seam) on anything it cannot.
+use plugin_toolkit::contract::diagnostics::FindingKind;
 
 use std::path::{Path, PathBuf};
 
@@ -33,22 +10,16 @@ use plugin_toolkit::mount_audit::MountKind;
 use crate::mount_scan::{RawMount, kind_of, parse_mountpoints};
 use crate::pve_config::{AbsPath, BindSource, PveStr, ResolvedBind, check_bind_source};
 
-const PROVIDER: &str = "proxmox";
 const PVE_LXC_DIR: &str = "/etc/pve/lxc";
 
-/// Where one app keeps the state a backup must capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppProfile {
     pub app: &'static str,
-    /// Lowercase substrings of the container's hostname that identify the app.
     pub matches: &'static [&'static str],
-    /// In-container paths holding the app's state.
     pub data_paths: &'static [&'static str],
     pub note: Option<&'static str>,
 }
 
-/// Per-app data paths. First match wins, so a name that contains another
-/// app's name (`zigbee2mqtt` contains `mqtt`) is listed first.
 pub const APP_PROFILES: &[AppProfile] = &[
     AppProfile {
         app: "zigbee2mqtt",
@@ -118,8 +89,8 @@ pub fn app_for(hostname: &str) -> Option<&'static AppProfile> {
         .find(|p| p.matches.iter().any(|m| h.contains(m)))
 }
 
-#[orca_struct(eq, rename_all = "snake_case", description = "Where a path lives.")]
-#[serde(tag = "kind")]
+#[orca::object(eq, rename_all = "snake_case", description = "Where a path lives.")]
+#[orca(tag = "kind")]
 pub enum Location {
     Rootfs,
     Volume {
@@ -135,7 +106,7 @@ pub enum Location {
     },
 }
 
-#[orca_struct(
+#[orca::object(
     copy,
     eq,
     rename_all = "snake_case",
@@ -152,7 +123,6 @@ pub enum Method {
     Uncovered,
 }
 
-/// The only place a [`Location`] is mapped to a [`Method`].
 pub fn method_for(loc: &Location) -> Method {
     match loc {
         Location::Rootfs => Method::Vzdump,
@@ -164,14 +134,14 @@ pub fn method_for(loc: &Location) -> Method {
     }
 }
 
-#[orca_struct(eq, verbatim)]
+#[orca::object(eq, verbatim)]
 pub struct DataPathPlan {
     pub path: String,
     pub location: Location,
     pub method: Method,
 }
 
-#[orca_struct(eq, verbatim)]
+#[orca::object(eq, verbatim)]
 pub struct MountPlan {
     pub key: String,
     pub source: String,
@@ -179,7 +149,7 @@ pub struct MountPlan {
     pub bind: bool,
     pub read_only: bool,
     #[orca(description = "App data paths inside this mount.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub app_paths: Vec<String>,
     #[orca(
         description = "`HostCapture` only when app state lives here; a bind with no known app state is bulk data and stays `Uncovered` (backups are config-only)."
@@ -187,22 +157,20 @@ pub struct MountPlan {
     pub method: Method,
 }
 
-#[orca_struct(eq, verbatim)]
+#[orca::object(eq, verbatim)]
 pub struct GuestPlan {
     pub node: String,
     pub vmid: u64,
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub app: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub note: Option<String>,
     pub data_paths: Vec<DataPathPlan>,
     pub mounts: Vec<MountPlan>,
 }
 
 impl GuestPlan {
-    /// The `(mount key, in-container path, host path)` the `lxc-bind` kind
-    /// copies.
     pub fn host_captures(&self) -> Vec<(&str, &str, &str)> {
         self.data_paths
             .iter()
@@ -216,7 +184,6 @@ impl GuestPlan {
     }
 }
 
-/// `rest` of `path` below `mount`, comparing whole components.
 fn below<'a>(path: &'a str, mount: &str) -> Option<&'a str> {
     let mount = mount.trim_end_matches('/');
     if mount.is_empty() {
@@ -230,8 +197,6 @@ fn below<'a>(path: &'a str, mount: &str) -> Option<&'a str> {
     }
 }
 
-/// Pure: where `path` lives given the container's mounts. The deepest mount
-/// containing it wins, as it does in the container.
 pub fn locate(path: &str, mounts: &[RawMount]) -> Location {
     let best = mounts
         .iter()
@@ -261,7 +226,6 @@ fn hostname_of(conf: &str) -> Option<String> {
         .map(|h| h.to_string())
 }
 
-/// Only the live config: `[snapshot]` and `[pve:pending]` sections follow it.
 fn live_section(conf: &str) -> String {
     conf.lines()
         .take_while(|l| !l.trim_start().starts_with('['))
@@ -269,7 +233,6 @@ fn live_section(conf: &str) -> String {
         .join("\n")
 }
 
-/// Pure: the backup plan for one container from its config text.
 pub fn plan_guest(node: &str, vmid: u64, conf: &str) -> GuestPlan {
     let mounts = parse_mountpoints(&live_section(conf));
     let name = hostname_of(conf).unwrap_or_else(|| format!("ct-{vmid}"));
@@ -326,7 +289,6 @@ pub fn plan_guest(node: &str, vmid: u64, conf: &str) -> GuestPlan {
     }
 }
 
-/// Every container configured on this node, planned. Empty off a PVE node.
 pub fn local_plans() -> Vec<GuestPlan> {
     let Ok(entries) = std::fs::read_dir(PVE_LXC_DIR) else {
         return Vec::new();
@@ -348,21 +310,12 @@ pub fn local_plans() -> Vec<GuestPlan> {
     plans
 }
 
-// ── host capture seam ───────────────────────────────────────────────────────
-
-/// Copies host trees in and out of a backup payload.
 pub trait HostTree {
-    /// Whether `path` can be read now; `false` means a capture would fail.
     fn readable(&self, path: &Path) -> bool;
-    /// Copy host path `host` (file or directory) to `rel` below payload
-    /// directory `dir`; returns files copied.
     fn capture(&self, host: &Path, dir: &Path, rel: &Path) -> Result<u64>;
-    /// Copy `rel` below `dir` back over host path `host`; returns files copied.
     fn restore(&self, dir: &Path, rel: &Path, host: &Path) -> Result<u64>;
 }
 
-/// Plain `std::fs` as the plugin user. Ownership and modes beyond the
-/// permission bits are not preserved, which only a root copy can do.
 pub struct UnprivilegedTree;
 
 const NEEDS_ROOT: &str =
@@ -376,10 +329,6 @@ fn io_err(op: &str, path: &Path, e: std::io::Error) -> anyhow::Error {
     }
 }
 
-/// Copy host path `host` to `rel` below orca's own `payload` directory, or
-/// back when `to_host`. The host side is opened by fd from `/` with no
-/// symlink followed anywhere; the payload side is walked by fd below
-/// `payload`.
 fn copy_between(host: &Path, payload: &Path, rel: &Path, to_host: bool) -> Result<u64> {
     let dest = &payload.join(rel);
     let (host_dir, host_name) = crate::fd_tree::split(host).map_err(|e| io_err("open", host, e))?;
@@ -405,7 +354,6 @@ fn copy_between(host: &Path, payload: &Path, rel: &Path, to_host: bool) -> Resul
 }
 
 impl HostTree for UnprivilegedTree {
-    /// Probed the way a capture opens it: by fd, following no symlink.
     fn readable(&self, path: &Path) -> bool {
         let Ok((dir, name)) = crate::fd_tree::split(path) else {
             return false;
@@ -431,14 +379,10 @@ impl HostTree for UnprivilegedTree {
     }
 }
 
-/// Payload location of one captured path: `<mount key>/<in-container path>`,
-/// so two paths in one mount never collide.
 fn payload_path(key: &str, path: &str) -> PathBuf {
     Path::new(key).join(path.trim_start_matches('/'))
 }
 
-/// Copy every host-captured path of `plan` into `dir`, with the plan itself as
-/// `plan.json`. Fails on the first path that cannot be copied.
 pub fn capture(tree: &dyn HostTree, plan: &GuestPlan, dir: &Path) -> Result<u64> {
     let captures = plan.host_captures();
     if captures.is_empty() {
@@ -459,8 +403,6 @@ pub fn capture(tree: &dyn HostTree, plan: &GuestPlan, dir: &Path) -> Result<u64>
     Ok(n)
 }
 
-/// Whether `rel` exists below payload `dir`, probed by fd without following
-/// a symlink.
 fn payload_has(dir: &Path, rel: &Path) -> bool {
     let Ok((parent, name)) = crate::fd_tree::split(rel) else {
         return false;
@@ -477,10 +419,6 @@ fn payload_has(dir: &Path, rel: &Path) -> bool {
     d.lstat(name).is_ok()
 }
 
-/// Copy captured paths back to the host paths the current plan resolves them
-/// to. A path whose mount moved since the backup is restored to its new host
-/// location, since the plan is recomputed from the live config. `clear` turns
-/// each destination into the path written, or refuses it.
 pub fn restore(
     tree: &dyn HostTree,
     plan: &GuestPlan,
@@ -501,8 +439,6 @@ pub fn restore(
     Ok(n)
 }
 
-// ── lxc-bind backup kind ────────────────────────────────────────────────────
-
 pub fn kind_instances(plans: &[GuestPlan]) -> Vec<String> {
     plans
         .iter()
@@ -511,10 +447,8 @@ pub fn kind_instances(plans: &[GuestPlan]) -> Vec<String> {
         .collect()
 }
 
-/// Clears a restore destination through the endpoint's bind roots, resolved on
-/// this host.
 pub fn restore_check(endpoint: &str) -> Result<impl Fn(&str) -> Result<BindSource, String>> {
-    let row = crate::tools::endpoint_db::require(endpoint)?;
+    let row = crate::endpoints::endpoint_db::require(endpoint)?;
     let roots = crate::guest_mount::endpoint_bind_roots(&row).map_err(|e| anyhow!("{e}"))?;
     Ok(move |host: &str| {
         let p = AbsPath::parse_str(host).map_err(|why| format!("host path '{host}': {why}"))?;
@@ -522,10 +456,8 @@ pub fn restore_check(endpoint: &str) -> Result<impl Fn(&str) -> Result<BindSourc
     })
 }
 
-/// The one enabled endpoint that sees CT `vmid` on `node`; its bind roots
-/// govern a restore.
 fn endpoint_hosting(vmid: u64, node: &str) -> Result<String> {
-    let hits: Vec<String> = crate::tools::enabled_endpoint_names()
+    let hits: Vec<String> = crate::endpoints::enabled_endpoint_names()
         .into_iter()
         .filter(|name| {
             crate::lxc_guest::find_ct_opt(name, vmid)
@@ -544,9 +476,6 @@ fn endpoint_hosting(vmid: u64, node: &str) -> Result<String> {
     }
 }
 
-/// The plan for `"<node>/<vmid>"`, which must be a container on this node: the
-/// bind sources are paths on the node that owns it. Returns the endpoint that
-/// proves this host is that node.
 pub fn local_plan(instance: &str) -> Result<(GuestPlan, String)> {
     let (node, vmid) = instance
         .split_once('/')
@@ -562,10 +491,6 @@ pub fn local_plan(instance: &str) -> Result<(GuestPlan, String)> {
     Ok((plan_guest(node, vmid, &conf), endpoint))
 }
 
-// ── diagnostic ──────────────────────────────────────────────────────────────
-
-/// Pure: findings for one container. `readable` reports whether the plugin can
-/// read a host path now, which is what decides whether `lxc-bind` covers it.
 pub fn findings_for(plan: &GuestPlan, readable: &dyn Fn(&str) -> bool) -> Vec<Finding> {
     let mut out = Vec::new();
     let who = format!("CT {} ('{}')", plan.vmid, plan.name);
@@ -593,10 +518,11 @@ pub fn findings_for(plan: &GuestPlan, readable: &dyn Fn(&str) -> bool) -> Vec<Fi
                     continue;
                 }
                 out.push(Finding {
-                    id,
-                    provider: PROVIDER.to_string(),
+                    source: String::new(),
+                    kind: FindingKind::from(crate::diagnostics::KIND),
+                    subject: id,
                     severity: Severity::Warn,
-                    title: format!(
+                    cause: format!(
                         "{who} keeps {app} state in bind mount {} ({}) that no backup captures",
                         m.key, m.source
                     ),
@@ -610,14 +536,15 @@ pub fn findings_for(plan: &GuestPlan, readable: &dyn Fn(&str) -> bool) -> Vec<Fi
                             .map(|n| format!(" Note: {n}."))
                             .unwrap_or_default()
                     ),
-                    repair: None,
+                    remediation: Vec::new(),
                 });
             }
             Method::Uncovered if m.bind => out.push(Finding {
-                id,
-                provider: PROVIDER.to_string(),
+                source: String::new(),
+                kind: FindingKind::from(crate::diagnostics::KIND),
+                subject: id,
                 severity: Severity::Info,
-                title: format!(
+                cause: format!(
                     "{who} bind mount {} ({} -> {}) is not covered by any backup",
                     m.key, m.source, m.target
                 ),
@@ -632,7 +559,7 @@ pub fn findings_for(plan: &GuestPlan, readable: &dyn Fn(&str) -> bool) -> Vec<Fi
                         ""
                     }
                 ),
-                repair: None,
+                remediation: Vec::new(),
             }),
             Method::Uncovered => {
                 let severity = if m.app_paths.is_empty() {
@@ -641,10 +568,11 @@ pub fn findings_for(plan: &GuestPlan, readable: &dyn Fn(&str) -> bool) -> Vec<Fi
                     Severity::Warn
                 };
                 out.push(Finding {
-                    id,
-                    provider: PROVIDER.to_string(),
+                    source: String::new(),
+                    kind: FindingKind::from(crate::diagnostics::KIND),
+                    subject: id,
                     severity,
-                    title: format!(
+                    cause: format!(
                         "{who} volume {} ({}) is excluded from vzdump",
                         m.key, m.target
                     ),
@@ -661,7 +589,7 @@ pub fn findings_for(plan: &GuestPlan, readable: &dyn Fn(&str) -> bool) -> Vec<Fi
                         plan.vmid,
                         m.key
                     ),
-                    repair: None,
+                    remediation: Vec::new(),
                 });
             }
             Method::Vzdump => {}
@@ -670,7 +598,6 @@ pub fn findings_for(plan: &GuestPlan, readable: &dyn Fn(&str) -> bool) -> Vec<Fi
     out
 }
 
-/// Node-local sweep over `/etc/pve/lxc`. Empty off a PVE node.
 pub fn diagnose_bind_mounts() -> Vec<Finding> {
     let tree = UnprivilegedTree;
     local_plans()
@@ -679,37 +606,18 @@ pub fn diagnose_bind_mounts() -> Vec<Finding> {
         .collect()
 }
 
-// ── proxmox.lxc_data.plan ───────────────────────────────────────────────────
-
-#[orca_struct(args, no_default, verbatim)]
+#[orca::object(args, no_default, verbatim)]
 pub struct LxcDataPlanArgs {
     #[orca(description = "Limit to one container.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub ctid: Option<u64>,
-}
-
-#[orca_tool(
-    id = "01a26423-00fc-7d71-b28d-df7bdbb42bd4",
-    description = "Per container on this node: its mounts, the app's data paths, where each lives (rootfs / volume / bind) and how it is backed up (vzdump / lxc-bind host capture / uncovered). Read-only; empty off a PVE node.",
-    domain = "proxmox",
-    verb = "lxc_data.plan",
-    core_planned = false,
-    role = "read"
-)]
-async fn proxmox_lxc_data_plan(args: LxcDataPlanArgs, _ctx: &ToolCtx) -> Result<Vec<GuestPlan>> {
-    let mut plans = local_plans();
-    if let Some(ct) = args.ctid {
-        plans.retain(|p| p.vmid == ct);
-    }
-    Ok(plans)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A zigbee2mqtt CT whose live config dir is a bind mount.
     const Z2M: &str = "\
 arch: amd64
 hostname: zigbee2mqtt
@@ -794,7 +702,6 @@ mp0: /srv/old,mp=/etc/zigbee2mqtt
         assert_eq!(locate("/etc/gitea", &mounts), Location::Rootfs);
     }
 
-    /// The PBS rule: no bind-resident path is ever planned as vzdump.
     #[test]
     fn bind_data_is_never_planned_for_vzdump() {
         for p in APP_PROFILES {
@@ -841,13 +748,13 @@ mp0: /srv/old,mp=/etc/zigbee2mqtt
         let f = findings_for(&p, &|_| false);
         let warn = f
             .iter()
-            .find(|f| f.id == "bind-uncovered::hyp1::120::mp0")
+            .find(|f| f.subject == "bind-uncovered::hyp1::120::mp0")
             .unwrap();
         assert_eq!(warn.severity, Severity::Warn);
         assert!(warn.detail.contains("orca#762"), "{}", warn.detail);
         let info = f
             .iter()
-            .find(|f| f.id == "bind-uncovered::hyp1::120::mp1")
+            .find(|f| f.subject == "bind-uncovered::hyp1::120::mp1")
             .unwrap();
         assert_eq!(info.severity, Severity::Info);
 
@@ -855,7 +762,7 @@ mp0: /srv/old,mp=/etc/zigbee2mqtt
         assert!(
             readable
                 .iter()
-                .all(|f| f.id != "bind-uncovered::hyp1::120::mp0"),
+                .all(|f| f.subject != "bind-uncovered::hyp1::120::mp0"),
             "a capturable bind is covered by lxc-bind"
         );
     }
@@ -918,8 +825,6 @@ mp0: /srv/old,mp=/etc/zigbee2mqtt
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// `dir/sub` becomes a symlink to `outside` the moment the copy reaches
-    /// it, after the walk has already seen a real directory there.
     fn swap_on_open(dir: PathBuf, outside: PathBuf) {
         crate::fd_tree::BEFORE_OPEN.with(|h| {
             *h.borrow_mut() = Some(Box::new(move |name: &std::ffi::OsStr| {

@@ -1,8 +1,3 @@
-//! Tree copy by directory file descriptor. Every component is opened with
-//! `openat(O_NOFOLLOW)` from the fd of the directory above it, so a component
-//! swapped for a symlink mid-copy is refused instead of followed: what was
-//! opened is what gets read or written.
-
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -22,7 +17,6 @@ fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
-/// One plain name: a `/`, `.` or `..` would let `openat` leave the directory.
 fn plain(name: &OsStr) -> io::Result<()> {
     let b = name.as_bytes();
     if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') {
@@ -37,7 +31,6 @@ fn plain(name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-/// The components of absolute `path`, each a plain name.
 fn names(path: &Path) -> io::Result<Vec<&OsStr>> {
     let mut out = Vec::new();
     for c in path.components() {
@@ -61,36 +54,28 @@ fn names(path: &Path) -> io::Result<Vec<&OsStr>> {
     Ok(out)
 }
 
-/// Copied files never carry setuid, setgid or sticky.
 const FILE_MODE_MASK: u32 = 0o777;
-/// Copied directories keep sticky but never setuid or setgid.
 const DIR_MODE_MASK: u32 = 0o1777;
 
-/// Deepest directory nesting a copy descends before refusing.
 const MAX_DEPTH: usize = 256;
 
 fn errno_location() -> *mut libc::c_int {
     #[cfg(target_os = "linux")]
-    // SAFETY: returns this thread's errno slot.
     unsafe {
         libc::__errno_location()
     }
     #[cfg(not(target_os = "linux"))]
-    // SAFETY: returns this thread's errno slot.
     unsafe {
         libc::__error()
     }
 }
 
 fn fstat(fd: libc::c_int) -> io::Result<libc::stat> {
-    // SAFETY: zeroed `stat` is a valid out-parameter.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is live and `st` is writable.
     check(unsafe { libc::fstat(fd, &mut st) })?;
     Ok(st)
 }
 
-/// What [`Dir::lstat`] saw, without following a symlink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Dir,
@@ -99,20 +84,16 @@ pub enum Kind {
     Other,
 }
 
-/// An open directory; every operation is relative to its fd.
 pub struct Dir(OwnedFd);
 
 impl Dir {
     fn open_raw(base: libc::c_int, name: &OsStr) -> io::Result<Self> {
         let c = cstr(name)?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: `c` is NUL-terminated; `base` is AT_FDCWD or a live fd.
         let fd = check(unsafe { libc::openat(base, c.as_ptr(), flags) })?;
-        // SAFETY: `fd` was just returned by openat and nothing else owns it.
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
-    /// Open absolute `path`, refusing a symlink at any component.
     pub fn open(path: &Path) -> io::Result<Self> {
         let mut dir = Self::open_raw(libc::AT_FDCWD, OsStr::new("/"))?;
         for n in names(path)? {
@@ -121,14 +102,10 @@ impl Dir {
         Ok(dir)
     }
 
-    /// Open a directory orca itself owns, such as a backup payload, following
-    /// symlinks in its path; only what lies below it is walked by fd.
     pub fn open_trusted(path: &Path) -> io::Result<Self> {
         let c = cstr(path.as_os_str())?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-        // SAFETY: `c` is NUL-terminated.
         let fd = check(unsafe { libc::openat(libc::AT_FDCWD, c.as_ptr(), flags) })?;
-        // SAFETY: `fd` was just returned by openat and nothing else owns it.
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
@@ -138,13 +115,10 @@ impl Dir {
     }
 
     fn dev(&self) -> io::Result<u64> {
-        // `dev_t` is i32 on macOS and u64 on Linux.
         #[allow(clippy::unnecessary_cast)]
         Ok(fstat(self.0.as_raw_fd())?.st_dev as u64)
     }
 
-    /// `name` below this directory, refused if it is a symlink or another
-    /// filesystem is mounted there.
     fn open_dir_same_fs(&self, name: &OsStr) -> io::Result<Self> {
         plain(name)?;
         #[cfg(target_os = "linux")]
@@ -161,20 +135,16 @@ impl Dir {
         Ok(child)
     }
 
-    /// `openat2` with symlinks, `..` and mount crossings refused by the
-    /// kernel; `None` where the kernel or a sandbox lacks it.
     #[cfg(target_os = "linux")]
     fn openat2_dir(&self, name: &OsStr) -> Option<io::Result<Self>> {
         let c = match cstr(name) {
             Ok(c) => c,
             Err(e) => return Some(Err(e)),
         };
-        // SAFETY: zeroed `open_how` is valid; unset fields mean "none".
         let mut how: libc::open_how = unsafe { std::mem::zeroed() };
         how.flags =
             (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
         how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
-        // SAFETY: `c` is NUL-terminated, the fd is live, `how` outlives the call.
         let fd = unsafe {
             libc::syscall(
                 libc::SYS_openat2,
@@ -191,15 +161,12 @@ impl Dir {
                 _ => Some(Err(e)),
             };
         }
-        // SAFETY: `fd` was just returned by openat2 and nothing else owns it.
         Some(Ok(Self(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })))
     }
 
-    /// `name` as a directory, made with mode 0700 if absent.
     pub fn create_dir(&self, name: &OsStr) -> io::Result<Self> {
         plain(name)?;
         let c = cstr(name)?;
-        // SAFETY: `c` is NUL-terminated and the fd is live.
         let rc = unsafe { libc::mkdirat(self.0.as_raw_fd(), c.as_ptr(), 0o700) };
         if rc < 0 {
             let e = io::Error::last_os_error();
@@ -210,7 +177,6 @@ impl Dir {
         self.open_dir(name)
     }
 
-    /// [`Dir::create_dir`], refused across a mount point.
     fn create_dir_same_fs(&self, name: &OsStr) -> io::Result<Self> {
         drop(self.create_dir(name)?);
         self.open_dir_same_fs(name)
@@ -219,9 +185,7 @@ impl Dir {
     pub fn lstat(&self, name: &OsStr) -> io::Result<(Kind, u32)> {
         plain(name)?;
         let c = cstr(name)?;
-        // SAFETY: zeroed `stat` is a valid out-parameter.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `c` is NUL-terminated, the fd is live, `st` is writable.
         check(unsafe {
             libc::fstatat(
                 self.0.as_raw_fd(),
@@ -236,44 +200,33 @@ impl Dir {
             libc::S_IFLNK => Kind::Symlink,
             _ => Kind::Other,
         };
-        // `mode_t` is u16 on macOS and u32 on Linux.
         #[allow(clippy::useless_conversion)]
         let mode = u32::from(st.st_mode) & 0o7777;
         Ok((kind, mode))
     }
 
-    /// Entry names, without `.` and `..`.
     pub fn entries(&self) -> io::Result<Vec<OsString>> {
-        // SAFETY: duplicating a live fd; the copy is handed to fdopendir.
         let fd = check(unsafe { libc::dup(self.0.as_raw_fd()) })?;
-        // SAFETY: `fd` is a fresh directory fd that fdopendir takes ownership of.
         let dirp = unsafe { libc::fdopendir(fd) };
         if dirp.is_null() {
             let e = io::Error::last_os_error();
-            // SAFETY: fdopendir failed, so `fd` is still ours to close.
             unsafe { libc::close(fd) };
             return Err(e);
         }
-        // SAFETY: `dirp` is a live DIR*; the dup shares the offset, so rewind.
         unsafe { libc::rewinddir(dirp) };
         let mut out = Vec::new();
         let failed = loop {
-            // SAFETY: this thread's errno slot; readdir reports errors only there.
             unsafe { *errno_location() = 0 };
-            // SAFETY: `dirp` is live until closedir below.
             let ent = unsafe { libc::readdir(dirp) };
             if ent.is_null() {
-                // SAFETY: as above.
                 let errno = unsafe { *errno_location() };
                 break (errno != 0).then(|| io::Error::from_raw_os_error(errno));
             }
-            // SAFETY: readdir returned a valid dirent with a NUL-terminated name.
             let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
             if name != b"." && name != b".." {
                 out.push(OsString::from_vec(name.to_vec()));
             }
         };
-        // SAFETY: `dirp` is live and closed exactly once.
         unsafe { libc::closedir(dirp) };
         match failed {
             Some(e) => Err(e),
@@ -281,7 +234,6 @@ impl Dir {
         }
     }
 
-    /// `name` opened for reading, refused unless it is a regular file.
     pub fn open_file(&self, name: &OsStr) -> io::Result<File> {
         let file = self.file(name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
         if fstat(file.as_raw_fd())?.st_mode & libc::S_IFMT != libc::S_IFREG {
@@ -294,12 +246,9 @@ impl Dir {
     }
 
     fn set_mode(&self, mode: u32) -> io::Result<()> {
-        // SAFETY: the fd is live.
         check(unsafe { libc::fchmod(self.0.as_raw_fd(), mode as libc::mode_t) }).map(drop)
     }
 
-    /// A new regular file at `name`, replacing any non-directory there, so a
-    /// FIFO, device or hardlink left at the destination is never written into.
     pub fn create_file(&self, name: &OsStr, mode: u32) -> io::Result<File> {
         plain(name)?;
         let c = cstr(name)?;
@@ -310,7 +259,6 @@ impl Dir {
                     format!("refusing to replace directory {}", name.to_string_lossy()),
                 ));
             }
-            // SAFETY: `c` is NUL-terminated and the fd is live.
             Ok(_) => {
                 check(unsafe { libc::unlinkat(self.0.as_raw_fd(), c.as_ptr(), 0) }).map(drop)?
             }
@@ -332,11 +280,9 @@ impl Dir {
         plain(name)?;
         let c = cstr(name)?;
         let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: `c` is NUL-terminated and the fd is live.
         let fd = check(unsafe {
             libc::openat(self.0.as_raw_fd(), c.as_ptr(), flags, mode as libc::c_uint)
         })?;
-        // SAFETY: `fd` was just returned by openat and nothing else owns it.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
@@ -344,7 +290,6 @@ impl Dir {
         plain(name)?;
         let c = cstr(name)?;
         let mut buf = vec![0u8; libc::PATH_MAX as usize];
-        // SAFETY: `buf` is writable for its length; `c` is NUL-terminated.
         let n = unsafe {
             libc::readlinkat(
                 self.0.as_raw_fd(),
@@ -360,7 +305,6 @@ impl Dir {
         Ok(OsString::from_vec(buf))
     }
 
-    /// Put a symlink to `target` at `name`, replacing a non-directory there.
     pub fn symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
         plain(name)?;
         let c = cstr(name)?;
@@ -371,7 +315,6 @@ impl Dir {
                     format!("refusing to replace directory {}", name.to_string_lossy()),
                 ));
             }
-            // SAFETY: `c` is NUL-terminated and the fd is live.
             Ok(_) => {
                 check(unsafe { libc::unlinkat(self.0.as_raw_fd(), c.as_ptr(), 0) }).map(drop)?
             }
@@ -379,12 +322,10 @@ impl Dir {
             Err(e) => return Err(e),
         }
         let t = cstr(target)?;
-        // SAFETY: both strings are NUL-terminated and the fd is live.
         check(unsafe { libc::symlinkat(t.as_ptr(), self.0.as_raw_fd(), c.as_ptr()) }).map(drop)
     }
 }
 
-/// The open directory holding `path`, and `path`'s last component.
 pub fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => Ok((parent, name)),
@@ -400,8 +341,6 @@ pub type Hook = Box<dyn FnMut(&OsStr)>;
 
 #[cfg(test)]
 thread_local! {
-    /// Called with each directory name just before it is opened, so tests can
-    /// race a swap into the copy.
     pub static BEFORE_OPEN: std::cell::RefCell<Option<Hook>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -415,10 +354,6 @@ fn before_open(_name: &OsStr) {
     });
 }
 
-/// Copy entry `name` of `from` to entry `as_name` of `into`, never following
-/// a symlink on either side or crossing into another filesystem below the
-/// top. Symlinks are recreated as symlinks; sockets, fifos and devices are
-/// skipped. Returns files copied.
 pub fn copy(from: &Dir, name: &OsStr, into: &Dir, as_name: &OsStr) -> io::Result<u64> {
     copy_at(from, name, into, as_name, 0, MAX_DEPTH)
 }
@@ -496,7 +431,6 @@ mod tests {
         std::fs::create_dir_all(d.join("dest")).unwrap();
         std::fs::write(d.join("src/f"), "new").unwrap();
         let fifo = CString::new(d.join("dest/f").as_os_str().as_bytes()).unwrap();
-        // SAFETY: `fifo` is NUL-terminated.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         let (src, dest) = (
             Dir::open(&d.join("src")).unwrap(),
@@ -564,7 +498,6 @@ mod tests {
     fn a_fifo_source_is_never_read_as_a_file() {
         let d = scratch("fifo-src");
         let fifo = CString::new(d.join("p").as_os_str().as_bytes()).unwrap();
-        // SAFETY: `fifo` is NUL-terminated.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(Dir::open(&d).unwrap().open_file(OsStr::new("p")).is_err());
         std::fs::remove_dir_all(&d).unwrap();

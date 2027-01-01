@@ -1,21 +1,13 @@
-//! Node vCPU commitment — a `diagnostics` provider surface.
-//!
-//! vCPU over-subscription is normal: cores time-slice, so only a steep ratio
-//! earns an `Info` nudge. Memory commitment is judged in [`crate::memory`].
+use plugin_toolkit::contract::diagnostics::FindingKind;
 
 use crate::GuestKind;
+use crate::endpoints::for_each_enabled_endpoint;
 use crate::responses::{ClusterResource, ResourceType, cluster_resources};
-use crate::tools::for_each_enabled_endpoint;
 use plugin_toolkit::contract::diagnostics::{Finding, Severity};
 use std::collections::HashMap;
 
-/// vCPUs committed per physical core before an `Info` nudge. Deliberately
-/// steep: mild over-subscription is correct practice, not a defect.
 pub const VCPU_RATIO_INFO: f64 = 4.0;
 
-const PROVIDER: &str = "proxmox";
-
-/// One node's physical capacity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeCapacity {
     pub node: String,
@@ -23,8 +15,6 @@ pub struct NodeCapacity {
     pub phys_cpus: f64,
 }
 
-/// One *running* guest's allocation. Stopped guests reserve nothing and are
-/// filtered out before assessment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuestAlloc {
     pub name: String,
@@ -33,37 +23,18 @@ pub struct GuestAlloc {
     pub vcpus: f64,
 }
 
-/// What one node has committed, split by how binding each commitment is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Commitment {
     pub node: String,
     pub phys_mem_bytes: u64,
     pub phys_cpus: f64,
-    /// Memory reserved by QEMU VMs — unreclaimable.
     pub reserved_mem_bytes: u64,
-    /// Memory *capped* for LXC guests — opportunistic, usually far under-used.
     pub capped_mem_bytes: u64,
     pub vcpus_committed: f64,
     pub guest_count: usize,
 }
 
 impl Commitment {
-    pub fn total_mem_bytes(&self) -> u64 {
-        self.reserved_mem_bytes
-            .saturating_add(self.capped_mem_bytes)
-    }
-
-    /// Share of physical memory reserved by VMs alone.
-    pub fn reserved_pct(&self) -> f64 {
-        pct(self.reserved_mem_bytes, self.phys_mem_bytes)
-    }
-
-    /// Share of physical memory committed in total (VM reserved + LXC caps).
-    pub fn total_pct(&self) -> f64 {
-        pct(self.total_mem_bytes(), self.phys_mem_bytes)
-    }
-
-    /// Committed vCPUs per physical core.
     pub fn vcpu_ratio(&self) -> f64 {
         if self.phys_cpus <= 0.0 {
             return 0.0;
@@ -72,14 +43,6 @@ impl Commitment {
     }
 }
 
-fn pct(part: u64, whole: u64) -> f64 {
-    if whole == 0 {
-        return 0.0;
-    }
-    (part as f64 / whole as f64) * 100.0
-}
-
-/// Pure: fold a node's running guests into its commitment totals.
 pub fn assess(node: &NodeCapacity, guests: &[GuestAlloc]) -> Commitment {
     let mut c = Commitment {
         node: node.node.clone(),
@@ -102,7 +65,6 @@ pub fn assess(node: &NodeCapacity, guests: &[GuestAlloc]) -> Commitment {
     c
 }
 
-/// Pure: turn a commitment into findings. Empty when the node is within limits.
 pub fn findings_for(c: &Commitment) -> Vec<Finding> {
     let mut out = Vec::new();
     if c.phys_mem_bytes == 0 {
@@ -116,11 +78,11 @@ pub fn findings_for(c: &Commitment) -> Vec<Finding> {
 
 fn finding_vcpu(c: &Commitment) -> Finding {
     Finding {
-        id: format!("capacity-vcpu::{}", c.node),
-        provider: PROVIDER.to_string(),
-        // Info, not Warn: CPU time-slices. This is a nudge, not a fault.
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("capacity-vcpu::{}", c.node),
         severity: Severity::Info,
-        title: format!(
+        cause: format!(
             "PVE node '{}' has {:.1}x more vCPUs committed than physical cores",
             c.node,
             c.vcpu_ratio()
@@ -138,14 +100,10 @@ fn finding_vcpu(c: &Commitment) -> Finding {
             c.phys_cpus,
             c.vcpu_ratio()
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
-/// Fan out across every enabled endpoint, fold each node's running guests into
-/// a [`Commitment`], and emit findings. One `/cluster/resources` call per
-/// endpoint returns both the nodes and their guests, so this costs a single
-/// round trip.
 pub async fn diagnose_overallocation() -> Vec<Finding> {
     for_each_enabled_endpoint("diagnostics.capacity", |cfg, _ep| async move {
         let items = cluster_resources(&cfg.endpoint, None)?;
@@ -162,9 +120,6 @@ pub async fn diagnose_overallocation() -> Vec<Finding> {
     .await
 }
 
-/// Split a `/cluster/resources` payload into node capacities and the running
-/// guests on each. Stopped guests and templates reserve nothing, so they are
-/// dropped here rather than being weighed and discounted later.
 fn partition_resources(
     items: Vec<ClusterResource>,
 ) -> (Vec<NodeCapacity>, HashMap<String, Vec<GuestAlloc>>) {
@@ -240,8 +195,6 @@ mod tests {
         }
     }
 
-    /// vCPU over-subscription alone must never fire: 24 vCPUs on 20 cores is
-    /// ordinary and correct. A check that flags this is noise.
     #[test]
     fn mild_vcpu_oversubscription_is_not_a_finding() {
         let n = node("thor", 64.0, 20.0);
@@ -268,7 +221,7 @@ mod tests {
             Severity::Info,
             "CPU time-slices — never Warn"
         );
-        assert_eq!(f[0].id, "capacity-vcpu::small");
+        assert_eq!(f[0].subject, "capacity-vcpu::small");
     }
 
     #[test]
@@ -276,28 +229,5 @@ mod tests {
         let n = node("frigg", 62.6, 16.0);
         let c = assess(&n, &[vm("a", 12.0, 4.0), ct("b", 8.0, 4.0)]);
         assert!(findings_for(&c).is_empty());
-    }
-
-    /// Unknown capacity must not produce a divide-by-zero finding or a 0%
-    /// claim — an endpoint that did not report node memory says nothing.
-    #[test]
-    fn unknown_node_capacity_is_silent() {
-        let n = node("mystery", 0.0, 0.0);
-        let c = assess(&n, &[vm("a", 8.0, 4.0)]);
-        assert_eq!(c.total_pct(), 0.0);
-        assert_eq!(c.vcpu_ratio(), 0.0);
-        assert!(findings_for(&c).is_empty());
-    }
-
-    #[test]
-    fn assess_splits_reserved_from_capped() {
-        let n = node("n", 32.0, 8.0);
-        let c = assess(&n, &[vm("v", 4.0, 2.0), ct("c", 6.0, 3.0)]);
-
-        assert_eq!(c.reserved_mem_bytes, (4.0 * 1024.0f64.powi(3)) as u64);
-        assert_eq!(c.capped_mem_bytes, (6.0 * 1024.0f64.powi(3)) as u64);
-        assert_eq!(c.total_mem_bytes(), (10.0 * 1024.0f64.powi(3)) as u64);
-        assert_eq!(c.vcpus_committed, 5.0);
-        assert_eq!(c.guest_count, 2);
     }
 }

@@ -1,47 +1,15 @@
-//! LXC shm-trap detection — a `diagnostics` finding for the "tmpfs bigger than
-//! the memory cgroup" misconfiguration that OOM-kills whatever runs in the CT.
-//!
-//! A Proxmox LXC gets a memory cgroup limit (`memory: N` MB). Any tmpfs mount
-//! inside the CT — most commonly `/dev/shm`, declared as a raw
-//! `lxc.mount.entry: tmpfs dev/shm tmpfs ... size=Ng` — is charged against that
-//! same cgroup. When a tmpfs is sized LARGER than the memory limit, filling it
-//! (e.g. a Plex/Jellyfin transcode writing segments to `/dev/shm`) pushes the
-//! CT past its cgroup limit and the kernel OOM-kills the process, which the
-//! service supervisor then restarts: a crash-loop. See
-//! [[media-lxc-shm-tmpfs-exceeds-cgroup-oom-trap]] (mimir/njord/jellyfin,
-//! 2026-08-19).
-//!
-//! Detection is pure and node-local: parse `/etc/pve/lxc/<vmid>.conf` for the
-//! `memory:` cap and every `lxc.mount.entry` tmpfs `size=`, and flag any tmpfs
-//! whose size alone meets or exceeds the cap (it can never be filled without
-//! OOM). The raw `lxc.mount.entry` lines are NOT exposed by the PVE config API,
-//! so this reads the conf file directly — which only works on a cluster node
-//! (`/etc/pve` is the shared pmxcfs mount).
-//!
-//! Not covered here: a `mp*` bind-mount whose HOST source is a tmpfs (e.g.
-//! jellyfin's `mp2: /srv/jellyfin-transcode`). That can't be judged from the CT
-//! conf alone — the host mount table is needed — so it's out of scope for this
-//! pure check.
-
-/// A tmpfs mount declared in an LXC config, with its ceiling in MiB.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TmpfsMount {
-    /// Mount target as written in the conf (e.g. `dev/shm`).
     pub target: String,
-    /// Declared `size=` ceiling, in MiB.
     pub size_mb: u64,
 }
 
-/// The memory-relevant slice of an LXC config.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LxcMemProfile {
-    /// `memory:` cgroup limit in MiB, if present.
     pub memory_mb: Option<u64>,
-    /// Every `lxc.mount.entry` tmpfs with a `size=`.
     pub tmpfs: Vec<TmpfsMount>,
 }
 
-/// One detected trap: a tmpfs sized at/over the CT's memory cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShmTrap {
     pub target: String,
@@ -49,9 +17,6 @@ pub struct ShmTrap {
     pub memory_mb: u64,
 }
 
-/// Parse a `size=` value like `6g`, `512m`, `1024k`, or a bare byte count into
-/// MiB (rounded down; a sub-MiB size floors to 0). Returns `None` if the value
-/// can't be parsed.
 fn parse_size_mb(raw: &str) -> Option<u64> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -65,26 +30,17 @@ fn parse_size_mb(raw: &str) -> Option<u64> {
         _ => return None,
     };
     if mult == 0 {
-        // bare byte count
         return num.parse::<u64>().ok().map(|b| b / (1024 * 1024));
     }
     num.parse::<u64>().ok().map(|n| n * mult)
 }
 
-/// Extract the `size=` field from a tmpfs `lxc.mount.entry` option list.
-/// e.g. `nodev,nosuid,size=6g,mode=1777,create=dir` → `Some(6144)`.
 fn tmpfs_size_from_opts(opts: &str) -> Option<u64> {
     opts.split(',')
         .find_map(|kv| kv.trim().strip_prefix("size="))
         .and_then(parse_size_mb)
 }
 
-/// Parse the memory cap + tmpfs mounts out of an `/etc/pve/lxc/<vmid>.conf`.
-///
-/// The `memory:` key is MiB. A tmpfs mount looks like:
-/// `lxc.mount.entry: tmpfs dev/shm tmpfs nodev,nosuid,size=6g,... 0 0`
-/// — fields after `lxc.mount.entry:` are: fs_spec, mountpoint, fstype, options,
-/// dump, pass. We only record entries with fstype `tmpfs` AND a `size=`.
 pub fn parse_lxc_conf(conf: &str) -> LxcMemProfile {
     let mut profile = LxcMemProfile::default();
     for line in conf.lines() {
@@ -97,7 +53,6 @@ pub fn parse_lxc_conf(conf: &str) -> LxcMemProfile {
             continue;
         };
         let f: Vec<&str> = entry.split_whitespace().collect();
-        // fs_spec, mountpoint, fstype, options, ...
         if f.len() >= 4
             && f[0] == "tmpfs"
             && f[2] == "tmpfs"
@@ -112,10 +67,6 @@ pub fn parse_lxc_conf(conf: &str) -> LxcMemProfile {
     profile
 }
 
-/// Classify a profile into any shm-traps: tmpfs mounts whose ceiling meets or
-/// exceeds the memory cap. A tmpfs == the cap is already a trap (filling it
-/// leaves zero headroom for the process itself → OOM), so the test is `>=`.
-/// With no `memory:` cap (unlimited) there is no trap.
 pub fn classify_traps(profile: &LxcMemProfile) -> Vec<ShmTrap> {
     let Some(mem) = profile.memory_mb else {
         return Vec::new();
@@ -160,7 +111,6 @@ mod tests {
         assert_eq!(tmpfs_size_from_opts("nodev,nosuid,mode=1777"), None);
     }
 
-    // mimir CT110 as it actually was on 2026-08-19: 6 GiB /dev/shm in a 4 GiB CT.
     const MIMIR_CONF: &str = "\
 arch: amd64
 cores: 6
@@ -189,7 +139,6 @@ lxc.mount.entry: tmpfs dev/shm tmpfs nodev,nosuid,size=6g,mode=1777,create=dir 0
 
     #[test]
     fn njord_ratio_is_worse_but_same_trap() {
-        // njord CT115: 4 GiB shm in a 2 GiB CT.
         let conf = "memory: 2048\n\
             lxc.mount.entry: tmpfs dev/shm tmpfs nodev,nosuid,size=4g,mode=1777,create=dir 0 0\n";
         let traps = classify_traps(&parse_lxc_conf(conf));
@@ -199,7 +148,6 @@ lxc.mount.entry: tmpfs dev/shm tmpfs nodev,nosuid,size=6g,mode=1777,create=dir 0
 
     #[test]
     fn healthy_config_has_no_trap() {
-        // shm sized under the cap → fine.
         let conf = "memory: 8192\n\
             lxc.mount.entry: tmpfs dev/shm tmpfs nodev,nosuid,size=4g,mode=1777,create=dir 0 0\n";
         assert!(classify_traps(&parse_lxc_conf(conf)).is_empty());
@@ -207,7 +155,6 @@ lxc.mount.entry: tmpfs dev/shm tmpfs nodev,nosuid,size=6g,mode=1777,create=dir 0
 
     #[test]
     fn tmpfs_equal_to_cap_is_a_trap() {
-        // Equal leaves zero headroom for the process itself.
         let conf = "memory: 4096\n\
             lxc.mount.entry: tmpfs dev/shm tmpfs size=4g,mode=1777 0 0\n";
         assert_eq!(classify_traps(&parse_lxc_conf(conf)).len(), 1);

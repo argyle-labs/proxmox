@@ -1,7 +1,3 @@
-//! Facts about this PVE node read from its local files, never the network:
-//! which node this host is, the host uid/gid ranges containers map to, and the
-//! host paths privileged containers bind.
-
 use std::path::Path;
 
 const MEMBERS: &str = "/etc/pve/.members";
@@ -9,14 +5,11 @@ const COROSYNC_CONF: &str = "/etc/pve/corosync.conf";
 const SUBUID: &str = "/etc/subuid";
 const SUBGID: &str = "/etc/subgid";
 const LXC_DIR: &str = "/etc/pve/lxc";
-/// PVE's mapping for an unprivileged CT without a custom `lxc.idmap`.
 const PVE_DEFAULT_RANGE: IdRange = IdRange {
     start: 100_000,
     count: 65_536,
 };
 
-/// Proof that this host is PVE node `node`: pmxcfs names it in `.members`,
-/// and on a cluster corosync's node list carries it too.
 pub fn prove_node(node: &str) -> Result<(), String> {
     let members = std::fs::read_to_string(MEMBERS)
         .map_err(|e| format!("cannot prove this host is node '{node}': read {MEMBERS}: {e}"))?;
@@ -49,7 +42,6 @@ fn members_prove(members: &str, corosync: Option<&str>, node: &str) -> Result<()
     Ok(())
 }
 
-/// `name:` values inside corosync's `nodelist { node { … } }` blocks.
 fn corosync_nodes(conf: &str) -> Vec<String> {
     let mut depth = 0usize;
     let mut in_nodelist = None;
@@ -86,7 +78,6 @@ impl IdRange {
     }
 }
 
-/// Host ids a container can act as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestIds {
     uids: Vec<IdRange>,
@@ -94,8 +85,6 @@ pub struct GuestIds {
 }
 
 impl GuestIds {
-    /// From `/etc/subuid`, `/etc/subgid` and every CT's `lxc.idmap`; missing
-    /// files leave PVE's default range.
     pub fn load() -> Self {
         let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
         let confs: Vec<String> = ct_confs().into_iter().map(|(_, c)| c).collect();
@@ -134,7 +123,6 @@ impl GuestIds {
     }
 }
 
-/// `name:start:count` lines.
 fn sub_ranges(text: &str) -> Vec<IdRange> {
     text.lines()
         .filter_map(|l| {
@@ -147,7 +135,6 @@ fn sub_ranges(text: &str) -> Vec<IdRange> {
         .collect()
 }
 
-/// Host-side ranges of `lxc.idmap: <u|g> <ct start> <host start> <count>`.
 fn idmaps(conf: &str) -> Vec<(char, IdRange)> {
     conf.lines()
         .take_while(|l| !l.trim_start().starts_with('['))
@@ -169,7 +156,6 @@ fn idmaps(conf: &str) -> Vec<(char, IdRange)> {
         .collect()
 }
 
-/// Host-path bind sources of every privileged CT on this node.
 pub fn privileged_binds() -> Vec<(u64, String)> {
     privileged_binds_in(&ct_confs())
 }

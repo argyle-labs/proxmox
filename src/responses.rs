@@ -1,148 +1,10 @@
-//! Typed responses for every `proxmox::Client` method.
-//!
-//! Single source of truth for the upstream Proxmox API envelope shape.
-//! `topology.rs` and `tools.rs` reach into this
-//! module instead of redefining envelopes locally or doing the
-//! round-trip-through-a-JSON-string hack.
-//!
-//! Every response wraps Proxmox's `{ "data": ... }` envelope. Missing
-//! scalars default via `#[serde(default)]` so a thin reply doesn't
-//! fail-shut the whole tick — the reconciler treats absent fields as
-//! "no signal," not "crash."
-//!
-//! These types derive `JsonSchema` because the `tools.rs` surface
-//! returns them directly to CLI/REST/MCP; the schema is what populates
-//! the OpenAPI spec + clap parsers + MCP tool definitions.
+use plugin_toolkit::prelude::orca;
 
-use plugin_toolkit::prelude::orca_struct;
-
-// ── /nodes ──────────────────────────────────────────────────────────────────
-
-#[orca_struct(default, verbatim)]
-pub struct NodeListResponse {
-    #[serde(default)]
-    pub data: Vec<NodeEntry>,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct NodeEntry {
-    pub node: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub uptime: Option<u64>,
-    #[serde(default)]
-    pub cpu: Option<f64>,
-    #[serde(default)]
-    pub mem: Option<u64>,
-    #[serde(default)]
-    pub maxmem: Option<u64>,
-    #[serde(default)]
-    pub level: Option<String>,
-}
-
-// ── /nodes/{node}/status ────────────────────────────────────────────────────
-
-#[orca_struct(default, verbatim)]
-pub struct NodeStatusResponse {
-    #[serde(default)]
-    pub data: NodeStatus,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct NodeStatus {
-    #[serde(default)]
-    pub uptime: u64,
-    #[serde(default)]
-    pub cpu: f64,
-    #[serde(default)]
-    pub loadavg: Vec<String>,
-    #[serde(default)]
-    pub memory: MemInfo,
-    #[serde(default)]
-    pub rootfs: DiskInfo,
-    #[serde(default)]
-    pub swap: MemInfo,
-    #[serde(default)]
-    pub pveversion: Option<String>,
-    #[serde(default)]
-    pub kversion: Option<String>,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct MemInfo {
-    #[serde(default)]
-    pub used: u64,
-    #[serde(default)]
-    pub total: u64,
-    #[serde(default)]
-    pub free: u64,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct DiskInfo {
-    #[serde(default)]
-    pub used: u64,
-    #[serde(default)]
-    pub total: u64,
-    #[serde(default)]
-    pub avail: u64,
-}
-
-// ── /cluster/resources?type=vm ──────────────────────────────────────────────
-
-#[orca_struct(default, verbatim)]
-pub struct ClusterResourcesResponse {
-    #[serde(default)]
-    pub data: Vec<ClusterResourceEntry>,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct ClusterResourceEntry {
-    #[serde(default, rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub node: String,
-    #[serde(default)]
-    pub vmid: u64,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub uptime: Option<u64>,
-    #[serde(default)]
-    pub cpu: Option<f64>,
-    #[serde(default)]
-    pub mem: Option<u64>,
-    #[serde(default)]
-    pub maxmem: Option<u64>,
-    #[serde(default)]
-    pub tags: Option<String>,
-}
-
-impl ClusterResourcesResponse {
-    /// Iterator over `qemu` + `lxc` rows with non-empty node + non-zero vmid.
-    pub fn guests(&self) -> impl Iterator<Item = &ClusterResourceEntry> {
-        self.data
-            .iter()
-            .filter(|e| (e.kind == "qemu" || e.kind == "lxc") && !e.node.is_empty() && e.vmid != 0)
-    }
-
-    pub fn vms(&self) -> impl Iterator<Item = &ClusterResourceEntry> {
-        self.guests().filter(|e| e.kind == "qemu")
-    }
-
-    pub fn lxcs(&self) -> impl Iterator<Item = &ClusterResourceEntry> {
-        self.guests().filter(|e| e.kind == "lxc")
-    }
-}
-
-#[orca_struct(default, deserialize_only, no_schema, verbatim)]
+#[orca::object(default, deserialize_only, no_schema, verbatim)]
 pub struct ClusterResource {
-    #[serde(default)]
+    #[orca(default)]
     pub id: String,
-    #[serde(rename = "type")]
+    #[orca(rename = "type")]
     pub type_: ResourceType,
     pub node: Option<String>,
     pub vmid: Option<i64>,
@@ -158,11 +20,9 @@ pub struct ClusterResource {
     pub maxmem: Option<i64>,
     pub disk: Option<u64>,
     pub maxdisk: Option<u64>,
-    pub uptime: Option<i64>,
-    pub tags: Option<String>,
 }
 
-#[orca_struct(
+#[orca::object(
     copy,
     default,
     eq,
@@ -178,7 +38,7 @@ pub enum ResourceType {
     Lxc,
     Sdn,
     #[default]
-    #[serde(other)]
+    #[orca(other)]
     Other,
 }
 
@@ -186,7 +46,7 @@ pub fn cluster_resources(
     endpoint: &str,
     type_filter: Option<&str>,
 ) -> anyhow::Result<Vec<ClusterResource>> {
-    plugin_toolkit::api::call(
+    crate::pve::call(
         "proxmox.get_resources_cluster_resources",
         endpoint,
         crate::args(serde_json::json!({ "type_": type_filter })),
@@ -194,194 +54,38 @@ pub fn cluster_resources(
     .map_err(|e| e.context("cluster resources"))
 }
 
-// ── /nodes/{node}/qemu | /nodes/{node}/lxc ──────────────────────────────────
-
-#[orca_struct(default, verbatim)]
-pub struct GuestListResponse {
-    #[serde(default)]
-    pub data: Vec<GuestListEntry>,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct GuestListEntry {
-    #[serde(default)]
-    pub vmid: u64,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub uptime: Option<u64>,
-    #[serde(default)]
-    pub cpu: Option<f64>,
-    #[serde(default)]
-    pub mem: Option<u64>,
-    #[serde(default)]
-    pub maxmem: Option<u64>,
-    #[serde(default)]
-    pub tags: Option<String>,
-}
-
-// ── /nodes/{node}/{kind}/{vmid}/status/current ──────────────────────────────
-
-#[orca_struct(default, verbatim)]
-pub struct GuestStatusResponse {
-    #[serde(default)]
-    pub data: GuestStatus,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct GuestStatus {
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub vmid: u64,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub uptime: Option<u64>,
-    #[serde(default)]
-    pub cpu: Option<f64>,
-    #[serde(default)]
-    pub cpus: Option<u32>,
-    #[serde(default)]
-    pub mem: Option<u64>,
-    #[serde(default)]
-    pub maxmem: Option<u64>,
-    #[serde(default)]
-    pub tags: Option<String>,
-    #[serde(default)]
-    pub lock: Option<String>,
-}
-
-// ── /nodes/{node}/{kind}/{vmid}/snapshot ────────────────────────────────────
-
-#[orca_struct(default, verbatim)]
-pub struct SnapshotListResponse {
-    #[serde(default)]
-    pub data: Vec<SnapshotEntry>,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct SnapshotEntry {
-    pub name: String,
-    #[serde(default)]
-    pub snaptime: Option<u64>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub parent: Option<String>,
-    #[serde(default)]
-    pub vmstate: Option<u8>,
-}
-
-// ── /cluster/backup ─────────────────────────────────────────────────────────
-
-#[orca_struct(default, verbatim)]
-pub struct BackupListResponse {
-    #[serde(default)]
-    pub data: Vec<BackupJob>,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct BackupJob {
-    pub id: String,
-    #[serde(default)]
-    pub schedule: String,
-    #[serde(default)]
-    pub storage: String,
-    #[serde(default)]
-    pub enabled: u8,
-    #[serde(default)]
-    pub all: Option<u8>,
-    #[serde(default)]
-    pub vmid: Option<String>,
-    #[serde(default)]
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub comment: Option<String>,
-}
-
-// ── /nodes/{node}/journal ───────────────────────────────────────────────────
-
-#[orca_struct(
+#[orca::object(
     default,
     verbatim,
     description = "Optional filters for `Client::journal`. All `None` → default window."
 )]
 pub struct JournalQuery {
     #[orca(description = "Unix timestamp lower bound.")]
-    #[serde(default)]
+    #[orca(default)]
     pub since: Option<u64>,
     #[orca(description = "Unix timestamp upper bound.")]
-    #[serde(default)]
+    #[orca(default)]
     pub until: Option<u64>,
     #[orca(description = "Cap on lines returned from the tail.")]
-    #[serde(default)]
+    #[orca(default)]
     pub lastentries: Option<u32>,
     #[orca(description = "Narrow to one unit / service name.")]
-    #[serde(default)]
+    #[orca(default)]
     pub service: Option<String>,
 }
 
-#[orca_struct(default, verbatim)]
+#[orca::object(default, verbatim)]
 pub struct JournalResponse {
     #[orca(
         description = "Journal lines, oldest first. Proxmox returns `{ \"data\": [\"line1\", \"line2\", ...] }`."
     )]
-    #[serde(default)]
+    #[orca(default)]
     pub data: Vec<String>,
-}
-
-// ── /nodes/{node}/lxc/{vmid}/exec ───────────────────────────────────────────
-
-#[orca_struct(default, verbatim)]
-pub struct ExecResponse {
-    #[serde(default)]
-    pub data: ExecResult,
-}
-
-#[orca_struct(default, verbatim)]
-pub struct ExecResult {
-    #[serde(default, rename = "exit-code")]
-    pub exit_code: i32,
-    #[serde(default, rename = "out-data")]
-    pub stdout: String,
-    #[serde(default, rename = "err-data")]
-    pub stderr: String,
-}
-
-// ── Task UPID (snapshot_create, lxc_exec, lifecycle) ────────────────────────
-
-#[orca_struct(default, verbatim)]
-pub struct UpidResponse {
-    #[orca(description = "Proxmox returns the new task's UPID as a bare string in `data`.")]
-    #[serde(default)]
-    pub data: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Abstract host names per [[feedback-no-hostnames-or-ips-in-repo]].
-    // Fixtures are JSON string literals parsed via `from_str`.
-
-    #[test]
-    fn cluster_resources_filters_to_qemu_and_lxc() {
-        let raw = r#"{"data":[
-            {"type":"qemu","node":"hyp1","vmid":100,"name":"vm-a"},
-            {"type":"lxc","node":"hyp1","vmid":110,"name":"ct-b"},
-            {"type":"storage","node":"hyp1"},
-            {"type":"qemu","node":"","vmid":200,"name":"no-node"},
-            {"type":"lxc","node":"hyp1","vmid":0,"name":"zero-vmid"}
-        ]}"#;
-        let resp: ClusterResourcesResponse = serde_json::from_str(raw).unwrap();
-        let guests: Vec<_> = resp.guests().collect();
-        assert_eq!(guests.len(), 2);
-        assert_eq!(resp.vms().count(), 1);
-        assert_eq!(resp.lxcs().count(), 1);
-    }
 
     #[test]
     fn journal_lines_round_trip() {

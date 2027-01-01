@@ -196,19 +196,19 @@ struct Endpoint(String);
 
 impl ApiRead for Endpoint {
     async fn get(&self, path: &str) -> Result<Value> {
-        crate::api_path::get(&self.0, path)
+        crate::pve::get(&self.0, path)
     }
 }
 
 pub async fn instances() -> Vec<String> {
     let found =
-        crate::tools::for_each_enabled_endpoint("node_state.instances", |_, ep| async move {
-            let status = crate::api_path::get(&ep.name, "cluster/status")
+        crate::endpoints::for_each_enabled_endpoint("node_state.instances", |_, ep| async move {
+            let status = crate::pve::get(&ep.name, "cluster/status")
                 .inspect_err(|e| {
                     tracing::warn!(endpoint = %ep.name, error = %e, "pve-node-state: cluster/status failed; skipping its cluster slot")
                 })
                 .ok();
-            let nodes = crate::api_path::get(&ep.name, "nodes")?;
+            let nodes = crate::pve::get(&ep.name, "nodes")?;
             Ok(slots(&ep.name, status.as_ref(), &nodes))
         })
         .await;
@@ -286,10 +286,10 @@ pub(crate) fn pick_cluster_slot(
 }
 
 fn resolve_cluster_slot(key: &str) -> Result<String> {
-    let candidates = crate::tools::enabled_endpoint_names()
+    let candidates = crate::endpoints::enabled_endpoint_names()
         .into_iter()
         .map(|name| {
-            let status = crate::api_path::get(&name, "cluster/status")
+            let status = crate::pve::get(&name, "cluster/status")
                 .map_err(|e| scrub_text(&format!("cluster/status: {e:#}")));
             (name, status)
         })
@@ -561,9 +561,9 @@ mod tests {
     fn every_read_resolves_to_a_surface_op() {
         for r in NODE_READS.iter().chain(CLUSTER_READS) {
             let path = r.path.replace("{node}", "thor");
-            crate::api_path::resolve("GET", &path).unwrap_or_else(|e| panic!("{e:#}"));
+            crate::pve::resolve("GET", &path).unwrap_or_else(|e| panic!("{e:#}"));
         }
-        let (op, _) = crate::api_path::resolve("GET", "cluster/metrics/server").unwrap();
+        let (op, _) = crate::pve::resolve("GET", "cluster/metrics/server").unwrap();
         assert_eq!(op, REACHES[0]);
     }
 
@@ -908,65 +908,6 @@ mod tests {
     fn scrub_text_strips_urls_inside_messages() {
         let s = scrub_text("GET \"https://a:b@pve:8006/api2/json/x?ticket=t\": HTTP 500");
         assert_eq!(s, "GET \"https://pve:8006/api2/json/x?***\": HTTP 500");
-    }
-
-    #[test]
-    fn reads_are_permitted_to_the_runtime_role_per_apidoc() {
-        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/specs/apidoc.js"))
-            .unwrap();
-        let start = raw.find('[').unwrap();
-        let end = raw.find("\n]").unwrap() + 2;
-        let schema: Vec<Value> = plugin_toolkit::serde_json::from_str(&raw[start..end]).unwrap();
-        fn find<'a>(nodes: &'a [Value], path: &str) -> Option<&'a Value> {
-            for n in nodes {
-                if n["path"] == path {
-                    return Some(n);
-                }
-                if let Some(hit) = n["children"].as_array().and_then(|c| find(c, path)) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
-        fn privs(v: &Value, out: &mut Vec<String>) {
-            match v {
-                Value::String(s)
-                    if s.contains('.') && s.starts_with(|c: char| c.is_ascii_uppercase()) =>
-                {
-                    out.push(s.clone())
-                }
-                Value::Array(a) => a.iter().for_each(|x| privs(x, out)),
-                _ => {}
-            }
-        }
-        let granted: Vec<&str> = crate::access::ORCA_OPS_PRIVS.split_whitespace().collect();
-        for r in NODE_READS.iter().chain(CLUSTER_READS) {
-            let path = format!("/{}", r.path);
-            let node = find(&schema, &path).unwrap_or_else(|| panic!("{path} not in apidoc"));
-            let get = &node["info"]["GET"];
-            assert_eq!(get["allowtoken"], 1, "{path} refuses tokens");
-            let perms = &get["permissions"];
-            let mut needed = Vec::new();
-            privs(&perms["check"], &mut needed);
-            if needed.is_empty() {
-                assert!(
-                    r.rule == Rule::Filtered
-                        || perms["user"] == "all"
-                        || perms["user"] == "world"
-                        || perms.is_null(),
-                    "{path}: no privilege check, so it filters; mark it Filtered ({perms})"
-                );
-            } else {
-                assert!(
-                    needed.iter().any(|p| granted.contains(&p.as_str())),
-                    "{path} needs one of {needed:?}, ORCA_OPS_PRIVS grants none"
-                );
-            }
-        }
-        for (path, _) in NOT_CAPTURABLE {
-            assert!(find(&schema, &format!("/{path}")).is_some());
-        }
-        assert!(!granted.contains(&"Permissions.Modify"));
     }
 
     #[test]

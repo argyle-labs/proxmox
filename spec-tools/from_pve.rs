@@ -1,36 +1,3 @@
-//! Parser for Proxmox VE's `apidoc.js` schema dialect.
-//!
-//! Proxmox does not publish OpenAPI 3.x. They ship `pve-docs/api-viewer/apidoc.js`
-//! as a JavaScript file containing a tree of `{ path, info, children, ... }`
-//! nodes — structurally compatible with OpenAPI (paths, methods, JSON-Schema-ish
-//! params/returns) but in a different dialect.
-//!
-//! This parser walks that tree and emits an `openapiv3::OpenAPI` spec
-//! pointing-equivalent to what a hand-written conversion would produce. The
-//! output feeds the same downstream pipeline as `parse_str` for OpenAPI 3.x:
-//! `normalize::for_progenitor` → `progenitor::Generator`.
-//!
-//! Usage (in a plugin build.rs):
-//!
-//! ```ignore
-//! let raw = std::fs::read_to_string("specs/apidoc.json")?;
-//! let mut spec = openapi::from_pve::parse_str(&raw)?;
-//! openapi::normalize::for_progenitor(&mut spec);
-//! // ...feed to progenitor
-//! ```
-//!
-//! The Proxmox dialect's quirks vs. JSON Schema Draft 4:
-//!   - `optional: 1` means NOT required (inverted from OpenAPI's `required[]`).
-//!   - `properties` is a map at the root for `parameters`, but the root
-//!     itself isn't always marked `type: "object"` — we infer.
-//!   - PVE-specific `format` strings (`pve-vmid`, `pve-node`, …) are
-//!     preserved verbatim; progenitor maps unknown formats to `String`.
-//!   - `typetext` is a human label, not a type. Dropped.
-//!   - `default` values are dropped (PVE-side default propagation is not
-//!     load-bearing for codegen; progenitor never reads them).
-//!   - `description` may be missing on intermediate path nodes; we walk
-//!     past those and only emit operations under nodes that have `info`.
-
 use anyhow::{Context, Result};
 use indexmap::IndexMap;
 use openapiv3::{
@@ -39,15 +6,9 @@ use openapiv3::{
     RequestBody, Response, Responses, Schema, SchemaData, SchemaKind, StatusCode, StringType, Type,
     VariantOrUnknownOrEmpty,
 };
-use plugin_toolkit::prelude::orca_struct;
+use plugin_toolkit::prelude::orca;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Top-level parser. Accepts either:
-///   - the raw `apidoc.js` body (`var apiSchema = [...];`), or
-///   - the JSON array on its own.
-///
-/// Returns a fully-populated `openapiv3::OpenAPI` ready for
-/// `normalize::for_progenitor` + progenitor codegen.
 pub fn parse_str(raw: &str) -> Result<OpenAPI> {
     let json = strip_apidoc_prefix(raw);
     let tree: Vec<PveNode> =
@@ -78,15 +39,6 @@ pub fn parse_str(raw: &str) -> Result<OpenAPI> {
     Ok(spec)
 }
 
-/// Find the JSON array literal inside a raw `apidoc.js` body and return
-/// just that span. Handles:
-///   - `var apiSchema = [...];` (older Proxmox)
-///   - `const apiSchema = [...];` (Proxmox 8.x)
-///   - bare JSON array `[...]`
-///   - a JS trailer after the array (Proxmox ships UI code in the same file)
-///
-/// Bracket-balances from the first `[` to its matching `]`, respecting
-/// string literals and escape sequences, then returns that slice.
 pub fn strip_apidoc_prefix(raw: &str) -> &str {
     let bytes = raw.as_bytes();
     let Some(start) = bytes.iter().position(|&b| b == b'[') else {
@@ -123,66 +75,64 @@ pub fn strip_apidoc_prefix(raw: &str) -> &str {
     &raw[start..end]
 }
 
-// ── PVE schema dialect (deserialize) ────────────────────────────────────────
-
-#[orca_struct(deserialize_only, no_schema, verbatim)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
 struct PveNode {
     path: String,
-    #[serde(default)]
+    #[orca(default)]
     info: BTreeMap<String, PveMethod>,
-    #[serde(default)]
+    #[orca(default)]
     children: Vec<PveNode>,
 }
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
 struct PveMethod {
-    #[serde(default)]
+    #[orca(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[orca(default)]
     description: Option<String>,
-    #[serde(default)]
+    #[orca(default)]
     parameters: Option<PveSchema>,
-    #[serde(default)]
+    #[orca(default)]
     returns: Option<PveSchema>,
 }
 
-#[orca_struct(default, deserialize_only, no_schema, verbatim)]
+#[orca::object(default, deserialize_only, no_schema, verbatim)]
 struct PveSchema {
-    #[serde(default, rename = "type")]
+    #[orca(default, rename = "type")]
     ty: Option<PveType>,
-    #[serde(default)]
+    #[orca(default)]
     description: Option<String>,
-    #[serde(default)]
+    #[orca(default)]
     optional: Option<PveFlag>,
-    #[serde(default)]
+    #[orca(default)]
     format: Option<PveFormat>,
-    #[serde(default)]
+    #[orca(default)]
     items: Option<Box<PveSchema>>,
-    #[serde(default)]
+    #[orca(default)]
     properties: Option<BTreeMap<String, PveSchema>>,
-    #[serde(default, rename = "enum")]
+    #[orca(default, rename = "enum")]
     enum_values: Option<PveEnumValues>,
-    #[serde(default)]
+    #[orca(default)]
     minimum: Option<PveNumber>,
-    #[serde(default)]
+    #[orca(default)]
     maximum: Option<PveNumber>,
-    #[serde(default, rename = "minLength")]
+    #[orca(default, rename = "minLength")]
     min_length: Option<PveNumber>,
-    #[serde(default, rename = "maxLength")]
+    #[orca(default, rename = "maxLength")]
     max_length: Option<PveNumber>,
-    #[serde(default)]
+    #[orca(default)]
     pattern: Option<String>,
 }
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
-#[serde(untagged)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
+#[orca(untagged)]
 enum PveType {
     Single(String),
     Multi(Vec<String>),
 }
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
-#[serde(untagged)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
+#[orca(untagged)]
 enum PveFlag {
     Int(u8),
     Str(String),
@@ -197,8 +147,8 @@ impl PveFlag {
     }
 }
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
-#[serde(untagged)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
+#[orca(untagged)]
 enum PveNumber {
     Int(i64),
     Float(f64),
@@ -221,8 +171,8 @@ impl PveNumber {
     }
 }
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
-#[serde(untagged)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
+#[orca(untagged)]
 enum PveFormat {
     Str(String),
     Compound(serde::de::IgnoredAny),
@@ -244,8 +194,8 @@ impl PveSchema {
     }
 }
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
-#[serde(untagged)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
+#[orca(untagged)]
 enum PveEnumValues {
     Strings(Vec<String>),
     Other(serde::de::IgnoredAny),
@@ -259,8 +209,6 @@ impl PveType {
         }
     }
 }
-
-// ── Tree flatten ───────────────────────────────────────────────────────────
 
 fn flatten(node: &PveNode, parent: &str, out: &mut BTreeMap<String, BTreeMap<String, PveMethod>>) {
     let path = join_path(parent, &node.path);
@@ -276,9 +224,6 @@ fn flatten(node: &PveNode, parent: &str, out: &mut BTreeMap<String, BTreeMap<Str
     }
 }
 
-/// Join `parent` and `node.path`. Proxmox apidoc nodes carry either an
-/// absolute path (`/access/users`) or a leaf segment (`/{userid}`); we
-/// normalize so the result is always absolute.
 fn join_path(parent: &str, node_path: &str) -> String {
     if node_path.starts_with('/') && (parent.is_empty() || node_path.starts_with(parent)) {
         node_path.to_string()
@@ -288,8 +233,6 @@ fn join_path(parent: &str, node_path: &str) -> String {
         format!("{parent}/{node_path}")
     }
 }
-
-// ── Operation build ────────────────────────────────────────────────────────
 
 fn build_operation(path: &str, method_upper: &str, m: &PveMethod) -> Operation {
     let path_param_names = extract_path_params(path);
@@ -342,17 +285,7 @@ fn build_operation(path: &str, method_upper: &str, m: &PveMethod) -> Operation {
         }))
     };
 
-    // Narrow, growable list of endpoints whose documented response string
-    // enums are incomplete on the wire (verified live). `/cluster/ha/status/current`
-    // documents `type` as [quorum,master,lrm,service] but also emits `fencing`.
-    // Only these have their response enums relaxed to plain strings; every other
-    // endpoint keeps its (complete, roster-consumed) enums intact.
     let relax_response_enums = matches!(path, "/cluster/ha/status/current");
-    // Narrow, growable list of response fields PVE documents as `string` but
-    // sends as a JSON integer on the wire (verified live). `/nodes/{node}/apt/
-    // repositories` documents `infos[].index` as string but emits `0`, `1`, …
-    // Responses are descriptive (not validated), so widening the documented
-    // type to the observed wire type is always safe and fixes the parse.
     let coerce_int_fields: &[&str] = match path {
         "/nodes/{node}/apt/repositories" => &["index"],
         _ => &[],
@@ -370,10 +303,6 @@ fn build_operation(path: &str, method_upper: &str, m: &PveMethod) -> Operation {
     }
 }
 
-/// Rewrite Perl-style inline regex flag groups (`(?^:X)`, `(?^i:X)`) to
-/// plain non-capturing groups (`(?:X)`). PVE patterns frequently use the
-/// Perl-only `^` "default flags" form which Rust's `regex` / progenitor's
-/// `regress` rejects. Drop the `^` and any flags between it and the `:`.
 fn sanitize_pattern(pat: &str) -> String {
     let mut out = String::with_capacity(pat.len());
     let bytes = pat.as_bytes();
@@ -441,8 +370,6 @@ fn assign_op(item: &mut PathItem, method_upper: &str, op: Operation) {
     }
 }
 
-// ── Schema translation ─────────────────────────────────────────────────────
-
 fn pve_to_parameter_data(name: &str, schema: &PveSchema, required: bool) -> ParameterData {
     ParameterData {
         name: name.to_string(),
@@ -462,13 +389,6 @@ fn pve_to_schema(s: &PveSchema) -> Schema {
         description: s.description.clone(),
         ..Default::default()
     };
-    // Effective type: PVE often omits `type` on documented fields. Infer it
-    // rather than falling back to an opaque `Map<String,Value>` (which both
-    // violates the no-opaque-JSON rule and mis-deserializes — e.g. the HA
-    // status `type` field is an untyped string on the wire, not an object):
-    //   properties present → object · items present → array · else → string
-    // (PVE's convention for an untyped scalar field). An explicit `type` always
-    // wins.
     let effective_ty = match s.ty.as_ref().map(PveType::primary).unwrap_or("") {
         "" if s.properties.is_some() => "object",
         "" if s.items.is_some() => "array",
@@ -511,15 +431,6 @@ fn pve_to_schema(s: &PveSchema) -> Schema {
             let mut required: Vec<String> = Vec::new();
             if let Some(props) = &s.properties {
                 for (name, schema) in props {
-                    // Narrow, growable override: PVE documents these response
-                    // fields as required but omits or `null`s them on the wire
-                    // (verified live). Mark them
-                    // optional AND nullable so progenitor emits `Option<T>` —
-                    // which absorbs both absence and an explicit `null` (a plain
-                    // non-required array otherwise becomes `Vec<T>` + default,
-                    // and `default` does not coerce an explicit `null`). Add a
-                    // field here only after the sweep proves it broken; keep
-                    // required-ness everywhere PVE actually honors it.
                     let observed_optional = matches!(name.as_str(), "mounted" | "osdid-list");
                     let mut prop = pve_to_schema(schema);
                     if observed_optional {
@@ -540,8 +451,6 @@ fn pve_to_schema(s: &PveSchema) -> Schema {
                 max_properties: None,
             }))
         }
-        // Any other unrecognized PVE type (e.g. `null`): treat as a string
-        // scalar rather than an opaque object — never emit `Map<String,Value>`.
         _ => SchemaKind::Type(Type::String(StringType::default())),
     };
     Schema {
@@ -570,13 +479,6 @@ fn build_object_schema(props: &BTreeMap<String, PveSchema>, required: &BTreeSet<
     }
 }
 
-/// Recursively strip `enum` constraints from string schemas in a *response*
-/// body. PVE documents string enums that its wire does not honor — the HA
-/// status `type` field is documented `[quorum,master,lrm,service]` but also
-/// emits `fencing`. A closed Rust enum then fails to deserialize the live body.
-/// Responses are descriptive, not validated, so dropping the enum (the field
-/// stays `String`) is always safe and fixes the incomplete-enum class at once.
-/// Request/parameter enums are untouched — those *are* validated on input.
 fn strip_response_enums(schema: &mut Schema) {
     match &mut schema.schema_kind {
         SchemaKind::Type(Type::String(s)) => s.enumeration.clear(),
@@ -596,9 +498,6 @@ fn strip_response_enums(schema: &mut Schema) {
     }
 }
 
-/// Retype every response property named in `fields` from `string` to `integer`,
-/// recursing through objects and arrays. Narrow companion to
-/// [`strip_response_enums`] for the documented-string / wire-integer class.
 fn coerce_response_int_fields(schema: &mut Schema, fields: &[&str]) {
     match &mut schema.schema_kind {
         SchemaKind::Type(Type::Object(o)) => {

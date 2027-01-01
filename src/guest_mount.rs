@@ -1,27 +1,5 @@
-//! `guest_mount` domain — place storage mounts INTO a Proxmox LXC guest.
-//!
-//! Every guest mount is a PVE `mpN` bind of a host path, set through the PVE
-//! REST API:
-//!
-//! * Host-path binds (`fstype` `bind`/`none`) bind the given path directly.
-//! * cifs/nfs shares are staged on the host first: the plugin authors an
-//!   ordinary host placement for the same share at
-//!   `/mnt/orca-guest/<vmid>/<slug>` in orca's `mounts` table — the record
-//!   `storage.mount.create` writes — and orca's mount convergence mounts it
-//!   there with the share's own backend (credentials, `addr=`, failover). Once
-//!   that placement reports `ok`, the host path is bound into the CT. The CT
-//!   stays unprivileged and never sees the share's credentials.
-//!
-//! Container state — mount points and their pending changes — comes from
-//! `config` + `pending`, read with the endpoint's token. Mount points are set
-//! with `PUT /nodes/{node}/lxc/{vmid}/config` guarded by the config `digest`.
-//! A change PVE cannot hotplug lands in `[pve:pending]` and is reported as
-//! pending a restart.
-//!
-//! VM guests (their own kernel mounts via cloud-init/fstab) are a later phase;
-//! this domain handles LXC and returns a clear error for a VM vmid.
+use plugin_toolkit::prelude::orca;
 
-use plugin_toolkit::prelude::orca_struct;
 use std::net::IpAddr;
 
 use plugin_toolkit::abi::{BackendDef, DbOp, DbRow, DbValue};
@@ -36,37 +14,30 @@ use crate::pve_config::{
 };
 use crate::{Config, GuestKind};
 
-/// Invoke-name prefix for this domain's ops (`proxmox.__guest_mount.*`).
 pub const GM_PREFIX: &str = "proxmox.__guest_mount";
 const PROVIDER: &str = "proxmox";
 const ROOT_USER: &str = "root@pam";
-/// orca core's settings table and the key holding this host's system id.
 const SETTINGS_TABLE: &str = "settings";
 const LOCAL_SYSTEM_ID_SETTING: &str = "host.system_id";
 
-/// Kernel network filesystems staged on the host and bound into the CT.
 const NETWORK_FSTYPES: &[&str] = &["cifs", "smb3", "smb", "nfs", "nfs4"];
-/// Host directory network shares are staged under, per vmid.
 const HOST_STAGE_DIR: &str = "/mnt/orca-guest";
-/// Longest slug kept verbatim in a staging path; longer ones are hashed.
 const MAX_SLUG_LEN: usize = 64;
-/// orca core's mount-placement table (`storage.mount.*`).
 const MOUNTS_TABLE: &str = "mounts";
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
 struct GuestApplyArgs {
     spec: GuestMountSpec,
 }
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
 struct GuestRemoveArgs {
     guest: String,
     target: String,
-    #[serde(default)]
+    #[orca(default)]
     source: Option<String>,
 }
 
-/// The `guest_mount` backend descriptor this plugin advertises.
 pub fn guest_mount_backend_def() -> BackendDef {
     BackendDef {
         domain: "guest_mount".to_string(),
@@ -76,9 +47,6 @@ pub fn guest_mount_backend_def() -> BackendDef {
     }
 }
 
-/// Route `proxmox.__guest_mount.*` invoke calls to the apply/remove verbs.
-/// Returns `None` when the name isn't ours so [`crate::registration`] falls
-/// through to the next sub-dispatcher.
 pub fn dispatch(
     name: &str,
     args: serde_json::Value,
@@ -104,7 +72,6 @@ pub fn dispatch(
     }))
 }
 
-/// A message-only backend error is a plain JSON string.
 fn err_val(msg: impl Into<String>) -> serde_json::Value {
     serde_json::Value::String(msg.into())
 }
@@ -118,8 +85,6 @@ async fn apply(spec: &GuestMountSpec) -> Result<String, String> {
     apply_with(&io, vmid, spec, plan).await
 }
 
-/// Idempotent: a guest no endpoint hosts (destroyed) has nothing mounted to
-/// remove.
 async fn remove(guest: &str, target: &str, source: Option<&str>) -> Result<String, String> {
     let vmid = parse_vmid(guest)?;
     check_target(target)?;
@@ -137,8 +102,6 @@ fn not_present(guest: &str, target: &str) -> String {
     format!("guest {guest} not present; no mount at {target} to remove")
 }
 
-/// Reconcile the guest's mount for `spec` to present. Idempotent: writes only
-/// when the mount (or its host staging placement) diverges.
 async fn apply_with<I: GuestMountIo>(
     io: &I,
     vmid: u64,
@@ -158,7 +121,6 @@ async fn apply_with<I: GuestMountIo>(
     Ok(with_sweep(io, msg).await)
 }
 
-/// Append the stale-stage sweep's outcome; a failed sweep never fails the call.
 async fn with_sweep<I: GuestMountIo>(io: &I, msg: String) -> String {
     match sweep_stages(io).await {
         Ok(released) if released.is_empty() => msg,
@@ -170,9 +132,6 @@ async fn with_sweep<I: GuestMountIo>(io: &I, msg: String) -> String {
     }
 }
 
-/// Release this host's staging placements for CTs on this node that no
-/// enabled guest placement stages and no `mpN` (current or pending) binds.
-/// Catches stages a remove kept while a bind delete was pending.
 async fn sweep_stages<I: GuestMountIo>(io: &I) -> Result<Vec<String>, String> {
     let local = io.local_host().await?;
     let placements = io.placements().await?;
@@ -185,8 +144,6 @@ async fn sweep_stages<I: GuestMountIo>(io: &I) -> Result<Vec<String>, String> {
                 && stage_name(io.node(), vmid, &g.target) == name
         })
     };
-    // Only a CT PVE says is gone from this node frees its stage; any other
-    // read failure keeps it, since a bind may still use it.
     let lookup = |vmid: u64| async move {
         match io.conf(vmid).await {
             Ok(c) => Ok(Some(c)),
@@ -230,9 +187,6 @@ async fn sweep_stages<I: GuestMountIo>(io: &I) -> Result<Vec<String>, String> {
     Ok(released)
 }
 
-/// A cifs/nfs share: ensure a host placement for the guest placement's share at
-/// the staging path, then bind that path once orca reports it mounted. Binding
-/// before the host mount exists would pin the empty directory in the CT.
 async fn apply_staged<I: GuestMountIo>(
     io: &I,
     vmid: u64,
@@ -276,8 +230,6 @@ async fn apply_staged<I: GuestMountIo>(
         }
         Some(p) if p.enabled && p.share_id == guest_row.share_id => p.clone(),
         Some(p) => {
-            // The old health describes the previous share or a disabled mount;
-            // the bind waits for the next convergence report.
             let fixed = Placement {
                 share_id: guest_row.share_id.clone(),
                 enabled: true,
@@ -331,8 +283,6 @@ fn health_label(h: MountHealth) -> String {
         .unwrap_or_else(|| format!("{h:?}"))
 }
 
-/// A host-path bind as one `mpN`. An existing bind for the target is reused
-/// (keeping its other options); duplicates for it are deleted in the same call.
 async fn apply_bind<I: GuestMountIo>(
     io: &I,
     vmid: u64,
@@ -416,10 +366,6 @@ fn raw_entry_unsupported(vmid: u64, target: &str) -> String {
     )
 }
 
-/// Remove the mount at `target` inside the CT. Idempotent: absent ⇒ `Ok`.
-/// Deletes the bind `mpN`s on `target` whose source is the staging path or
-/// `source` (every path bind there when `source` is `None`), then the host
-/// staging placement once no bind of it is left pending.
 async fn remove_with<I: GuestMountIo>(
     io: &I,
     vmid: u64,
@@ -428,8 +374,6 @@ async fn remove_with<I: GuestMountIo>(
 ) -> Result<String, String> {
     let host_path = host_stage_path(vmid, target);
     let source = match source {
-        // The share address is not recorded in the bind; the staging path is
-        // per-target, so a share matches the staging bind by target alone.
         Some(src) if is_share_addr(src) => {
             check_token("source", src)?;
             Some(host_path.as_str())
@@ -495,16 +439,12 @@ async fn remove_with<I: GuestMountIo>(
     Ok(msgs.join(" "))
 }
 
-// ── Validation ──────────────────────────────────────────────────────────────
-
-/// How a spec is placed.
 #[derive(Debug, PartialEq, Eq)]
 enum Plan<'a> {
     Bind { src: &'a str, ro: bool },
     Staged { ro: bool },
 }
 
-/// Validate every field of `spec` and pick how it is placed.
 fn classify(spec: &GuestMountSpec) -> Result<Plan<'_>, String> {
     check_target(&spec.target)?;
     check_mp_field("target", &spec.target)?;
@@ -539,7 +479,6 @@ fn classify(spec: &GuestMountSpec) -> Result<Plan<'_>, String> {
     }
 }
 
-/// A config field that must stay one token: no control characters or whitespace.
 fn check_token(what: &str, s: &str) -> Result<(), String> {
     if s.is_empty() {
         return Err(format!("{what} is empty"));
@@ -550,7 +489,6 @@ fn check_token(what: &str, s: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// An absolute path with no empty, `.` or `..` component and no trailing `/`.
 fn check_abs_path(what: &str, p: &str) -> Result<(), String> {
     check_token(what, p)?;
     let rest = p
@@ -565,7 +503,6 @@ fn check_abs_path(what: &str, p: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `host:/export` (NFS, `[v6]:/export` allowed) or `//host/share` (SMB).
 fn is_share_addr(s: &str) -> bool {
     if let Some(rest) = s.strip_prefix("//") {
         return rest
@@ -584,7 +521,6 @@ fn check_target(target: &str) -> Result<(), String> {
     check_abs_path("target", target)
 }
 
-/// `,` and `=` would split or re-key a PVE property string.
 fn check_mp_field(what: &str, s: &str) -> Result<(), String> {
     if s.contains([',', '=']) {
         return Err(format!("{what} '{s}' contains ',' or '='"));
@@ -596,7 +532,6 @@ fn truthy(v: &str) -> bool {
     matches!(v, "1" | "true" | "on" | "yes")
 }
 
-/// Parse the guest identifier as an LXC vmid.
 fn parse_vmid(guest: &str) -> Result<u64, String> {
     guest
         .trim()
@@ -604,15 +539,9 @@ fn parse_vmid(guest: &str) -> Result<u64, String> {
         .map_err(|_| format!("guest '{guest}' is not a numeric LXC vmid"))
 }
 
-// ── PVE API + orca placements ───────────────────────────────────────────────
-
-/// The CT state, placements and writes guest mounts need; [`PveIo`] is the
-/// real one.
 pub(crate) trait GuestMountIo {
-    /// The PVE node the CT runs on.
     fn node(&self) -> &str;
     async fn conf(&self, vmid: u64) -> Result<CtConf, String>;
-    /// `PUT .../config` with `set`, `delete` and `digest`.
     async fn set_mps(
         &self,
         vmid: u64,
@@ -624,16 +553,11 @@ pub(crate) trait GuestMountIo {
     async fn insert_placement(&self, p: &Placement) -> Result<(), String>;
     async fn update_placement(&self, p: &Placement) -> Result<(), String>;
     async fn delete_placement(&self, id: &str) -> Result<(), String>;
-    /// This orca host's system id, the `host` of placements it converges.
     async fn local_host(&self) -> Result<String, String>;
-    /// Host roots a bind source must sit under. Unset or invalid is an error,
-    /// so no host path is bound.
     async fn bind_roots(&self) -> Result<BindRoots, String>;
-    /// `src` with every symlink resolved on the CT's node.
     fn resolve_bind(&self, src: &AbsPath) -> Result<ResolvedBind, String>;
 }
 
-/// The columns of an orca `mounts` row guest mounts read or author.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Placement {
     id: String,
@@ -643,24 +567,19 @@ pub(crate) struct Placement {
     target: String,
     guest: Option<String>,
     enabled: bool,
-    /// Host-local, written by orca's convergence tick; never authored here.
     health: MountHealth,
 }
 
-/// One `mpN` as `GET .../pending` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MpSlot {
     key: String,
     value: Option<MountPoint>,
     pending: Option<MountPoint>,
     delete: bool,
-    /// The current or pending value failed validation: the slot is taken but
-    /// never matched, reused or rewritten.
     unreadable: bool,
 }
 
 impl MpSlot {
-    /// The value the CT has once pending changes apply.
     fn effective(&self) -> Option<&MountPoint> {
         if self.delete || self.unreadable {
             None
@@ -673,14 +592,12 @@ impl MpSlot {
         self.delete || self.pending.is_some()
     }
 
-    /// A host-path bind; storage volume ids and `/dev/` device mounts are not.
     fn is_bind(&self) -> bool {
         self.effective()
             .and_then(bind_source)
             .is_some_and(|s| !s.starts_with("/dev/"))
     }
 
-    /// Whether the current or pending value binds `src`.
     fn binds(&self, src: &str) -> bool {
         [self.value.as_ref(), self.pending.as_ref()]
             .into_iter()
@@ -689,7 +606,6 @@ impl MpSlot {
     }
 }
 
-/// The host path of a bind mount; `None` for a storage volume.
 fn bind_source(m: &MountPoint) -> Option<&str> {
     match &m.volume {
         MountSource::Path(p) => Some(p.as_str()),
@@ -701,18 +617,14 @@ fn mount_target(m: &MountPoint) -> Option<&str> {
     m.mp.as_ref().map(GuestPath::as_str)
 }
 
-/// The parts of a CT's config guest mounts read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CtConf {
     digest: Digest,
-    /// Every `mpN` key, current or pending.
     mps: Vec<MpSlot>,
-    /// `lxc.mount.entry` values from the config's `lxc` pairs.
     raw_entries: Vec<String>,
 }
 
 impl CtConf {
-    /// Every slot whose effective value mounts at `target`, in key order.
     fn mps_on(&self, target: &str) -> Vec<&MpSlot> {
         self.mps
             .iter()
@@ -732,7 +644,6 @@ impl CtConf {
         self.mps.iter().find(|s| s.key == key)
     }
 
-    /// The lowest `mpN` neither set nor pending.
     fn first_free_mp(&self) -> Option<String> {
         (0..MAX_MP)
             .map(|i| format!("mp{i}"))
@@ -747,7 +658,6 @@ impl CtConf {
     }
 }
 
-/// Build a [`CtConf`] from the `data` of `GET .../config` and `GET .../pending`.
 fn parse_ct_conf(config: &Value, pending: &Value) -> Result<CtConf, String> {
     let config = LxcConfig::from_map(config.as_object().ok_or("CT config is not an object")?);
     config
@@ -795,8 +705,6 @@ fn parse_ct_conf(config: &Value, pending: &Value) -> Result<CtConf, String> {
     })
 }
 
-/// A pending-list value as a typed mount point, and whether one was present
-/// but failed validation.
 fn mount_point(v: Option<&Value>) -> (Option<MountPoint>, bool) {
     match v.and_then(Value::as_str) {
         None => (None, v.is_some_and(|v| !v.is_null())),
@@ -807,7 +715,6 @@ fn mount_point(v: Option<&Value>) -> (Option<MountPoint>, bool) {
     }
 }
 
-/// An enabled endpoint that sees the CT.
 struct EndpointHit<C> {
     endpoint: String,
     node: String,
@@ -815,9 +722,6 @@ struct EndpointHit<C> {
     cfg: C,
 }
 
-/// The one endpoint to use for a CT on `local`; `None` when every endpoint
-/// answered and none has the CT. An endpoint that failed may still host it, so
-/// any failure without a hit is an error.
 fn pick_endpoint<C>(
     vmid: u64,
     local: &str,
@@ -852,7 +756,6 @@ fn pick_endpoint<C>(
     }
 }
 
-/// Whether `base_url`'s host is an address bound on this machine.
 async fn url_is_this_host(base_url: &str) -> bool {
     let Ok(url) = url::Url::parse(base_url) else {
         return false;
@@ -872,28 +775,21 @@ async fn url_is_this_host(base_url: &str) -> bool {
     ips.into_iter().any(ip_is_local)
 }
 
-/// An unspecified address (`0.0.0.0`, `::`) binds anywhere, so it says nothing
-/// about which host a URL names.
 fn ip_is_local(ip: IpAddr) -> bool {
     !ip.is_unspecified() && (ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok())
 }
 
-/// The API for one CT, on the enabled endpoint whose cluster hosts it.
 struct PveIo {
     endpoint: String,
     cfg: Config,
     node: String,
-    /// Proof this machine is `node`; host paths are resolved only with it.
     on_node: Result<(), String>,
 }
 
 impl PveIo {
-    /// Find the endpoint that hosts LXC `vmid` on this node: the staging mount
-    /// lands on this host. Endpoints that see the CT on another node are
-    /// skipped; when several see it here, the one whose URL is this host wins.
     async fn locate(vmid: u64) -> Result<Option<Self>, String> {
         let local = crate::diagnostics::local_node();
-        let names = crate::tools::enabled_endpoint_names();
+        let names = crate::endpoints::enabled_endpoint_names();
         if names.is_empty() {
             return Err(format!("guest {vmid}: no enabled proxmox endpoint"));
         }
@@ -901,7 +797,7 @@ impl PveIo {
         let mut errors = Vec::new();
         for name in names {
             let found = async {
-                let cfg = crate::tools::resolve_config(&name).await?;
+                let cfg = crate::endpoints::resolve_config(&name).await?;
                 let ct = crate::lxc_guest::find_ct_opt(&name, vmid)?;
                 Ok::<_, plugin_toolkit::anyhow::Error>((cfg, ct))
             }
@@ -1031,7 +927,7 @@ impl GuestMountIo for PveIo {
     }
 
     async fn bind_roots(&self) -> Result<BindRoots, String> {
-        let row = crate::tools::endpoint_db::require(&self.endpoint)
+        let row = crate::endpoints::endpoint_db::require(&self.endpoint)
             .map_err(|e| format!("read endpoint '{}' config: {e:#}", self.endpoint))?;
         endpoint_bind_roots(&row)
     }
@@ -1042,16 +938,14 @@ impl GuestMountIo for PveIo {
     }
 }
 
-/// The endpoint's `bind_roots`. Unset, or a stored value that no longer
-/// parses, refuses every host-path bind.
 pub(crate) fn endpoint_bind_roots(
-    row: &crate::tools::ProxmoxEndpoint,
+    row: &crate::endpoints::ProxmoxEndpoint,
 ) -> Result<BindRoots, String> {
     let name = &row.name;
     match row.bind_roots.as_deref() {
         None => Err(format!(
-            "endpoint '{name}' has no bind_roots, so no host path is bound; set them with \
-             `proxmox.update --name {name} --bind-roots <paths>`"
+            "endpoint '{name}' has no bind_roots, so no host path is bound; set `bind_roots` on the \
+             proxmox instance"
         )),
         Some(raw) => BindRoots::parse(raw).map_err(|e| {
             format!("endpoint '{name}' bind_roots is invalid, so no host path is bound: {e}")
@@ -1059,12 +953,6 @@ pub(crate) fn endpoint_bind_roots(
     }
 }
 
-/// orca core's `mounts` table over `db_op`, mirroring the row `storage.mount`
-/// writes. Only config columns are written; `health` and the other per-tick
-/// columns keep their defaults and belong to the convergence loop.
-///
-/// Plugins have no plugin→core tool call yet, so rows are written directly;
-/// this moves to `tool.call storage.mount.*` with orca #794.
 mod placement_db {
     use super::*;
     use plugin_toolkit::anyhow::Result;
@@ -1156,7 +1044,6 @@ mod placement_db {
     }
 }
 
-/// client has no certificate pinning, so an `insecure` endpoint is refused.
 fn refuse_insecure_root(endpoint: &str, insecure: bool) -> Result<(), String> {
     if insecure {
         return Err(format!(
@@ -1168,9 +1055,6 @@ fn refuse_insecure_root(endpoint: &str, insecure: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The session from a ticket login. With two-factor on, PVE answers a password
-/// with a half-ticket (`PVE:!tfa!...`, plus `NeedTFA`) that needs a second step;
-/// the generated response type drops `NeedTFA`, so the ticket prefix decides.
 fn root_session(
     endpoint: &str,
     ticket: Option<String>,
@@ -1191,7 +1075,6 @@ fn root_session(
     }
 }
 
-/// The orca secret holding the `root@pam` password for `endpoint`.
 pub(crate) fn root_password_secret(endpoint: &str) -> Result<String, String> {
     plugin_toolkit::secrets::scoped_name(PROVIDER, endpoint, "root_password")
         .map(|r| r.to_string())
@@ -1232,13 +1115,10 @@ fn bind_mount_steps(
     )
 }
 
-/// Whether a [`get_data`] error is PVE saying the CT does not exist: 404, or
-/// the 500 its config loader answers for a missing vmid.
 fn ct_missing(err: &str) -> bool {
     err.contains(": HTTP 404:") || (err.contains(": HTTP 500:") && err.contains("does not exist"))
 }
 
-/// `GET url` and return its `data`.
 async fn get_data(http: &reqwest::Client, url: &str) -> Result<Value, String> {
     let resp = http
         .get(url)
@@ -1257,17 +1137,12 @@ async fn get_data(http: &reqwest::Client, url: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("GET {url}: no data"))
 }
 
-// ── Mount point values ──────────────────────────────────────────────────────
-
-/// PVE allows `mp0`..`mp255`.
 const MAX_MP: usize = 256;
 
 fn mp_fields_match(m: &MountPoint, src: &str, target: &str, ro: bool) -> bool {
     bind_source(m) == Some(src) && mount_target(m) == Some(target) && m.ro.unwrap_or(false) == ro
 }
 
-/// The `mpN` value binding `src` at `target`, keeping `current`'s other options;
-/// rendered through the typed mount point so no caller string is spliced in.
 fn bind_value(
     current: Option<&MountPoint>,
     src: &BindSource,
@@ -1289,21 +1164,14 @@ fn bind_value(
     Ok(m.render())
 }
 
-// ── Node-local paths ────────────────────────────────────────────────────────
-
-/// Host path a CT's network share is staged at: `/mnt/orca-guest/<vmid>/<slug>`.
 fn host_stage_path(vmid: u64, target: &str) -> String {
     format!("{HOST_STAGE_DIR}/{vmid}/{}", stage_slug(target))
 }
 
-/// Name of the host placement staging `target` for CT `vmid` on `node`. The
-/// node keeps CTs of separate clusters that share a vmid apart.
 fn stage_name(node: &str, vmid: u64, target: &str) -> String {
     format!("guest-{node}-{vmid}-{}", stage_slug(target))
 }
 
-/// [`slug`], capped at [`MAX_SLUG_LEN`]: a longer one keeps its prefix and ends
-/// in a hash of the full target, so distinct targets stay distinct.
 fn stage_slug(target: &str) -> String {
     let s = slug(target);
     if s.len() <= MAX_SLUG_LEN {
@@ -1313,8 +1181,6 @@ fn stage_slug(target: &str) -> String {
     format!("{}-{}", &s[..MAX_SLUG_LEN - 17], &hash[..16])
 }
 
-/// Filesystem-safe, reversible slug of a mountpoint: ASCII alphanumerics stay,
-/// every other byte becomes `_xx` hex, so distinct targets never share a slug.
 fn slug(target: &str) -> String {
     target
         .trim_start_matches('/')
@@ -1329,14 +1195,10 @@ fn slug(target: &str) -> String {
         .collect()
 }
 
-/// Strip the leading `/` from an absolute guest mountpoint — an
-/// `lxc.mount.entry` mountpoint is relative to the guest rootfs.
 fn relative_mountpoint(target: &str) -> String {
     target.trim_start_matches('/').to_string()
 }
 
-/// An `lxc.mount.entry`'s mountpoint field, normalized: lxc resolves it
-/// against the rootfs, so `./mnt/a`, `/mnt/a` and `mnt/a/` all name `mnt/a`.
 fn entry_mountpoint(entry: &str) -> Option<&str> {
     let mut mp = entry.split_whitespace().nth(1)?;
     loop {
@@ -1363,9 +1225,6 @@ mod tests {
             .unwrap()
     }
 
-    // ── fake API ────────────────────────────────────────────────────────────
-
-    /// `(key, value, pending, delete)` rows as `GET .../pending` returns them.
     type Row<'a> = (&'a str, Option<&'a str>, Option<&'a str>, bool);
 
     fn ct_conf(rows: &[Row], raw: &[&str]) -> CtConf {
@@ -1382,14 +1241,12 @@ mod tests {
     }
 
     struct Fake {
-        /// Successive `conf()` answers; the last one repeats.
         confs: Mutex<Vec<CtConf>>,
         placements: Mutex<Vec<Placement>>,
         set_err: Option<String>,
         conf_err: Option<String>,
         calls: Mutex<Vec<String>>,
         roots: Option<BindRoots>,
-        /// Symlinks on the node: requested source to the path it resolves to.
         links: Vec<(&'static str, &'static str)>,
     }
 
@@ -1503,7 +1360,6 @@ mod tests {
         BindRoots::parse("/srv /mnt/media /s").unwrap()
     }
 
-    /// `src` cleared against [`test_roots`], resolving to itself.
     fn checked(src: &str) -> Result<BindSource, String> {
         AbsPath::parse_str(src).map_err(|why| why.to_string())?;
         check_bind_source(&ResolvedBind::resolved_to(src, src), &test_roots())
@@ -1550,8 +1406,6 @@ mod tests {
 
     const STAGE_PATH: &str = "/mnt/orca-guest/110/mnt_2fmedia";
     const STAGE_NAME: &str = "guest-pve1-110-mnt_2fmedia";
-
-    // ── API config ──────────────────────────────────────────────────────────
 
     #[test]
     fn parse_ct_conf_reads_digest_raw_entries_and_mp_slots() {
@@ -1714,13 +1568,14 @@ mod tests {
 
     #[test]
     fn endpoint_bind_roots_fail_closed() {
-        let endpoint = |roots: Option<&str>| crate::tools::ProxmoxEndpoint {
+        let endpoint = |roots: Option<&str>| crate::endpoints::ProxmoxEndpoint {
             name: "pve".into(),
             token_id: "orca@pve!t".into(),
-            token_secret: String::new(),
+            base_url: "https://pve".into(),
+            token_secret: None,
             insecure: false,
             bind_roots: roots.map(str::to_string),
-            routes: Default::default(),
+            deploy_targets: Vec::new(),
             enabled: true,
         };
         let e = endpoint_bind_roots(&endpoint(None)).unwrap_err();
@@ -1776,8 +1631,6 @@ mod tests {
         let bad_digest = parse_ct_conf(&json!({"digest": "d1\nx"}), &json!([]));
         assert!(bad_digest.is_err());
     }
-
-    // ── bind mounts ─────────────────────────────────────────────────────────
 
     #[test]
     fn bind_new_takes_first_free_slot_past_pending_ones() {
@@ -1956,8 +1809,6 @@ mod tests {
         );
         assert_eq!(config_put_pairs(&d, None, &[]).len(), 1);
     }
-
-    // ── staged network shares ───────────────────────────────────────────────
 
     #[test]
     fn staged_first_apply_authors_a_host_placement_and_waits_for_it() {
@@ -2282,8 +2133,6 @@ mod tests {
         assert_eq!(sa, stage_slug(&long_a));
         assert_eq!(stage_slug("/mnt/media"), "mnt_2fmedia");
     }
-
-    // ── validation ──────────────────────────────────────────────────────────
 
     #[test]
     fn classify_routes_binds_and_network_shares() {

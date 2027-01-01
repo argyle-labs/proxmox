@@ -1,34 +1,15 @@
-//! Proxmox [`UnitProvider`] — exposes cluster guests on the five-verb surface.
-//!
-//! Every VM (`qemu`) and container (`lxc`) across every registered + enabled
-//! Proxmox endpoint is a unit. One `UnitId::manager` per endpoint
-//! (`proxmox@<endpoint>`) so a multi-endpoint fleet fans out cleanly; the kind
-//! (`vm` / `lxc`) is a first-class declared kind — no kind is owned by orca.
-//!
-//! Verb map (both kinds):
-//! - [`Verb::List`]   → guests across all enabled endpoints (`/cluster/resources`)
-//! - [`Verb::Detail`] → one guest's cluster-resource row (state, node, cpu, mem)
-//! - [`Verb::Update`] → lifecycle action `start` / `stop` / `shutdown` / `reboot`
-//! - [`Verb::Create`] → action `provision` (typed [`ProvisionPayload`] → PVE create)
-//! - [`Verb::Delete`] → destroy the guest
-//! - [`Verb::Upsert`] → action `set`: ensure-present (provision if absent, else no-op)
-//!
-//! Endpoint credentials live in the plugin's endpoint registry
-//! (`proxmox.{list,create,…}`); this provider reads them through the same
-//! `endpoint_db` the tool surface owns, so registering a host once lights up
-//! both the tool surface and the unit surface.
+use plugin_toolkit::prelude::orca;
 
 use plugin_toolkit::anyhow::{Context, Result, anyhow, bail};
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::unit::{
-    ACTION_BACKUP, ACTION_RESTORE, ActionDecl, ActionOutcome, CreateArgs, DeleteArgs, DetailArgs,
-    ItemOutcome, ItemsOutcome, KindDeclaration, ListArgs, UnitDescriptor, UnitId, UnitProvider,
+    ACTION_BACKUP, ACTION_RESTORE, ActionDecl, ActionOutcome, CreateArgs, DetailArgs, ItemOutcome,
+    ItemsOutcome, KindDeclaration, ListArgs, UnitDeleteArgs, UnitDescriptor, UnitId, UnitProvider,
     UpdateArgs, UpsertArgs, Verb, VerbArgs, VerbDecl, VerbOutcome,
 };
 use plugin_toolkit::contract::{
     BackupRef, GuardViolation, RestorePayload, UnitFacts, UnitGuard, partition_violations,
 };
-use plugin_toolkit::prelude::orca_struct;
 use plugin_toolkit::schemars::schema_for;
 use plugin_toolkit::serde_json::{self, json};
 
@@ -36,24 +17,17 @@ use std::net::IpAddr;
 
 use crate::GuestKind;
 use crate::execute::Change;
+use crate::pve as api;
 use crate::pve_config::{self as pve, PveStr};
 use crate::responses::{ResourceType, cluster_resources};
-use plugin_toolkit::api;
 
 const KIND_VM: &str = "vm";
 const KIND_LXC: &str = "lxc";
-/// Unit action that backs an LXC up, then runs its updater.
 const ACTION_GUEST_UPDATE: &str = "update";
 
-/// Upper bound orca waits for a vzdump / restore task before giving up. A minimal
-/// state backup is small, but a large qemu restore can run long; generous so a
-/// legitimately-slow task is not aborted, bounded so a wedged one cannot hang the
-/// guarded mutation forever.
 const BACKUP_TASK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const RESTORE_TASK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
-/// Stateless — every call re-reads the endpoint registry so newly-registered
-/// hosts show up without a reload.
 pub struct ProxmoxUnitProvider;
 
 impl ProxmoxUnitProvider {
@@ -68,7 +42,7 @@ impl Default for ProxmoxUnitProvider {
     }
 }
 
-#[orca_struct(
+#[orca::object(
     verbatim,
     description = "One guest row, endpoint-scoped. The typed `payload` for list/detail items."
 )]
@@ -78,7 +52,7 @@ pub struct GuestSummary {
     #[orca(
         description = "Cluster name this endpoint belongs to, when clustered. Drives the canonical id so the same guest seen from every member node collapses to one unit. `None` for a standalone host (falls back to the endpoint name)."
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub cluster: Option<String>,
     #[orca(description = "Proxmox node the guest currently runs on.")]
     pub node: String,
@@ -86,35 +60,35 @@ pub struct GuestSummary {
     pub kind: String,
     pub vmid: u64,
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub cpu: Option<f64>,
     #[orca(
         description = "Configured CPU cores (`maxcpu`), used to check the kind's [`UnitGuard`]."
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub maxcpu: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub mem: Option<u64>,
     #[orca(
         description = "Configured memory in bytes (`maxmem`); the guard floor is compared in MiB."
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub maxmem: Option<i64>,
     #[orca(
         description = "This guest's config-standard [`UnitGuard`] violations (empty = compliant), surfaced on every list/detail so the unit surface shows which guests breach their kind's provisioning floors."
     )]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub guard_violations: Vec<String>,
     #[orca(
         description = "Console and update-gate facts, probed by `detail` for a running LXC on this plugin's node. With them present the guard also requires both."
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub standard: Option<crate::guest_standard::StandardFacts>,
 }
 
-#[orca_struct(
+#[orca::object(
     default,
     verbatim,
     description = "Typed payload for `Create { action: \"provision\" }`. Shared by both kinds; `ostemplate` is required for `lxc`, `iso`/`disk_gb` shape a `vm`."
@@ -127,140 +101,138 @@ pub struct ProvisionPayload {
     #[orca(description = "`vm` (qemu) or `lxc`.")]
     pub kind: String,
     #[orca(description = "Explicit VMID; omitted → allocated via `/cluster/nextid`.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub vmid: Option<u64>,
     #[orca(description = "Guest name (`hostname` for lxc, `name` for vm).")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub name: Option<String>,
     #[orca(description = "CPU cores.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub cores: Option<u64>,
     #[orca(description = "Memory in MiB.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub memory: Option<i64>,
     #[orca(description = "Storage pool for the root volume.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub storage: Option<String>,
-    // ── lxc ──
     #[orca(
         description = "LXC template volume id (e.g. `local:vztmpl/debian-12-standard_*.tar.zst`). Required for lxc."
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub ostemplate: Option<String>,
     #[orca(description = "Root password / initial credential for the lxc.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub password: Option<String>,
     #[orca(
         description = "Root volume size in GiB, allocated on `storage` (`rootfs = <storage>:<gb>`). Requires `storage`."
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub rootfs_gb: Option<u64>,
     #[orca(description = "Swap in MiB.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub swap: Option<u64>,
     #[orca(description = "Run the container unprivileged.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub unprivileged: Option<bool>,
     #[orca(description = "Container features (`nesting`/`keyctl` are what Docker needs).")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub features: Option<LxcFeatures>,
     #[orca(description = "Network interfaces, rendered in order as `net0`, `net1`, ...")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub net: Vec<LxcNet>,
     #[orca(description = "Space-separated DNS server IPs.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub nameserver: Option<String>,
     #[orca(description = "DNS search domains.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub searchdomain: Option<String>,
     #[orca(description = "Start the container when the node boots.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub onboot: Option<bool>,
     #[orca(description = "Boot ordering relative to other guests.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub startup: Option<StartupOrder>,
     #[orca(description = "Container timezone (e.g. `America/Denver`, or `host`).")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub timezone: Option<String>,
     #[orca(description = "Mount points, rendered in order as `mp0`, `mp1`, ...")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub mounts: Vec<LxcMount>,
     #[orca(description = "Hookscript volume id (e.g. `local:snippets/hook.sh`).")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub hookscript: Option<String>,
     #[orca(description = "Authorized SSH public keys for root, newline-separated.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub ssh_public_keys: Option<String>,
-    // ── vm ──
     #[orca(description = "Install ISO volume id for a vm (mapped to `cdrom`).")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub iso: Option<String>,
     #[orca(description = "RAM held back for the host by the over-allocation guard; default 4096.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub host_reserve_mib: Option<u64>,
     #[orca(
         description = "Role tag (media, backup, infra, ci, ai, network, storage, home); derived from `name` when omitted."
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub role: Option<String>,
     #[orca(description = "What the service is, for the orca-managed description.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub service: Option<String>,
     #[orca(description = "Orca stack, tagged `stack-<stack>`.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub stack: Option<String>,
     #[orca(description = "Extra tags added to the default scheme.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[orca(default, skip_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 }
 
-#[orca_struct(
+#[orca::object(
     default,
     verbatim,
     description = "LXC `features` flags; unset flags are omitted."
 )]
 pub struct LxcFeatures {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub nesting: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub keyctl: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub fuse: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub mknod: Option<bool>,
     #[orca(description = "Allowed mount fs types, `;`-separated (e.g. `nfs;cifs`).")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub mount: Option<String>,
 }
 
-#[orca_struct(default, verbatim, description = "One LXC network interface (`netN`).")]
+#[orca::object(default, verbatim, description = "One LXC network interface (`netN`).")]
 pub struct LxcNet {
     #[orca(description = "Interface name inside the container; omitted → `eth<N>`.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub name: Option<String>,
     pub bridge: String,
     #[orca(description = "IPv4 CIDR, `dhcp`, or `manual`.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub ip: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub gw: Option<String>,
     #[orca(description = "IPv6 CIDR, `auto`, `dhcp`, or `manual`.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub ip6: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub gw6: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub hwaddr: Option<String>,
     #[orca(description = "VLAN tag.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub tag: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub firewall: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub mtu: Option<u64>,
 }
 
-#[orca_struct(default, verbatim, description = "One LXC mount point (`mpN`).")]
+#[orca::object(default, verbatim, description = "One LXC mount point (`mpN`).")]
 pub struct LxcMount {
     #[orca(
         description = "Host path (bind mount), existing volume id, or `<storage>:<gb>` to allocate."
@@ -268,26 +240,26 @@ pub struct LxcMount {
     pub volume: String,
     #[orca(description = "Path inside the container.")]
     pub mp: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub ro: Option<bool>,
     #[orca(description = "Include in vzdump backups.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub backup: Option<bool>,
 }
 
-#[orca_struct(
+#[orca::object(
     default,
     verbatim,
     description = "PVE `startup` order spec (`order=<n>,up=<s>,down=<s>`)."
 )]
 pub struct StartupOrder {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub order: Option<u64>,
     #[orca(description = "Seconds to wait after starting before the next guest.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub up: Option<u64>,
     #[orca(description = "Seconds to wait for shutdown before the next guest.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub down: Option<u64>,
 }
 
@@ -295,7 +267,6 @@ fn flag(b: bool) -> u8 {
     u8::from(b)
 }
 
-/// `field` failed its `pve_config` validator.
 fn invalid(field: impl std::fmt::Display) -> impl FnOnce(pve::Invalid) -> anyhow::Error {
     move |why| anyhow!("provision: '{field}' {why}")
 }
@@ -380,7 +351,6 @@ impl StartupOrder {
     }
 }
 
-/// Whitespace-separated values, each through `T`'s validator, re-joined.
 fn word_list<T: PveStr>(field: &str, raw: &str) -> Result<String> {
     let words = raw
         .split_whitespace()
@@ -392,7 +362,6 @@ fn word_list<T: PveStr>(field: &str, raw: &str) -> Result<String> {
     Ok(words.join(" "))
 }
 
-/// Newline-separated authorized keys, each a single printable line.
 fn ssh_keys(raw: &str) -> Result<String> {
     let keys = raw
         .lines()
@@ -402,7 +371,7 @@ fn ssh_keys(raw: &str) -> Result<String> {
     Ok(keys.join("\n"))
 }
 
-#[orca_struct(
+#[orca::object(
     verbatim,
     description = "Typed response for a successful `provision` / `destroy`."
 )]
@@ -412,17 +381,13 @@ pub struct ProvisionResponse {
     pub kind: String,
     pub vmid: u64,
     #[orca(description = "Proxmox task UPID for the async operation, when returned.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub upid: Option<String>,
-    #[serde(
-        default,
-        rename = "actionRequired",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[orca(optional, rename = "actionRequired")]
     pub action_required: Option<serde_json::Value>,
 }
 
-#[orca_struct(
+#[orca::object(
     default,
     verbatim,
     description = "Optional payload for `Update { action: \"backup\" }`. Every field defaults, so the core pre-mutation guard (which dispatches `backup` with no payload) drives a minimal snapshot vzdump to the node's default backup storage."
@@ -431,17 +396,15 @@ pub struct BackupPayload {
     #[orca(
         description = "PVE storage to write the archive to. `None` → the first backup-content storage on the guest's node (a system-owned WHERE, per the storage layer)."
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub storage: Option<String>,
     #[orca(description = "vzdump mode: `snapshot` (default, no downtime) | `suspend` | `stop`.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub mode: Option<String>,
     #[orca(description = "Optional notes-template recorded on the backup.")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[orca(optional)]
     pub notes: Option<String>,
 }
-
-// ── helpers ────────────────────────────────────────────────────────────────
 
 pub(crate) fn canonical_id(cluster: Option<&str>, endpoint: &str, kind: &str, vmid: u64) -> String {
     match cluster {
@@ -454,8 +417,6 @@ fn manager_for(endpoint: &str) -> String {
     UnitId::scoped_manager("proxmox", endpoint)
 }
 
-/// Extract the endpoint name from a `proxmox@<endpoint>` manager string, using
-/// the core `<base>@<scope>` convention so the split lives in one place.
 fn endpoint_of(id: &UnitId) -> Result<String> {
     match id.manager_scope() {
         ("proxmox", Some(endpoint)) => Ok(endpoint.to_string()),
@@ -480,18 +441,6 @@ fn kind_str(k: GuestKind) -> &'static str {
     }
 }
 
-// ── config-standard guards (MINIMAL-BACKUP.md §4.4) ──────────────────────────
-
-/// Baseline provisioning invariants per guest kind — conservative, universal
-/// floors a well-formed guest must clear. orca refuses to create (or auto-raises)
-/// a guest below these, the typed replacement for a guest updater's ad-hoc
-/// "under-provisioned / may cause data loss" prompt. Fleet-specific tightening
-/// (higher floors, console/update requirements) layers on later via config.
-/// A guest's declared minimal state. proxmox's backup is `vzdump`, which images
-/// the whole guest — its definition plus its rootfs — so the spec reflects that
-/// (both strategies, no explicit include: the whole guest is the archive). Bulk
-/// data kept on separate mounts is excluded by keeping it off the guest's disks,
-/// not by this spec; narrowing to a paths-only minimal is future work.
 fn guest_backup_spec() -> plugin_toolkit::contract::backup::BackupSpec {
     use plugin_toolkit::contract::backup::{BackupSpec, BackupStrategy};
     BackupSpec {
@@ -508,8 +457,6 @@ fn guest_guard(kind: GuestKind) -> UnitGuard {
     }
 }
 
-/// Observed facts for a live guest: resources from its cluster-resource row,
-/// console and update command from its probe when it has one.
 fn facts_of(g: &GuestSummary) -> UnitFacts {
     crate::guest_standard::unit_facts(
         g.maxcpu.map(|c| c.round() as u32),
@@ -518,8 +465,6 @@ fn facts_of(g: &GuestSummary) -> UnitFacts {
     )
 }
 
-/// The guard a live guest is held to: the guest standard once probed, the
-/// resource floor otherwise.
 fn live_guard(kind: GuestKind, g: &GuestSummary) -> UnitGuard {
     match g.standard {
         Some(_) => crate::guest_standard::standard_guard(guest_guard(kind)),
@@ -527,8 +472,6 @@ fn live_guard(kind: GuestKind, g: &GuestSummary) -> UnitGuard {
     }
 }
 
-/// Facts a provision request *will* produce, so the guard can auto-raise or
-/// refuse an under-provisioned guest before it is created.
 fn facts_of_provision(p: &ProvisionPayload) -> UnitFacts {
     UnitFacts {
         cpu: p.cores.map(|c| c as u32),
@@ -538,7 +481,6 @@ fn facts_of_provision(p: &ProvisionPayload) -> UnitFacts {
     }
 }
 
-/// Enumerate qemu + lxc guests for one endpoint via `/cluster/resources`.
 fn guests_for_endpoint(endpoint: &str) -> Result<Vec<GuestSummary>> {
     let items = cluster_resources(endpoint, Some("vm"))?;
     let mut out = Vec::new();
@@ -573,7 +515,6 @@ fn guests_for_endpoint(endpoint: &str) -> Result<Vec<GuestSummary>> {
             standard: None,
         });
     }
-    // Stamp each guest's guard compliance so the unit surface shows breaches.
     for g in &mut out {
         if let Ok(k) = kind_from_str(&g.kind) {
             g.guard_violations = live_guard(k, g)
@@ -586,16 +527,10 @@ fn guests_for_endpoint(endpoint: &str) -> Result<Vec<GuestSummary>> {
     Ok(out)
 }
 
-/// All guests across every enabled endpoint. A failing endpoint is logged and
-/// skipped so one bad host doesn't blank the whole fleet's units.
 async fn all_guests() -> Result<Vec<GuestSummary>> {
     Ok(
-        crate::tools::for_each_enabled_endpoint("units", |cfg, ep| async move {
+        crate::endpoints::for_each_enabled_endpoint("units", |cfg, ep| async move {
             let mut v = guests_for_endpoint(&cfg.endpoint)?;
-            // One cluster-status probe per endpoint stamps the cluster name onto
-            // every guest, so the canonical id collapses the same guest seen from
-            // all member nodes. A standalone host (or a probe failure) leaves it
-            // None → canonical falls back to the endpoint.
             let cluster = match crate::cluster::fetch_cluster_status(&cfg.endpoint) {
                 Ok(s) => s.name,
                 Err(e) => {
@@ -612,7 +547,6 @@ async fn all_guests() -> Result<Vec<GuestSummary>> {
     )
 }
 
-/// Resolve the node a `(kind, vmid)` currently runs on for one endpoint.
 fn resolve_node(endpoint: &str, kind: GuestKind, vmid: u64) -> Result<String> {
     let guests = guests_for_endpoint(endpoint)?;
     guests
@@ -622,14 +556,11 @@ fn resolve_node(endpoint: &str, kind: GuestKind, vmid: u64) -> Result<String> {
         .ok_or_else(|| anyhow!("{} vmid {vmid} not found in cluster", kind_str(kind)))
 }
 
-/// The storage a `backup` writes to when the payload names none: the first
-/// enabled backup-content storage on `node`. Errors (rather than guessing) if the
-/// node exposes no backup storage — a clear signal to configure one or pass it.
 pub(crate) fn default_backup_storage(endpoint: &str, node: &str) -> Result<String> {
-    #[orca_struct(deserialize_only, no_schema, verbatim)]
+    #[orca::object(deserialize_only, no_schema, verbatim)]
     struct StorageRow {
         storage: String,
-        #[serde(default)]
+        #[orca(default)]
         content: String,
     }
     let storages: Vec<StorageRow> = api::call(
@@ -647,17 +578,13 @@ pub(crate) fn default_backup_storage(endpoint: &str, node: &str) -> Result<Strin
         })
 }
 
-/// Poll a PVE task (vzdump / restore) to completion. A backup is a prerequisite
-/// of the mutation it guards, so orca must *wait* for it and fail loudly on a
-/// non-`OK` exit — a silently-running or failed task must never let a mutation
-/// proceed. Bounded by `deadline`; returns the terminal exit status text.
 async fn wait_for_task(
     endpoint: &str,
     node: &str,
     upid: &str,
     deadline: plugin_toolkit::time::Deadline,
 ) -> Result<String> {
-    #[orca_struct(deserialize_only, no_schema, verbatim)]
+    #[orca::object(deserialize_only, no_schema, verbatim)]
     struct TaskStatus {
         status: String,
         exitstatus: Option<String>,
@@ -685,22 +612,10 @@ async fn wait_for_task(
     }
 }
 
-/// Wait for a restore task to finish OK.
-pub(crate) async fn wait_for_restore(endpoint: &str, node: &str, upid: &str) -> Result<()> {
-    let deadline = plugin_toolkit::time::Deadline::after(RESTORE_TASK_DEADLINE);
-    wait_for_task(endpoint, node, upid, deadline)
-        .await
-        .map(drop)
-}
-
-/// Resolve a completed vzdump task to the archive it produced by scanning its
-/// log for the `creating … archive '<path>'` line PVE emits. This turns the
-/// task UPID into a concrete restore locator (an absolute archive path the
-/// restore create call accepts as `archive` / `ostemplate`).
 fn archive_from_task_log(endpoint: &str, node: &str, upid: &str) -> Result<String> {
-    #[orca_struct(deserialize_only, no_schema, verbatim)]
+    #[orca::object(deserialize_only, no_schema, verbatim)]
     struct LogLine {
-        #[serde(default)]
+        #[orca(default)]
         t: String,
     }
     let lines: Vec<LogLine> = api::call(
@@ -715,9 +630,6 @@ fn archive_from_task_log(endpoint: &str, node: &str, upid: &str) -> Result<Strin
         .ok_or_else(|| anyhow!("no archive path in vzdump log for task {upid}"))
 }
 
-/// Extract the archive path from a vzdump log line, e.g.
-/// `INFO: creating vzdump archive '/mnt/pve/backup/dump/vzdump-lxc-100-….tar.zst'`.
-/// Split out from the async fetch so it is unit-testable without a client.
 fn parse_archive_line(text: &str) -> Option<String> {
     let rest = text.split_once("archive '")?.1;
     let path = rest.split_once('\'')?.0;
@@ -734,17 +646,10 @@ impl ProxmoxUnitProvider {
         }
     }
 
-    /// Stable cross-endpoint identity: `cluster:<name>/<kind>/<vmid>` when the
-    /// endpoint is clustered (so every member node's sighting of the guest
-    /// collapses to one unit), else `endpoint:<name>/<kind>/<vmid>` for a
-    /// standalone host. Consumed by core's `merge_by_canonical`.
     fn canonical(g: &GuestSummary) -> String {
         canonical_id(g.cluster.as_deref(), &g.endpoint, &g.kind, g.vmid)
     }
 
-    /// Build the list/detail item for a guest: canonical id (for dedup) plus the
-    /// discovered datacenter (the PVE cluster name) when clustered, so
-    /// `unit.list` consumers can group guests by datacenter.
     fn list_item(g: &GuestSummary) -> ItemOutcome {
         let item = ItemOutcome::new(
             Self::unit_id(g),
@@ -759,11 +664,9 @@ impl ProxmoxUnitProvider {
 
     async fn do_list(&self, args: ListArgs) -> Result<VerbOutcome> {
         let mut guests = all_guests().await?;
-        // Kind filter: query.kind == "vm" | "lxc" narrows the fan-out.
         if let Some(k) = args.query.kind.as_deref() {
             guests.retain(|g| g.kind == k);
         }
-        // Free-text search over name.
         if let Some(q) = args.query.search.as_deref() {
             let q = q.to_ascii_lowercase();
             guests.retain(|g| g.name.to_ascii_lowercase().contains(&q));
@@ -788,7 +691,6 @@ impl ProxmoxUnitProvider {
             .into_iter()
             .find(|g| g.vmid == vmid && g.kind == kind_str(kind))
             .ok_or_else(|| anyhow!("{} vmid {vmid} not found on {endpoint}", kind_str(kind)))?;
-        // Match the canonical id List produces (cluster-scoped when clustered).
         guest.cluster = crate::cluster::fetch_cluster_status(&endpoint)
             .ok()
             .and_then(|s| s.name);
@@ -802,8 +704,6 @@ impl ProxmoxUnitProvider {
                 args.caller.as_ref(),
             )?;
         }
-        // Backup is a first-class managed-unit action (the pre-mutation guard and
-        // scheduler both dispatch it) — route it before lifecycle transitions.
         if args.action == ACTION_BACKUP {
             return self.do_backup(&args.id, args.payload).await;
         }
@@ -828,20 +728,12 @@ impl ProxmoxUnitProvider {
         }))
     }
 
-    /// orca's pre-mutation guard sends `backup` with no caller and no payload
-    /// (orca#704), so that exact shape is let through without an admin caller.
     fn is_pre_mutation_guard_backup(args: &UpdateArgs) -> bool {
         args.action == ACTION_BACKUP
             && args.caller.is_none()
             && args.payload.as_deref().is_none_or(|p| p.trim().is_empty())
     }
 
-    /// Take the guest's minimal backup via `vzdump` and return a [`BackupRef`].
-    /// The unit's manager routes this to the owning endpoint over the mesh, so a
-    /// backup runs wherever the guest actually lives. Because a backup gates the
-    /// mutation that triggered it, this *waits* for the vzdump task and fails on a
-    /// non-`OK` exit; the returned locator is the concrete archive path (resolved
-    /// from the task log), so a later `restore` can consume it directly.
     async fn do_backup(&self, id: &UnitId, payload: Option<String>) -> Result<VerbOutcome> {
         let endpoint = endpoint_of(id)?;
         let kind = kind_from_str(&id.kind)?;
@@ -860,7 +752,6 @@ impl ProxmoxUnitProvider {
         };
 
         let mut body = serde_json::Map::new();
-        // vzdump's `vmid` is a string on the wire (it accepts a list).
         body.insert("vmid".into(), json!(vmid.to_string()));
         body.insert("storage".into(), json!(storage));
         body.insert(
@@ -874,7 +765,6 @@ impl ProxmoxUnitProvider {
             api::call(VZDUMP_OP, &endpoint, json!({ "node": node, "body": body }))
                 .with_context(|| format!("vzdump {} {vmid} on {node}", kind_str(kind)))?;
 
-        // A backup gates a mutation — wait for it and fail loudly if it errors.
         let deadline = plugin_toolkit::time::Deadline::after(BACKUP_TASK_DEADLINE);
         wait_for_task(&endpoint, &node, &upid, deadline).await?;
         let archive = archive_from_task_log(&endpoint, &node, &upid)?;
@@ -891,47 +781,6 @@ impl ProxmoxUnitProvider {
         )))
     }
 
-    pub(crate) async fn backup_lxc(
-        &self,
-        endpoint: &str,
-        ctid: u64,
-        storage: Option<&str>,
-    ) -> Result<BackupRef> {
-        self.backup_lxc_mode(endpoint, ctid, storage, "snapshot")
-            .await
-    }
-
-    /// [`Self::backup_lxc`] with an explicit vzdump `mode`.
-    pub(crate) async fn backup_lxc_mode(
-        &self,
-        endpoint: &str,
-        ctid: u64,
-        storage: Option<&str>,
-        mode: &str,
-    ) -> Result<BackupRef> {
-        let id = UnitId {
-            manager: manager_for(endpoint),
-            kind: KIND_LXC.to_string(),
-            id: ctid.to_string(),
-            name: String::new(),
-        };
-        let payload = BackupPayload {
-            storage: storage.map(str::to_string),
-            mode: Some(mode.to_string()),
-            ..Default::default()
-        };
-        match self
-            .do_backup(&id, Some(serde_json::to_string(&payload)?))
-            .await?
-        {
-            VerbOutcome::Item(item) => serde_json::from_str(&item.payload)
-                .map_err(|e| anyhow!("backup ref from vzdump: {e}")),
-            _ => Err(anyhow!("backup of lxc {ctid} returned no backup ref")),
-        }
-    }
-
-    /// `update` on an LXC: a plan when the payload sets `dryRun`; otherwise, for
-    /// an admin caller, back up and run the in-container updater. Node-local.
     async fn do_guest_update(&self, args: &UpdateArgs) -> Result<VerbOutcome> {
         const TOOL: &str = "unit.update action=update";
         plugin_toolkit::authz::require_caller_admin(TOOL, args.caller.as_ref())?;
@@ -962,11 +811,6 @@ impl ProxmoxUnitProvider {
         )))
     }
 
-    /// Restore the guest in place from a prior [`BackupRef`]. Recreates the same
-    /// vmid on its current node from the backup archive, overwriting the existing
-    /// guest (`force`); waits for the restore task and fails loudly on error.
-    /// Restore-to-a-new-vmid/node is a follow-up — this is the in-place inverse of
-    /// [`do_backup`], which the RFC pairs it with.
     async fn do_restore(&self, id: &UnitId, payload: Option<String>) -> Result<VerbOutcome> {
         let endpoint = endpoint_of(id)?;
         let kind = kind_from_str(&id.kind)?;
@@ -978,7 +822,6 @@ impl ProxmoxUnitProvider {
         let p: RestorePayload =
             serde_json::from_str(&raw).map_err(|e| anyhow!("restore payload: {e}"))?;
         if let Some(component) = &p.component {
-            // A guest is a single unit; there is no sub-component to scope to.
             return Err(anyhow!(
                 "proxmox restore has no component scope (got '{component}')"
             ));
@@ -994,8 +837,6 @@ impl ProxmoxUnitProvider {
         body.insert("force".into(), json!(1));
         body.insert("restore".into(), json!(1));
         let upid = match kind {
-            // LXC restore reuses the create endpoint: the archive rides in
-            // `ostemplate` with `restore=1`.
             GuestKind::Lxc => {
                 body.insert("ostemplate".into(), json!(archive));
                 api::call::<String>(
@@ -1005,7 +846,6 @@ impl ProxmoxUnitProvider {
                 )
                 .with_context(|| format!("lxc restore {vmid} on {node}"))?
             }
-            // QEMU restore rides in `archive`.
             GuestKind::Qemu => {
                 body.insert("archive".into(), json!(archive));
                 api::call::<String>(
@@ -1026,8 +866,6 @@ impl ProxmoxUnitProvider {
         )))
     }
 
-    /// Not admin-checked here: `CreateArgs` carries no caller identity yet
-    /// (orca#788), so this relies on orca's central role gate.
     async fn do_create(&self, args: CreateArgs) -> Result<VerbOutcome> {
         if args.action != "provision" {
             return Err(anyhow!("unknown proxmox create action: {}", args.action));
@@ -1050,22 +888,12 @@ impl ProxmoxUnitProvider {
         )))
     }
 
-    /// Provision one guest from a typed [`ProvisionPayload`], returning the
-    /// [`ProvisionResponse`]. This is the shared core of `create`/`upsert` AND
-    /// the generic `deploy_target` adapter (`crate::deploy`), so the config-guard
-    /// auto-raise, nextid allocation, and PVE create call live in exactly one
-    /// place — the deploy front door delegates here rather than duplicating the
-    /// create path.
     pub(crate) async fn provision_guest(
         &self,
         mut p: ProvisionPayload,
     ) -> Result<ProvisionResponse> {
         let kind = kind_from_str(&p.kind)?;
 
-        // Config-standard guard (§4.4): auto-raise under-min resources to the
-        // kind's floor, refuse on anything that can't be fixed by editing the
-        // spec. Prevents provisioning an under-provisioned guest in the first
-        // place — the orca-owned version of the guest updater's warning.
         let (fixable, refuse) =
             partition_violations(guest_guard(kind).check(&facts_of_provision(&p)));
         if !refuse.is_empty() {
@@ -1102,7 +930,7 @@ impl ProxmoxUnitProvider {
         .await
         .map_err(|e| anyhow!("provision refused: {e}"))?;
 
-        let cfg = crate::tools::resolve_config(&p.endpoint).await?;
+        let cfg = crate::endpoints::resolve_config(&p.endpoint).await?;
 
         let vmid = match p.vmid {
             Some(v) => v,
@@ -1130,12 +958,6 @@ impl ProxmoxUnitProvider {
         })
     }
 
-    /// Run a lifecycle transition against the guest identified by `name` on
-    /// `endpoint`. The generic `deploy_target` surface addresses a workload by
-    /// its stable name, whereas PVE lifecycle is keyed by `(node, vmid)`; this
-    /// resolves the name → the live guest's `(node, vmid)` on that endpoint and
-    /// drives [`lifecycle`], returning the resolved `(vmid, node)`. Fails loudly
-    /// when no guest of that kind+name exists on the endpoint.
     pub(crate) async fn lifecycle_by_name(
         &self,
         endpoint: &str,
@@ -1151,11 +973,6 @@ impl ProxmoxUnitProvider {
         Ok((guest.vmid, guest.node))
     }
 
-    /// Resolve the guest named `name` (kind-filtered) on `endpoint` to its full
-    /// summary, or `None` when absent. The name→guest resolution the generic
-    /// deploy-target `status`/`adopt` paths share: they observe rather than
-    /// transition, so they need the whole summary (including its `status`), not
-    /// just the `(vmid, node)` [`lifecycle_by_name`](Self::lifecycle_by_name) returns.
     pub(crate) async fn find_guest_by_name(
         &self,
         endpoint: &str,
@@ -1167,9 +984,6 @@ impl ProxmoxUnitProvider {
             .find(|g| g.name == name && g.kind == kind_str(kind)))
     }
 
-    /// Resolve a guest by its native `vmid` (kind-filtered) on `endpoint`. The
-    /// vmid-keyed counterpart of [`find_guest_by_name`](Self::find_guest_by_name)
-    /// for `adopt`, whose native id is a PVE vmid.
     pub(crate) async fn find_guest_by_vmid(
         &self,
         endpoint: &str,
@@ -1181,11 +995,6 @@ impl ProxmoxUnitProvider {
             .find(|g| g.vmid == vmid && g.kind == kind_str(kind)))
     }
 
-    /// Destroy the guest named `name` (kind-filtered) on `endpoint`: resolve
-    /// name→`(node, vmid)` then issue the PVE destroy. Fails loudly when absent —
-    /// the retire-half of a transfer must never silently no-op. Returns the
-    /// resolved `(vmid, node)`. Mirrors [`do_delete`](Self::do_delete)'s destroy
-    /// call, keyed by name instead of a `UnitId`.
     pub(crate) async fn destroy_by_name(
         &self,
         endpoint: &str,
@@ -1200,12 +1009,6 @@ impl ProxmoxUnitProvider {
         Ok((guest.vmid, guest.node))
     }
 
-    /// Idempotent create-or-ensure for a guest keyed by vmid. Per the `Upsert`
-    /// contract an upsert succeeds whether or not the item already exists. A
-    /// running VM/LXC must never be silently destroyed to "replace" it, so the
-    /// safe interpretation is *ensure present*: provision when the guest is
-    /// absent, no-op (unchanged) when it already exists. The payload is the same
-    /// [`ProvisionPayload`] `create`/provision consumes.
     async fn do_upsert(&self, args: UpsertArgs) -> Result<VerbOutcome> {
         plugin_toolkit::authz::require_caller_admin("unit.upsert", args.caller.as_ref())?;
         let raw = args
@@ -1215,10 +1018,8 @@ impl ProxmoxUnitProvider {
             serde_json::from_str(&raw).map_err(|e| anyhow!("upsert payload: {e}"))?;
         let kind = kind_from_str(&p.kind)?;
 
-        // Target vmid: explicit in the payload, else the unit key.
         let vmid = p.vmid.or_else(|| args.id.id.parse::<u64>().ok());
 
-        // Already present → ensure-present is a no-op (idempotent success).
         if let Some(v) = vmid
             && resolve_node(&p.endpoint, kind, v).is_ok()
         {
@@ -1228,7 +1029,6 @@ impl ProxmoxUnitProvider {
             }));
         }
 
-        // Absent → provision through the same path as `create`.
         self.do_create(CreateArgs {
             action: "provision".to_string(),
             payload: Some(raw),
@@ -1237,7 +1037,7 @@ impl ProxmoxUnitProvider {
         .await
     }
 
-    async fn do_delete(&self, args: DeleteArgs) -> Result<VerbOutcome> {
+    async fn do_delete(&self, args: UnitDeleteArgs) -> Result<VerbOutcome> {
         plugin_toolkit::authz::require_caller_admin("unit.delete", args.caller.as_ref())?;
         let endpoint = endpoint_of(&args.id)?;
         let kind = kind_from_str(&args.id.kind)?;
@@ -1305,22 +1105,17 @@ fn destroy(endpoint: &str, node: &str, kind: GuestKind, vmid: u64) -> Result<()>
     Ok(())
 }
 
-/// Every created VM gets the guest agent channel: it cannot be hot-added to a
-/// running VM, and without it the guest can't be exec'd into or fstrim its disks.
 const QEMU_AGENT_DEFAULT: &str = "enabled=1";
 
-/// Clears a host-path mount source through [`pve::check_bind_source`].
 type BindCheck<'a> = dyn Fn(&pve::AbsPath) -> Result<pve::BindSource, String> + 'a;
 
-/// The endpoint's bind roots and this host's view of `src`, which is the target
-/// node's only with `on_node`'s proof.
 fn bind_on_target_node(
     p: &ProvisionPayload,
     on_node: &Result<(), String>,
     src: &pve::AbsPath,
 ) -> Result<pve::BindSource, String> {
     on_node.clone()?;
-    let row = crate::tools::endpoint_db::require(&p.endpoint)
+    let row = crate::endpoints::endpoint_db::require(&p.endpoint)
         .map_err(|e| format!("read endpoint '{}' config: {e:#}", p.endpoint))?;
     let roots = crate::guest_mount::endpoint_bind_roots(&row)?;
     pve::check_bind_source(&pve::ResolvedBind::on_this_host(src)?, &roots)
@@ -1599,14 +1394,9 @@ async fn provision(
         )
         .context("qemu create")?,
     };
-    // PVE returns the task UPID as the response body string; empty → None.
     Ok((if upid.is_empty() { None } else { Some(upid) }, follow_up))
 }
 
-// ── declarations ─────────────────────────────────────────────────────────────
-
-/// Verbs shared by both guest kinds. `provision` payload/response schemas differ
-/// only in which fields matter per kind, so one [`ProvisionPayload`] serves both.
 fn guest_verbs(kind: GuestKind) -> Vec<VerbDecl> {
     let mut update_actions: Vec<ActionDecl> = ["start", "stop", "shutdown", "reboot"]
         .into_iter()
@@ -1616,16 +1406,11 @@ fn guest_verbs(kind: GuestKind) -> Vec<VerbDecl> {
             response_schema: None,
         })
         .collect();
-    // Minimal backup as a managed-unit action: the pre-mutation guard and the
-    // scheduler both reach it via `Update { action: "backup" }`, routed to the
-    // owning endpoint over the mesh. Optional typed payload; returns a BackupRef.
     update_actions.push(ActionDecl {
         action: ACTION_BACKUP.to_string(),
         payload_schema: Some(schema_for!(BackupPayload)),
         response_schema: Some(schema_for!(BackupRef)),
     });
-    // Restore the guest in place from a prior BackupRef — the inverse of backup,
-    // reached via `Update { action: "restore" }` and routed the same way.
     update_actions.push(ActionDecl {
         action: ACTION_RESTORE.to_string(),
         payload_schema: Some(schema_for!(RestorePayload)),
@@ -1660,8 +1445,6 @@ fn guest_verbs(kind: GuestKind) -> Vec<VerbDecl> {
             query_schema: None,
             actions: vec![],
         },
-        // Idempotent ensure-present: provision the guest if absent, no-op if it
-        // already exists. Shares the `provision` payload/response schema.
         VerbDecl {
             verb: Verb::Upsert,
             query_schema: None,
@@ -1747,8 +1530,6 @@ mod tests {
 
     #[test]
     fn canonical_is_cluster_scoped_when_clustered() {
-        // Same guest seen from three member-node endpoints → identical canonical
-        // id, so core's merge collapses them to one unit.
         let a = ProxmoxUnitProvider::canonical(&guest("node-a", Some("cluster-a"), "lxc", 100));
         let b = ProxmoxUnitProvider::canonical(&guest("node-b", Some("cluster-a"), "lxc", 100));
         assert_eq!(a, "cluster:cluster-a/lxc/100");
@@ -1766,7 +1547,6 @@ mod tests {
         let clustered =
             ProxmoxUnitProvider::list_item(&guest("node-a", Some("cluster-a"), "lxc", 100));
         assert_eq!(clustered.datacenter.as_deref(), Some("cluster-a"));
-        // Standalone host → no datacenter grouping.
         let standalone = ProxmoxUnitProvider::list_item(&guest("pve1", None, "vm", 200));
         assert_eq!(standalone.datacenter, None);
     }
@@ -1858,7 +1638,6 @@ mod tests {
 
     #[test]
     fn guest_guard_flags_underprovisioned_live_guest() {
-        // A 1-core / 256 MiB lxc is below the lxc floor (1 core / 512 MiB).
         let mut g = guest("n", None, "lxc", 100);
         g.maxcpu = Some(1.0);
         g.maxmem = Some(256 * 1024 * 1024);
@@ -1868,7 +1647,6 @@ mod tests {
             violations[0],
             GuardViolation::UnderMem { min: 512, .. }
         ));
-        // Raise it above the floor → compliant.
         g.maxmem = Some(1024 * 1024 * 1024);
         assert!(guest_guard(GuestKind::Lxc).is_satisfied(&facts_of(&g)));
     }
@@ -1913,7 +1691,6 @@ mod tests {
             payload: Some(payload.to_string()),
             caller,
         };
-        // Any capability (config, http, the lxc seams) panics: none may be reached.
         plugin_toolkit::capsink::with_cap_sink(
             Box::new(|cap: &str, raw: &str| panic!("reached capability {cap}: {raw}")),
             || {
@@ -2086,7 +1863,7 @@ mod tests {
                 caller: caller.clone(),
             }));
             assert!(err.contains(want), "upsert: {err}");
-            let err = refused(p.do_delete(DeleteArgs {
+            let err = refused(p.do_delete(UnitDeleteArgs {
                 id: unit_id(),
                 caller,
             }));
@@ -2392,7 +2169,6 @@ mod tests {
         let f = facts_of_provision(&p);
         assert_eq!(f.cpu, Some(4));
         assert_eq!(f.mem_mb, Some(8192));
-        // A 4-core / 8 GiB vm clears the vm floor (1 core / 1 GiB).
         assert!(guest_guard(GuestKind::Qemu).is_satisfied(&f));
     }
 
@@ -2434,9 +2210,7 @@ mod tests {
             parse_archive_line(line).as_deref(),
             Some("/mnt/pve/backup/dump/vzdump-lxc-100-2026_07_11.tar.zst")
         );
-        // Unrelated log lines yield nothing.
         assert!(parse_archive_line("INFO: starting new backup job").is_none());
-        // A malformed line with an opening quote but no close yields nothing.
         assert!(parse_archive_line("creating archive 'unterminated").is_none());
     }
 
@@ -2455,7 +2229,6 @@ mod tests {
     fn backup_payload_defaults_are_all_none() {
         let p = BackupPayload::default();
         assert!(p.storage.is_none() && p.mode.is_none() && p.notes.is_none());
-        // Empty JSON (what the guard dispatches) parses to the defaults.
         let p2: BackupPayload = serde_json::from_str("{}").unwrap();
         assert!(p2.storage.is_none());
     }

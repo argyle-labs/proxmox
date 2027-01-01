@@ -1,21 +1,17 @@
+use plugin_toolkit::contract::diagnostics::FindingKind;
 use std::collections::{BTreeMap, HashMap};
 
-use plugin_toolkit::contract::CallerIdentity;
 use plugin_toolkit::contract::diagnostics::{Finding, Severity};
-use plugin_toolkit::contract::plan::PlannedChange;
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::Value;
 
-use crate::execute::{self, Change};
-use crate::lxc_guest::{self, GuestIo};
+use crate::endpoints::for_each_enabled_endpoint;
 use crate::responses::{ClusterResource, ResourceType, cluster_resources};
-use crate::tools::for_each_enabled_endpoint;
 
 pub const DEFAULT_PRUNE: &str = "keep-last=10";
 
 pub const DEFAULT_QUEUE_WINDOW_MIN: u32 = 60;
 
-const PROVIDER: &str = "proxmox";
 const WEEK_MIN: u32 = 7 * 24 * 60;
 const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const PRUNE_KEYS: [&str; 7] = [
@@ -27,55 +23,39 @@ const PRUNE_KEYS: [&str; 7] = [
     "keep-monthly",
     "keep-yearly",
 ];
-const MODES: [&str; 3] = ["snapshot", "suspend", "stop"];
-const COMPRESS: [&str; 5] = ["0", "1", "gzip", "lzo", "zstd"];
-
-#[orca_struct(eq, rename_all = "snake_case")]
-#[serde(tag = "kind")]
+#[orca::object(eq, rename_all = "snake_case")]
+#[orca(tag = "kind")]
 pub enum Selection {
     Vmids { vmids: Vec<u64> },
     All { exclude: Vec<u64> },
     Pool { pool: String },
 }
 
-impl Selection {
-    fn describe(&self) -> String {
-        match self {
-            Selection::Vmids { vmids } => format!("vmid={}", join_ids(vmids)),
-            Selection::All { exclude } if exclude.is_empty() => "all".to_string(),
-            Selection::All { exclude } => format!("all except {}", join_ids(exclude)),
-            Selection::Pool { pool } => format!("pool={pool}"),
-        }
-    }
-}
+impl Selection {}
 
-fn join_ids(ids: &[u64]) -> String {
-    ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
-}
-
-#[orca_struct(eq, verbatim)]
+#[orca::object(eq, verbatim)]
 pub struct BackupJob {
     pub id: String,
     pub enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub schedule: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub storage: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub selection: Option<Selection>,
     #[orca(description = "The job only runs on this node.")]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub node: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub compress: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub notes_template: Option<String>,
     #[orca(description = "Canonical `keep-*=N` list; `None` means the storage's own retention.")]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub prune_backups: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[orca(skip_if = "Option::is_none")]
     pub comment: Option<String>,
 }
 
@@ -145,22 +125,6 @@ pub fn canonical_prune(v: &Value) -> Option<String> {
     )
 }
 
-fn validate_prune(s: &str) -> Result<String> {
-    for part in s.split(',') {
-        let (k, v) = part
-            .split_once('=')
-            .ok_or_else(|| anyhow!("prune-backups '{s}': expected keep-*=N pairs"))?;
-        if !PRUNE_KEYS.contains(&k.trim()) {
-            bail!("prune-backups '{s}': unknown key '{k}'");
-        }
-        if v.trim().parse::<u32>().is_err() {
-            bail!("prune-backups '{s}': '{v}' is not a count");
-        }
-    }
-    canonical_prune(&Value::String(s.to_string()))
-        .ok_or_else(|| anyhow!("prune-backups '{s}' is empty"))
-}
-
 pub fn parse_job(v: &Value) -> Option<BackupJob> {
     let get = |k: &str| v.get(k).and_then(scalar).filter(|s| !s.is_empty());
     let id = get("id")?;
@@ -209,266 +173,16 @@ pub fn parse_jobs(data: &Value) -> Vec<BackupJob> {
 }
 
 pub fn fetch_jobs(endpoint: &str) -> Result<Vec<BackupJob>> {
-    Ok(parse_jobs(&crate::api_path::get(
-        endpoint,
-        "cluster/backup",
-    )?))
+    Ok(parse_jobs(&crate::pve::get(endpoint, "cluster/backup")?))
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct JobSpec {
-    pub id: String,
-    pub enabled: Option<bool>,
-    pub schedule: Option<String>,
-    pub storage: Option<String>,
-    pub selection: Option<Selection>,
-    pub node: Option<String>,
-    pub mode: Option<String>,
-    pub compress: Option<String>,
-    pub notes_template: Option<String>,
-    pub prune_backups: String,
-    pub comment: Option<String>,
-}
-
-#[orca_struct(eq, verbatim)]
-pub struct FieldChange {
-    pub field: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub before: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub after: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct JobWrite {
-    pub create: bool,
-    pub set: Vec<(String, String)>,
-    pub delete: Vec<String>,
-    pub changes: Vec<FieldChange>,
-}
-
-impl JobWrite {
-    pub fn is_noop(&self) -> bool {
-        self.set.is_empty() && self.delete.is_empty()
-    }
-}
-
-pub fn plan_upsert(current: Option<&BackupJob>, want: &JobSpec) -> Result<JobWrite> {
-    if want.id.is_empty() || want.id.chars().any(char::is_whitespace) || want.id.len() > 50 {
-        bail!(
-            "job id '{}' must be 1-50 characters with no whitespace",
-            want.id
-        );
-    }
-    if let Some(m) = &want.mode
-        && !MODES.contains(&m.as_str())
-    {
-        bail!("mode '{m}' must be one of {}", MODES.join(" | "));
-    }
-    if let Some(c) = &want.compress
-        && !COMPRESS.contains(&c.as_str())
-    {
-        bail!("compress '{c}' must be one of {}", COMPRESS.join(" | "));
-    }
-    if want
-        .notes_template
-        .as_deref()
-        .is_some_and(|n| n.contains(['\n', '\r']))
-    {
-        bail!("notes-template must be a single line");
-    }
-    let prune = validate_prune(&want.prune_backups)?;
-    if let Some(Selection::Vmids { vmids }) = &want.selection
-        && vmids.is_empty()
-    {
-        bail!("a vmid selection needs at least one vmid");
-    }
-    let create = current.is_none();
-    if create {
-        let mut missing = Vec::new();
-        if want.schedule.is_none() {
-            missing.push("schedule");
-        }
-        if want.storage.is_none() {
-            missing.push("storage");
-        }
-        if want.selection.is_none() {
-            missing.push("a guest selection (vmid, all or pool)");
-        }
-        if !missing.is_empty() {
-            bail!(
-                "job '{}' does not exist; creating it needs {}",
-                want.id,
-                missing.join(", ")
-            );
-        }
-    }
-
-    let mut w = JobWrite {
-        create,
-        ..Default::default()
-    };
-    let cur = current.cloned();
-    let enabled = want.enabled.or(create.then_some(true));
-    let fields: [(&str, Option<String>, Option<String>); 9] = [
-        (
-            "enabled",
-            enabled.map(|b| if b { "1" } else { "0" }.to_string()),
-            cur.as_ref()
-                .map(|c| if c.enabled { "1" } else { "0" }.to_string()),
-        ),
-        (
-            "schedule",
-            want.schedule.clone(),
-            cur.as_ref().and_then(|c| c.schedule.clone()),
-        ),
-        (
-            "storage",
-            want.storage.clone(),
-            cur.as_ref().and_then(|c| c.storage.clone()),
-        ),
-        (
-            "node",
-            want.node.clone(),
-            cur.as_ref().and_then(|c| c.node.clone()),
-        ),
-        (
-            "mode",
-            want.mode.clone(),
-            cur.as_ref().and_then(|c| c.mode.clone()),
-        ),
-        (
-            "compress",
-            want.compress.clone(),
-            cur.as_ref().and_then(|c| c.compress.clone()),
-        ),
-        (
-            "notes-template",
-            want.notes_template.clone(),
-            cur.as_ref().and_then(|c| c.notes_template.clone()),
-        ),
-        (
-            "prune-backups",
-            Some(prune),
-            cur.as_ref().and_then(|c| c.prune_backups.clone()),
-        ),
-        (
-            "comment",
-            want.comment.clone(),
-            cur.as_ref().and_then(|c| c.comment.clone()),
-        ),
-    ];
-    for (key, after, before) in fields {
-        let Some(after) = after else { continue };
-        if before.as_deref() == Some(after.as_str()) {
-            continue;
-        }
-        w.set.push((key.to_string(), after.clone()));
-        w.changes.push(FieldChange {
-            field: key.to_string(),
-            before,
-            after: Some(after),
-        });
-    }
-
-    let before_sel = cur.as_ref().and_then(|c| c.selection.clone());
-    if let Some(sel) = &want.selection
-        && before_sel.as_ref() != Some(sel)
-    {
-        let had = |k: &str| match (&before_sel, k) {
-            (Some(Selection::Vmids { .. }), "vmid") => true,
-            (Some(Selection::All { .. }), "all") => true,
-            (Some(Selection::All { exclude }), "exclude") => !exclude.is_empty(),
-            (Some(Selection::Pool { .. }), "pool") => true,
-            _ => false,
-        };
-        let keep: &[&str] = match sel {
-            Selection::Vmids { vmids } => {
-                w.set.push(("vmid".into(), join_ids(vmids)));
-                &["vmid"][..]
-            }
-            Selection::All { exclude } => {
-                w.set.push(("all".into(), "1".into()));
-                if !exclude.is_empty() {
-                    w.set.push(("exclude".into(), join_ids(exclude)));
-                }
-                if exclude.is_empty() {
-                    &["all"][..]
-                } else {
-                    &["all", "exclude"][..]
-                }
-            }
-            Selection::Pool { pool } => {
-                w.set.push(("pool".into(), pool.clone()));
-                &["pool"][..]
-            }
-        };
-        if !create {
-            for k in ["vmid", "all", "exclude", "pool"] {
-                if had(k) && !keep.contains(&k) {
-                    w.delete.push(k.to_string());
-                }
-            }
-        }
-        w.changes.push(FieldChange {
-            field: "selection".into(),
-            before: before_sel.as_ref().map(Selection::describe),
-            after: Some(sel.describe()),
-        });
-    }
-    Ok(w)
-}
-
-fn planned_changes(id: &str, w: &JobWrite) -> Vec<PlannedChange> {
-    let target = format!("cluster/backup/{id}");
-    if w.create {
-        let detail = w
-            .changes
-            .iter()
-            .map(|c| format!("{}={}", c.field, c.after.as_deref().unwrap_or_default()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return vec![PlannedChange::new(target, "create").with_detail(detail)];
-    }
-    w.changes
-        .iter()
-        .map(|c| {
-            PlannedChange::new(&target, "set").with_detail(format!(
-                "{}: {} -> {}",
-                c.field,
-                c.before.as_deref().unwrap_or("(unset)"),
-                c.after.as_deref().unwrap_or("(unset)")
-            ))
-        })
-        .collect()
-}
-
-#[orca_struct(args, no_default, verbatim)]
+#[orca::object(args, no_default, verbatim)]
 pub struct BackupJobListArgs {
     #[arg(long)]
     pub endpoint: String,
 }
 
-#[orca_tool(
-    id = "01a26423-0100-7883-a182-473ce29ac3c8",
-    description = "List the cluster's scheduled vzdump jobs.",
-    domain = "proxmox",
-    verb = "backup_job.list",
-    core_planned = false,
-    role = "read"
-)]
-async fn proxmox_backup_job_list(
-    args: BackupJobListArgs,
-    _ctx: &ToolCtx,
-) -> Result<Vec<BackupJob>> {
-    fetch_jobs(&args.endpoint)
-}
-
-fn default_prune() -> String {
-    DEFAULT_PRUNE.to_string()
-}
-
-#[orca_struct(args, no_default, verbatim)]
+#[orca::object(args, no_default, verbatim)]
 pub struct BackupJobUpsertArgs {
     #[arg(long)]
     pub endpoint: String,
@@ -477,295 +191,64 @@ pub struct BackupJobUpsertArgs {
     pub id: String,
     #[orca(description = "PVE calendar event, e.g. `sun 01:00` or `mon..fri 03:35`.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub schedule: Option<String>,
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub storage: Option<String>,
     #[orca(description = "Guests to back up. Repeatable or comma-separated.")]
     #[arg(long = "vmid", value_delimiter = ',')]
-    #[serde(default)]
+    #[orca(default)]
     pub vmids: Vec<u64>,
     #[orca(description = "Back up every guest (minus `exclude`).")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub all: bool,
     #[orca(description = "With `all`: guests to skip.")]
     #[arg(long = "exclude", value_delimiter = ',')]
-    #[serde(default)]
+    #[orca(default)]
     pub exclude: Vec<u64>,
     #[orca(description = "Back up every guest in this pool.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub pool: Option<String>,
     #[orca(description = "Only run on this node.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub node: Option<String>,
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub enabled: Option<bool>,
     #[orca(description = "`snapshot` | `suspend` | `stop`.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub mode: Option<String>,
     #[orca(description = "`0` | `1` | `gzip` | `lzo` | `zstd`.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub compress: Option<String>,
     #[orca(description = "e.g. `{{guestname}}`.")]
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub notes_template: Option<String>,
     #[orca(description = "Retention; the fleet policy unless overridden.")]
     #[arg(long, default_value = DEFAULT_PRUNE)]
-    #[serde(default = "default_prune")]
+    #[orca(default = "default_prune")]
     pub prune_backups: String,
     #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub comment: Option<String>,
-    #[arg(skip)]
-    #[orca(skip)]
-    pub dry_run: bool,
 }
 
-impl BackupJobUpsertArgs {
-    fn spec(&self) -> Result<JobSpec> {
-        let given = [!self.vmids.is_empty(), self.all, self.pool.is_some()]
-            .iter()
-            .filter(|b| **b)
-            .count();
-        if given > 1 {
-            bail!("choose one guest selection: vmid, all, or pool");
-        }
-        if !self.exclude.is_empty() && !self.all {
-            bail!("exclude only applies with all");
-        }
-        let selection = if self.all {
-            let mut exclude = self.exclude.clone();
-            exclude.sort_unstable();
-            exclude.dedup();
-            Some(Selection::All { exclude })
-        } else if let Some(pool) = &self.pool {
-            Some(Selection::Pool { pool: pool.clone() })
-        } else if !self.vmids.is_empty() {
-            let mut vmids = self.vmids.clone();
-            vmids.sort_unstable();
-            vmids.dedup();
-            Some(Selection::Vmids { vmids })
-        } else {
-            None
-        };
-        Ok(JobSpec {
-            id: self.id.clone(),
-            enabled: self.enabled,
-            schedule: self.schedule.clone(),
-            storage: self.storage.clone(),
-            selection,
-            node: self.node.clone(),
-            mode: self.mode.clone(),
-            compress: self.compress.clone(),
-            notes_template: self.notes_template.clone(),
-            prune_backups: self.prune_backups.clone(),
-            comment: self.comment.clone(),
-        })
-    }
-}
-
-#[orca_struct(rename_all = "camelCase")]
-pub struct BackupJobApplied {
-    #[orca(description = "Always `false`: changes were applied.")]
-    pub dry_run: bool,
-    pub endpoint: String,
-    pub id: String,
-    pub action: String,
-    pub changes: Vec<FieldChange>,
-    #[orca(description = "The job as re-read after the write.")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub job: Option<BackupJob>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-pub async fn upsert(
-    args: &BackupJobUpsertArgs,
-    caller: Option<&CallerIdentity>,
-) -> Result<Change<BackupJobApplied>> {
-    const TOOL: &str = "proxmox.backup_job.upsert";
-    let spec = args.spec()?;
-    let jobs = fetch_jobs(&args.endpoint)?;
-    let current = jobs.iter().find(|j| j.id == spec.id);
-    let w = plan_upsert(current, &spec)?;
-    let verb = if w.create { "create" } else { "update" };
-    if args.dry_run {
-        let summary = format!(
-            "{verb} vzdump job '{}' on endpoint '{}'",
-            spec.id, args.endpoint
-        );
-        return Ok(Change::from(execute::plan(
-            TOOL,
-            args,
-            summary,
-            planned_changes(&spec.id, &w),
-        )?));
-    }
-    execute::authorize_apply(TOOL, caller)?;
-    let mut warnings = Vec::new();
-    let mut job = current.cloned();
-    if !w.is_noop() {
-        if w.create {
-            let mut pairs = vec![("id".to_string(), spec.id.clone())];
-            pairs.extend(w.set.iter().cloned());
-            crate::api_path::send("POST", &args.endpoint, "cluster/backup", &pairs)?;
-        } else {
-            let mut pairs = w.set.clone();
-            if !w.delete.is_empty() {
-                pairs.push(("delete".into(), w.delete.join(",")));
-            }
-            crate::api_path::send(
-                "PUT",
-                &args.endpoint,
-                &format!("cluster/backup/{}", crate::backup::enc(&spec.id)),
-                &pairs,
-            )?;
-        }
-        job = match fetch_jobs(&args.endpoint) {
-            Ok(jobs) => jobs.into_iter().find(|j| j.id == spec.id),
-            Err(e) => {
-                warnings.push(format!(
-                    "job written, but re-reading it failed so its final state is unconfirmed: {e:#}"
-                ));
-                None
-            }
-        };
-    }
-    Ok(Change::Applied(BackupJobApplied {
-        dry_run: false,
-        endpoint: args.endpoint.clone(),
-        id: spec.id,
-        action: if w.is_noop() { "unchanged" } else { verb }.to_string(),
-        changes: w.changes,
-        job,
-        warnings,
-    }))
-}
-
-#[orca_tool(
-    id = "01a26423-0100-7103-b770-72b917a8a446",
-    description = "[MUTATES STATE] Create or update a scheduled vzdump job. Fields left out keep their current value; `prune_backups` always applies (default `keep-last=10`). With `dryRun` returns the diff against the current job.",
-    domain = "proxmox",
-    verb = "backup_job.upsert",
-    role = "admin",
-    core_planned = false,
-    dry_run_aware = true,
-    reaches = [
-        "proxmox.post_create_job_cluster_backup",
-        "proxmox.put_update_job_cluster_backup_id"
-    ]
-)]
-pub(crate) async fn proxmox_backup_job_upsert(
-    args: BackupJobUpsertArgs,
-    ctx: &ToolCtx,
-) -> Result<Change<BackupJobApplied>> {
-    plugin_toolkit::authz::require_admin("proxmox.backup_job.upsert", ctx)?;
-    let args = BackupJobUpsertArgs {
-        dry_run: ctx.dry_run(),
-        ..args
-    };
-    upsert(&args, ctx.relay_caller().as_ref()).await
-}
-
-#[orca_struct(args, no_default, verbatim)]
+#[orca::object(args, no_default, verbatim)]
 pub struct BackupJobDeleteArgs {
     #[arg(long)]
     pub endpoint: String,
     #[arg(long)]
     pub id: String,
-    #[arg(skip)]
-    #[orca(skip)]
-    pub dry_run: bool,
 }
 
-pub async fn delete(
-    args: &BackupJobDeleteArgs,
-    caller: Option<&CallerIdentity>,
-) -> Result<Change<BackupJobApplied>> {
-    const TOOL: &str = "proxmox.backup_job.delete";
-    let jobs = fetch_jobs(&args.endpoint)?;
-    let job = jobs.into_iter().find(|j| j.id == args.id).ok_or_else(|| {
-        anyhow!(
-            "no vzdump job '{}' on endpoint '{}'",
-            args.id,
-            args.endpoint
-        )
-    })?;
-    let detail = format!(
-        "{} {} -> {} ({})",
-        job.schedule.as_deref().unwrap_or("(no schedule)"),
-        job.selection
-            .as_ref()
-            .map(Selection::describe)
-            .unwrap_or_default(),
-        job.storage.as_deref().unwrap_or("(no storage)"),
-        if job.enabled { "enabled" } else { "disabled" }
-    );
-    if args.dry_run {
-        return Ok(Change::from(execute::plan(
-            TOOL,
-            args,
-            format!(
-                "delete vzdump job '{}' on endpoint '{}'",
-                args.id, args.endpoint
-            ),
-            vec![
-                PlannedChange::new(format!("cluster/backup/{}", args.id), "delete")
-                    .with_detail(detail),
-            ],
-        )?));
-    }
-    execute::authorize_apply(TOOL, caller)?;
-    crate::api_path::send(
-        "DELETE",
-        &args.endpoint,
-        &format!("cluster/backup/{}", crate::backup::enc(&args.id)),
-        &[],
-    )?;
-    Ok(Change::Applied(BackupJobApplied {
-        dry_run: false,
-        endpoint: args.endpoint.clone(),
-        id: args.id.clone(),
-        action: "delete".into(),
-        changes: Vec::new(),
-        job: Some(job),
-        warnings: Vec::new(),
-    }))
-}
-
-#[orca_tool(
-    id = "01a26423-0100-7354-b626-ab228e902c0a",
-    description = "[MUTATES STATE] Delete a scheduled vzdump job. With `dryRun` returns the job that would be removed.",
-    domain = "proxmox",
-    verb = "backup_job.delete",
-    role = "admin",
-    core_planned = false,
-    dry_run_aware = true,
-    reaches = ["proxmox.delete_delete_job_cluster_backup_id"]
-)]
-pub(crate) async fn proxmox_backup_job_delete(
-    args: BackupJobDeleteArgs,
-    ctx: &ToolCtx,
-) -> Result<Change<BackupJobApplied>> {
-    plugin_toolkit::authz::require_admin("proxmox.backup_job.delete", ctx)?;
-    let args = BackupJobDeleteArgs {
-        dry_run: ctx.dry_run(),
-        ..args
-    };
-    delete(&args, ctx.relay_caller().as_ref()).await
-}
-
-const PXAREXCLUDE: &str = "/.pxarexclude";
-
-#[orca_struct(args, no_default, verbatim)]
+#[orca::object(args, no_default, verbatim)]
 pub struct PxarExcludeArgs {
     #[arg(long)]
     pub endpoint: String,
@@ -776,19 +259,6 @@ pub struct PxarExcludeArgs {
         description = "One `.pxarexclude` pattern (relative to the container root, e.g. `/data`). Repeatable; the file is replaced with exactly these lines."
     )]
     #[arg(long = "pattern", required = true)]
-    pub patterns: Vec<String>,
-    #[arg(skip)]
-    #[orca(skip)]
-    pub dry_run: bool,
-}
-
-#[orca_struct(rename_all = "camelCase")]
-pub struct PxarExcludeApplied {
-    #[orca(description = "Always `false`: changes were applied.")]
-    pub dry_run: bool,
-    pub ctid: u64,
-    pub path: String,
-    pub changed: bool,
     pub patterns: Vec<String>,
 }
 
@@ -806,82 +276,6 @@ pub(crate) fn line_diff(before: &str, after: &str) -> String {
             .map(|l| format!("+{l}")),
     );
     out.join(" ")
-}
-
-pub fn render_pxarexclude(patterns: &[String]) -> Result<String> {
-    if patterns.is_empty() {
-        bail!("at least one pattern is required");
-    }
-    if let Some(p) = patterns
-        .iter()
-        .find(|p| p.trim().is_empty() || p.contains('\n'))
-    {
-        bail!("pattern {p:?} must be one non-empty line");
-    }
-    Ok(patterns.iter().map(|p| format!("{}\n", p.trim())).collect())
-}
-
-pub async fn pxarexclude(
-    io: &dyn GuestIo,
-    ct: &lxc_guest::CtRef,
-    args: &PxarExcludeArgs,
-    caller: Option<&CallerIdentity>,
-) -> Result<Change<PxarExcludeApplied>> {
-    const TOOL: &str = "proxmox.guest.pxarexclude";
-    let want = render_pxarexclude(&args.patterns)?;
-    let vmid = ct.vmid as u32;
-    let current = lxc_guest::read_file(io, vmid, PXAREXCLUDE).await?;
-    let changed = current.as_deref().map(str::trim) != Some(want.trim());
-    if args.dry_run {
-        let changes = if changed {
-            let action = if current.is_some() {
-                "overwrite"
-            } else {
-                "create"
-            };
-            vec![
-                PlannedChange::new(format!("ct/{}:{PXAREXCLUDE}", ct.vmid), action)
-                    .with_detail(line_diff(current.as_deref().unwrap_or_default(), &want)),
-            ]
-        } else {
-            Vec::new()
-        };
-        return Ok(Change::from(execute::plan(
-            TOOL,
-            args,
-            format!("set {PXAREXCLUDE} in CT {}", ct.vmid),
-            changes,
-        )?));
-    }
-    execute::authorize_apply(TOOL, caller)?;
-    if changed {
-        lxc_guest::write_checked(io, vmid, PXAREXCLUDE, want.as_bytes(), Some("0644")).await?;
-    }
-    Ok(Change::Applied(PxarExcludeApplied {
-        dry_run: false,
-        ctid: ct.vmid,
-        path: PXAREXCLUDE.to_string(),
-        changed,
-        patterns: args.patterns.clone(),
-    }))
-}
-
-#[orca_tool(
-    id = "01a26423-0100-72c6-bd27-43753ea3e630",
-    description = "[MUTATES STATE] Replace a container's `/.pxarexclude`, the file-level exclude list vzdump's pxar archiver honours (e.g. `/data` to keep bulk data out of the container backup). Unsupported: needs in-guest orca member.",
-    domain = "proxmox",
-    verb = "guest.pxarexclude",
-    role = "admin",
-    core_planned = false,
-    dry_run_aware = true,
-    reaches = ["lxc.exec", "lxc.push"]
-)]
-pub(crate) async fn proxmox_guest_pxarexclude(
-    args: PxarExcludeArgs,
-    ctx: &ToolCtx,
-) -> Result<Change<PxarExcludeApplied>> {
-    plugin_toolkit::authz::require_admin("proxmox.guest.pxarexclude", ctx)?;
-    Err(lxc_guest::unsupported(args.ctid))
 }
 
 fn parse_day(s: &str) -> Option<u32> {
@@ -1265,20 +659,20 @@ pub fn finding_uncovered(scope: &str, endpoint: &str, g: &GuestRow, jobs: &[Back
         ));
     }
     detail.push_str(&format!(
-        " Add it to a job: `proxmox.backup_job.upsert --endpoint {endpoint} --id <job> --vmid \
-         {}` (keep the job's other vmids in the list).",
+        " Add vmid {} to a vzdump job on endpoint `{endpoint}` (keep the job's other vmids).",
         g.vmid
     ));
     Finding {
-        id: format!("backup-uncovered::{scope}::{}", g.vmid),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("backup-uncovered::{scope}::{}", g.vmid),
         severity: Severity::Warn,
-        title: format!(
+        cause: format!(
             "{} {} ('{name}') is not covered by any enabled backup job",
             g.kind, g.vmid
         ),
         detail,
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
@@ -1295,13 +689,14 @@ pub fn finding_overlap(scope: &str, o: &QueueOverlap) -> Finding {
         )
     };
     Finding {
-        id: format!(
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!(
             "backup-queue::{scope}::{}::{}::{}",
             o.node, o.first, o.second
         ),
-        provider: PROVIDER.to_string(),
         severity: Severity::Warn,
-        title: format!(
+        cause: format!(
             "Backup jobs '{}' and '{}' queue behind each other on node '{}'",
             o.first, o.second, o.node
         ),
@@ -1311,21 +706,22 @@ pub fn finding_overlap(scope: &str, o: &QueueOverlap) -> Finding {
              window. Spread the schedules further apart.",
             o.second, o.gap_min, o.first, o.node, o.second, o.first
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
 pub fn finding_unparsed(scope: &str, id: &str, schedule: &str) -> Finding {
     Finding {
-        id: format!("backup-schedule-unparsed::{scope}::{id}"),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("backup-schedule-unparsed::{scope}::{id}"),
         severity: Severity::Info,
-        title: format!("Backup job '{id}' schedule '{schedule}' was not checked for queueing"),
+        cause: format!("Backup job '{id}' schedule '{schedule}' was not checked for queueing"),
         detail: format!(
             "The schedule '{schedule}' of vzdump job '{id}' uses a calendar form the queue \
              check does not model, so it was left out of the per-node overlap check."
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
@@ -1340,10 +736,11 @@ pub fn finding_stale(scope: &str, s: &StaleBackup, now: i64) -> Finding {
         None => "it has no backup there at all".to_string(),
     };
     Finding {
-        id: format!("backup-stale::{scope}::{}", g.vmid),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("backup-stale::{scope}::{}", g.vmid),
         severity: Severity::Warn,
-        title: format!(
+        cause: format!(
             "{} {} ('{name}') has no backup within its schedule on '{}'",
             g.kind, g.vmid, s.storage
         ),
@@ -1357,16 +754,17 @@ pub fn finding_stale(scope: &str, s: &StaleBackup, now: i64) -> Finding {
             s.storage,
             s.limit_min.div_ceil(60)
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
 pub fn finding_task_failed(scope: &str, node: &str, f: &TaskFailure) -> Finding {
     Finding {
-        id: format!("backup-task-failed::{scope}::{node}"),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("backup-task-failed::{scope}::{node}"),
         severity: Severity::Warn,
-        title: format!(
+        cause: format!(
             "The latest vzdump run on node '{node}' failed: {}",
             f.status
         ),
@@ -1375,21 +773,22 @@ pub fn finding_task_failed(scope: &str, node: &str, f: &TaskFailure) -> Finding 
              with `/nodes/{node}/tasks/{}/log`.",
             f.upid, f.endtime, f.status, f.upid
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
 pub fn finding_storage_unreadable(scope: &str, node: &str, storage: &str, err: &str) -> Finding {
     Finding {
-        id: format!("backup-storage-unreadable::{scope}::{node}::{storage}"),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("backup-storage-unreadable::{scope}::{node}::{storage}"),
         severity: Severity::Warn,
-        title: format!("Backup storage '{storage}' cannot be listed from node '{node}'"),
+        cause: format!("Backup storage '{storage}' cannot be listed from node '{node}'"),
         detail: format!(
             "Listing backups on '{storage}' from node '{node}' failed ({err}), so jobs writing \
              there cannot be producing backups and their freshness was not checked."
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
@@ -1408,7 +807,7 @@ fn diagnose_endpoint(endpoint: &str) -> Result<Vec<Finding>> {
     let mut failures = Vec::new();
     for n in nodes {
         let path = format!("nodes/{n}/tasks?typefilter=vzdump&limit=100");
-        match crate::api_path::get(endpoint, &path) {
+        match crate::pve::get(endpoint, &path) {
             Ok(tasks) => {
                 if let Some(w) = longest_vzdump_min(&tasks) {
                     windows.insert(n.to_string(), w);
@@ -1434,7 +833,7 @@ fn diagnose_endpoint(endpoint: &str) -> Result<Vec<Finding>> {
     let mut newest = HashMap::new();
     for (node, storage) in listings {
         let path = format!("nodes/{node}/storage/{storage}/content?content=backup");
-        match crate::api_path::get(endpoint, &path) {
+        match crate::pve::get(endpoint, &path) {
             Ok(content) => {
                 newest.insert((node, storage), newest_backups(&content));
             }
@@ -1474,14 +873,13 @@ pub async fn diagnose_backup_jobs() -> Vec<Finding> {
     })
     .await;
     let mut seen = std::collections::HashSet::new();
-    findings.retain(|f| seen.insert(f.id.clone()));
+    findings.retain(|f| seen.insert(f.subject.clone()));
     findings
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lxc_guest::fake::{self, FakeIo};
     use plugin_toolkit::serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -1540,100 +938,6 @@ mod tests {
     fn missing_enabled_means_enabled() {
         let j = parse_job(&json!({"id": "x", "schedule": "01:00"})).unwrap();
         assert!(j.enabled);
-    }
-
-    fn spec(id: &str) -> JobSpec {
-        JobSpec {
-            id: id.into(),
-            prune_backups: DEFAULT_PRUNE.into(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn create_needs_schedule_storage_and_selection() {
-        let err = plan_upsert(None, &spec("new")).unwrap_err().to_string();
-        assert!(err.contains("schedule") && err.contains("storage") && err.contains("selection"));
-
-        let mut s = spec("new");
-        s.schedule = Some("sun 01:00".into());
-        s.storage = Some("pbs".into());
-        s.selection = Some(Selection::Vmids { vmids: vec![116] });
-        let w = plan_upsert(None, &s).unwrap();
-        assert!(w.create);
-        assert!(w.delete.is_empty());
-        assert!(w.set.contains(&("enabled".into(), "1".into())));
-        assert!(
-            w.set
-                .contains(&("prune-backups".into(), "keep-last=10".into()))
-        );
-        assert!(w.set.contains(&("vmid".into(), "116".into())));
-    }
-
-    #[test]
-    fn update_diffs_only_changed_fields_and_enforces_retention() {
-        let jobs = parse_jobs(&jobs_fixture());
-        let cur = jobs.iter().find(|j| j.id == "backup-71860b8f").unwrap();
-        let mut s = spec("backup-71860b8f");
-        s.schedule = Some("03:35".into());
-        s.storage = Some("pbs".into());
-        let w = plan_upsert(Some(cur), &s).unwrap();
-        assert_eq!(
-            w.changes,
-            vec![FieldChange {
-                field: "prune-backups".into(),
-                before: Some("keep-last=3,keep-daily=7".into()),
-                after: Some("keep-last=10".into()),
-            }]
-        );
-
-        let a = jobs.iter().find(|j| j.id == "backup-5fba7fbe").unwrap();
-        let w = plan_upsert(Some(a), &spec("backup-5fba7fbe")).unwrap();
-        assert!(w.is_noop(), "{w:?}");
-    }
-
-    #[test]
-    fn switching_selection_clears_the_old_keys() {
-        let jobs = parse_jobs(&jobs_fixture());
-        let old = jobs.iter().find(|j| j.id == "backup-old").unwrap();
-        let mut s = spec("backup-old");
-        s.selection = Some(Selection::Vmids {
-            vmids: vec![101, 102],
-        });
-        let w = plan_upsert(Some(old), &s).unwrap();
-        assert!(w.set.contains(&("vmid".into(), "101,102".into())));
-        assert_eq!(w.delete, vec!["all".to_string(), "exclude".to_string()]);
-        let sel = w.changes.iter().find(|c| c.field == "selection").unwrap();
-        assert_eq!(sel.before.as_deref(), Some("all except 900"));
-        assert_eq!(sel.after.as_deref(), Some("vmid=101,102"));
-    }
-
-    #[test]
-    fn invalid_values_are_refused() {
-        let mut s = spec("x");
-        s.mode = Some("fast".into());
-        assert!(plan_upsert(None, &s).is_err());
-        let mut s = spec("x");
-        s.prune_backups = "keep-forever=1".into();
-        assert!(plan_upsert(None, &s).is_err());
-        let mut s = spec("x y");
-        s.prune_backups = DEFAULT_PRUNE.into();
-        assert!(plan_upsert(None, &s).is_err());
-    }
-
-    #[test]
-    fn args_reject_two_selections() {
-        let args: BackupJobUpsertArgs = serde_json::from_value(json!({
-            "endpoint": "pve", "id": "x", "vmids": [1], "all": true,
-        }))
-        .unwrap();
-        assert!(args.spec().is_err());
-        let args: BackupJobUpsertArgs =
-            serde_json::from_value(json!({"endpoint": "pve", "id": "x"})).unwrap();
-        assert_eq!(
-            args.prune_backups, DEFAULT_PRUNE,
-            "retention defaults to the policy"
-        );
     }
 
     #[test]
@@ -1881,155 +1185,6 @@ mod tests {
         (out, seen)
     }
 
-    fn admin() -> CallerIdentity {
-        CallerIdentity {
-            user_id: "u".into(),
-            username: "op".into(),
-            role: "admin".into(),
-            can_mutate: true,
-        }
-    }
-
-    fn body_of(req: &Value) -> Value {
-        req["args"]["body"].clone()
-    }
-
-    fn upsert_args(v: Value) -> BackupJobUpsertArgs {
-        serde_json::from_value(v).unwrap()
-    }
-
-    #[test]
-    fn dry_run_upsert_returns_the_diff_and_never_writes() {
-        let routes = vec![("GET", "/cluster/backup", vec![reply(200, jobs_fixture())])];
-        let args = BackupJobUpsertArgs {
-            dry_run: true,
-            ..upsert_args(json!({"endpoint": "pve", "id": "backup-71860b8f"}))
-        };
-        let (res, seen) = run_against(routes, async || upsert(&args, None).await);
-        let Change::Plan(plan) = res.unwrap() else {
-            panic!("expected a plan")
-        };
-        assert!(plan.dry_run && plan.detailed);
-        assert_eq!(plan.changes.len(), 1);
-        assert_eq!(
-            plan.changes[0].detail.as_deref(),
-            Some("prune-backups: keep-last=3,keep-daily=7 -> keep-last=10")
-        );
-        assert!(seen.iter().all(|r| r["method"] == "GET"));
-    }
-
-    #[test]
-    fn apply_update_puts_changes_with_delete_and_rereads() {
-        let after = json!([{"id": "backup-old", "enabled": 1, "schedule": "sat 02:00",
-            "storage": "local", "vmid": "116", "prune-backups": "keep-last=10"}]);
-        let routes = vec![
-            (
-                "GET",
-                "/cluster/backup",
-                vec![reply(200, jobs_fixture()), reply(200, after)],
-            ),
-            (
-                "PUT",
-                "/cluster/backup/backup-old",
-                vec![reply(200, Value::Null)],
-            ),
-        ];
-        let args = upsert_args(json!({
-            "endpoint": "pve", "id": "backup-old", "vmids": [116], "enabled": true
-        }));
-        let (res, seen) = run_against(routes, async || upsert(&args, Some(&admin())).await);
-        let Change::Applied(out) = res.unwrap() else {
-            panic!("expected applied")
-        };
-        assert_eq!(out.action, "update");
-        assert_eq!(
-            out.job.unwrap().selection,
-            Some(Selection::Vmids { vmids: vec![116] })
-        );
-        let put = seen.iter().find(|r| r["method"] == "PUT").unwrap();
-        let body = body_of(put);
-        assert_eq!(body["vmid"], "116", "{body}");
-        assert_eq!(body["enabled"], "1", "{body}");
-        assert_eq!(body["prune-backups"], "keep-last=10", "{body}");
-        assert_eq!(body["delete"], "all,exclude", "{body}");
-    }
-
-    #[test]
-    fn apply_create_posts_the_id() {
-        let routes = vec![
-            ("GET", "/cluster/backup", vec![reply(200, json!([]))]),
-            ("POST", "/cluster/backup", vec![reply(200, Value::Null)]),
-        ];
-        let args = upsert_args(json!({
-            "endpoint": "pve", "id": "ct116", "vmids": [116], "schedule": "sun 01:00",
-            "storage": "pbs",
-        }));
-        let (res, seen) = run_against(routes, async || upsert(&args, Some(&admin())).await);
-        let Change::Applied(out) = res.unwrap() else {
-            panic!("expected applied")
-        };
-        assert_eq!(out.action, "create");
-        let post = seen.iter().find(|r| r["method"] == "POST").unwrap();
-        let body = body_of(post);
-        assert_eq!(body["id"], "ct116", "{body}");
-        assert_eq!(body["schedule"], "sun 01:00", "{body}");
-    }
-
-    #[test]
-    fn apply_without_admin_is_refused_before_writing() {
-        let routes = vec![("GET", "/cluster/backup", vec![reply(200, jobs_fixture())])];
-        let args = upsert_args(json!({
-            "endpoint": "pve", "id": "backup-71860b8f",
-        }));
-        let (res, seen) = run_against(routes, async || upsert(&args, None).await);
-        assert!(
-            res.unwrap_err()
-                .to_string()
-                .contains("permission denied (ref ")
-        );
-        assert!(seen.iter().all(|r| r["method"] == "GET"));
-    }
-
-    #[test]
-    fn delete_plans_then_deletes() {
-        let routes = vec![
-            ("GET", "/cluster/backup", vec![reply(200, jobs_fixture())]),
-            (
-                "DELETE",
-                "/cluster/backup/backup-old",
-                vec![reply(200, Value::Null)],
-            ),
-        ];
-        let plan_args = BackupJobDeleteArgs {
-            endpoint: "pve".into(),
-            id: "backup-old".into(),
-            dry_run: true,
-        };
-        let (res, seen) = run_against(routes.clone(), async || delete(&plan_args, None).await);
-        assert!(matches!(res.unwrap(), Change::Plan(p) if p.changes[0].action == "delete"));
-        assert!(seen.iter().all(|r| r["method"] == "GET"));
-
-        let exec_args = BackupJobDeleteArgs {
-            dry_run: false,
-            ..plan_args
-        };
-        let (res, seen) = run_against(routes, async || delete(&exec_args, Some(&admin())).await);
-        assert!(matches!(res.unwrap(), Change::Applied(a) if a.action == "delete"));
-        assert!(seen.iter().any(|r| r["method"] == "DELETE"));
-    }
-
-    #[test]
-    fn delete_of_unknown_job_is_an_error() {
-        let routes = vec![("GET", "/cluster/backup", vec![reply(200, json!([]))])];
-        let args = BackupJobDeleteArgs {
-            endpoint: "pve".into(),
-            id: "nope".into(),
-            dry_run: true,
-        };
-        let (res, _) = run_against(routes, async || delete(&args, None).await);
-        assert!(res.unwrap_err().to_string().contains("no vzdump job"));
-    }
-
     #[test]
     fn diagnose_endpoint_reports_uncovered_and_queued() {
         let routes = vec![
@@ -2075,7 +1230,7 @@ mod tests {
         ];
         let (res, seen) = run_against(routes, async || diagnose_endpoint("pve"));
         let findings = res.unwrap();
-        let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+        let ids: Vec<&str> = findings.iter().map(|f| f.subject.as_str()).collect();
         assert!(ids.contains(&"backup-uncovered::lab::116"), "{ids:?}");
         assert!(ids.contains(&"backup-queue::lab::hyp1::a::b"), "{ids:?}");
         assert!(seen.iter().all(|r| r["method"] == "GET"));
@@ -2135,7 +1290,7 @@ mod tests {
         ];
         let (res, _) = run_against(routes, async || diagnose_endpoint("pve"));
         let findings = res.unwrap();
-        let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+        let ids: Vec<&str> = findings.iter().map(|f| f.subject.as_str()).collect();
         assert!(ids.contains(&"backup-stale::lab::110"), "{ids:?}");
         assert!(!ids.contains(&"backup-stale::lab::111"), "{ids:?}");
         assert!(ids.contains(&"backup-task-failed::lab::hyp1"), "{ids:?}");
@@ -2143,57 +1298,5 @@ mod tests {
             ids.contains(&"backup-storage-unreadable::lab::hyp1::gone"),
             "{ids:?}"
         );
-    }
-
-    #[test]
-    fn pxarexclude_diffs_then_writes_only_on_change() {
-        let ct = lxc_guest::CtRef {
-            node: "hyp1".into(),
-            vmid: 116,
-            name: None,
-            running: true,
-        };
-        let args = PxarExcludeArgs {
-            endpoint: "pve".into(),
-            ctid: 116,
-            patterns: vec!["/data".into()],
-            dry_run: true,
-        };
-        let io = FakeIo::with(&[(
-            "head -c 65536 -- /.pxarexclude",
-            fake::missing("/.pxarexclude"),
-        )]);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let plan = rt.block_on(pxarexclude(&io, &ct, &args, None)).unwrap();
-        let Change::Plan(p) = plan else { panic!() };
-        assert_eq!(p.changes[0].action, "create");
-        assert_eq!(p.changes[0].detail.as_deref(), Some("+/data"));
-        assert!(io.writes.lock().unwrap().is_empty());
-
-        let exec = PxarExcludeArgs {
-            dry_run: false,
-            ..args
-        };
-        let out = rt
-            .block_on(pxarexclude(&io, &ct, &exec, Some(&admin())))
-            .unwrap();
-        assert!(matches!(out, Change::Applied(a) if a.changed));
-        assert_eq!(
-            io.writes.lock().unwrap()[0],
-            (
-                "/.pxarexclude".into(),
-                "/data\n".into(),
-                Some("0644".into())
-            )
-        );
-
-        let same = FakeIo::with(&[("head -c 65536 -- /.pxarexclude", fake::ok("/data"))]);
-        let out = rt
-            .block_on(pxarexclude(&same, &ct, &exec, Some(&admin())))
-            .unwrap();
-        assert!(matches!(out, Change::Applied(a) if !a.changed));
-        assert!(same.writes.lock().unwrap().is_empty());
     }
 }

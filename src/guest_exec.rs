@@ -1,43 +1,15 @@
-//! QEMU guest-agent backend for the `guest_exec` capability (VM path).
-//!
-//! Implements the orca-side [`GuestExec`] trait over the QEMU guest agent's
-//! `agent/exec` + `agent/exec-status` + `agent/file-write` endpoints. This is the
-//! **VM path only** — a running QEMU VM with the guest agent enabled (`agent: 1`)
-//! and `qemu-guest-agent` installed + running inside it (see
-//! [`crate::diagnostics`] for the readiness diagnosis/repair). The LXC path
-//! (node-local `pct exec`) is a separate provider in a later slice.
-//!
-//! ## Async exec, run as a blocking call
-//!
-//! The guest agent's `exec` is asynchronous: the POST returns a `pid`, and the
-//! caller must poll `exec-status` until `exited` before the output + exit code are
-//! available. [`GuestExec::exec`] hides that: it starts the process, then polls on
-//! the request's [`ExecRequest::poll_interval_ms`] cadence until the process exits
-//! or the [`ExecRequest::timeout_ms`] deadline elapses, capping each captured
-//! stream at [`ExecRequest::max_output_bytes`]. The loop *policy* (interval /
-//! deadline / cap) is core-owned data carried on the request; this backend only
-//! runs the mechanical loop.
-//!
-//! ## Secret safety
-//!
-//! `command` argv lands in the guest `/proc`, the guest-agent logs, and the PVE
-//! task log — never a secret there. Sensitive input rides
-//! [`ExecRequest::input_data`] (the agent's `input-data`, i.e. stdin) or a
-//! [`GuestExec::write_file`] to a mode-restricted path. The orca-side types redact
-//! those payloads from `Debug`; this backend never logs them.
+use plugin_toolkit::prelude::orca;
 
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::guest_exec::{
     ExecOutput, ExecRequest, GuestExec, GuestRef, OutputTruncation, WriteFileRequest,
 };
-use plugin_toolkit::prelude::orca_struct;
 
+use crate::pve as api;
 use anyhow::{Context, Result, anyhow, bail};
-use plugin_toolkit::api;
 use plugin_toolkit::serde_json::json;
 use std::time::{Duration, Instant};
 
-/// Registry name this backend registers under (the `guest_exec` provider key).
 const PROVIDER: &str = "proxmox";
 
 const EXEC_OP: &str = "proxmox.post_exec_nodes_node_qemu_vmid_agent_exec";
@@ -49,28 +21,26 @@ pub const REACHES: [&str; 3] = [EXEC_OP, EXEC_STATUS_OP, FILE_WRITE_OP];
 const INPUT_DATA_MAX: usize = 65536;
 const FILE_CONTENT_MAX: usize = 61440;
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
 struct ExecStarted {
     pid: i64,
 }
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
 struct ExecStatus {
     exited: bool,
     exitcode: Option<i64>,
     signal: Option<i64>,
-    #[serde(rename = "out-data")]
+    #[orca(rename = "out-data")]
     out_data: Option<String>,
-    #[serde(rename = "err-data")]
+    #[orca(rename = "err-data")]
     err_data: Option<String>,
-    #[serde(rename = "out-truncated")]
+    #[orca(rename = "out-truncated")]
     out_truncated: Option<bool>,
-    #[serde(rename = "err-truncated")]
+    #[orca(rename = "err-truncated")]
     err_truncated: Option<bool>,
 }
 
-/// Typed `guest_exec` facet for the `Plugin` builder. The builder drives it over
-/// the wire via `contract::guest_exec::dispatch_op`.
 pub struct ProxmoxGuestExec;
 
 impl GuestExec for ProxmoxGuestExec {
@@ -105,7 +75,6 @@ fn resolve_guest(guest: &GuestRef) -> Result<(String, String, i64)> {
     Ok((scope.to_string(), node, vmid))
 }
 
-/// Start `req.command` in the guest, then poll `exec-status` to completion.
 async fn exec(guest: GuestRef, req: ExecRequest) -> Result<ExecOutput> {
     let (endpoint, node, vmid) = resolve_guest(&guest)?;
 
@@ -152,10 +121,6 @@ async fn exec(guest: GuestRef, req: ExecRequest) -> Result<ExecOutput> {
         }
 
         if Instant::now() >= deadline {
-            // Deadline elapsed before the process exited: return what the agent has
-            // captured so far. The process keeps running in the guest — orca does
-            // not have a guest-agent kill primitive here (a later slice can add
-            // one); the deadline is a *read* budget, not a hard kill.
             let (stdout, out_cap_trunc) = cap_str(status.out_data.unwrap_or_default(), cap);
             let (stderr, err_cap_trunc) = cap_str(status.err_data.unwrap_or_default(), cap);
             return Ok(ExecOutput {
@@ -202,8 +167,6 @@ fn exec_status(endpoint: &str, node: &str, vmid: i64, pid: i64) -> Result<ExecSt
     )
 }
 
-/// Truncate `s` to at most `cap` bytes on a UTF-8 char boundary, reporting whether
-/// anything was dropped.
 fn cap_str(s: String, cap: usize) -> (String, bool) {
     if s.len() <= cap {
         return (s, false);
@@ -241,8 +204,6 @@ async fn write_file(guest: GuestRef, req: WriteFileRequest) -> Result<()> {
         )
     })?;
 
-    // mode/owner are not native to file-write — apply them with chained exec. The
-    // path is not a secret; the mode/owner values are not secrets.
     if let Some(mode) = req.mode.as_deref() {
         run_ok(
             &endpoint,
@@ -266,8 +227,6 @@ async fn write_file(guest: GuestRef, req: WriteFileRequest) -> Result<()> {
     Ok(())
 }
 
-/// Run a short command in the guest and require a zero exit code — the chained
-/// `chmod`/`chown` helper. Uses the module's default loop policy.
 async fn run_ok(endpoint: &str, node: &str, vmid: i64, command: Vec<String>) -> Result<()> {
     let pid = start_exec(endpoint, node, vmid, &command, None)
         .with_context(|| format!("guest agent exec {command:?}"))?;
@@ -303,7 +262,6 @@ mod tests {
     #[test]
     fn cap_str_truncates_on_char_boundary() {
         let (s, trunc) = cap_str("héllo".to_string(), 2);
-        // 'h' is 1 byte, 'é' is 2 bytes; cap=2 splits mid-'é' → backs off to 1.
         assert_eq!(s, "h");
         assert!(trunc);
 

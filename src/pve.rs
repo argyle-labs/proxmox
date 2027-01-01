@@ -6,8 +6,11 @@ use plugin_toolkit::serde_json::{Map, Value};
 struct Op {
     tool: String,
     method: String,
+    path: String,
     segments: Vec<String>,
     types: Vec<(String, String)>,
+    params: Vec<(String, String)>,
+    form: bool,
 }
 
 fn ops() -> &'static [Op] {
@@ -23,7 +26,22 @@ fn ops() -> &'static [Op] {
                 Some(Op {
                     tool: o["tool"].as_str()?.to_string(),
                     method: o["method"].as_str()?.to_ascii_uppercase(),
+                    path: o["path"].as_str()?.to_string(),
                     segments: split(o["path"].as_str()?),
+                    params: o["params"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| {
+                            Some((
+                                p["name"].as_str()?.to_string(),
+                                p["in"].as_str()?.to_string(),
+                            ))
+                        })
+                        .collect(),
+                    form: o["body"]["content_type"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("form")),
                     types: o["params"]
                         .as_array()
                         .into_iter()
@@ -151,13 +169,175 @@ pub(crate) fn send(
             .collect();
         args.insert("body".into(), Value::Object(body));
     }
-    plugin_toolkit::api::call(&op.tool, endpoint, Value::Object(args))
-        .with_context(|| format!("{method} {path}"))
+    call(&op.tool, endpoint, Value::Object(args)).with_context(|| format!("{method} {path}"))
+}
+
+fn wire(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => u8::from(*b).to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn push(out: &mut Vec<(String, String)>, key: &str, v: &Value) {
+    match v {
+        Value::Array(items) => out.extend(items.iter().map(|i| (key.to_string(), wire(i)))),
+        other => out.push((key.to_string(), wire(other))),
+    }
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    body: Map<String, Value>,
+    form: bool,
+}
+
+fn request(op_name: &str, args: Value) -> Result<Request> {
+    let op = ops()
+        .iter()
+        .find(|o| o.tool == op_name)
+        .ok_or_else(|| anyhow!("unknown proxmox api op `{op_name}`"))?;
+    let mut args = match args {
+        Value::Object(m) => m,
+        Value::Null => Map::new(),
+        other => return Err(anyhow!("{op_name}: args must be an object, got {other}")),
+    };
+    let mut body = match args.remove("body") {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    let mut path = op.path.clone();
+    let mut query = Vec::new();
+    for (k, v) in args.into_iter().filter(|(_, v)| !v.is_null()) {
+        let location = op
+            .params
+            .iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, l)| l.as_str());
+        match location {
+            Some("path") => {
+                path = path.replace(
+                    &format!("{{{k}}}"),
+                    &plugin_toolkit::utils::url::encode(&wire(&v)),
+                );
+            }
+            Some("body") => {
+                body.insert(k, v);
+            }
+            _ => push(&mut query, &k, &v),
+        }
+    }
+    if path.contains('{') {
+        return Err(anyhow!("{op_name}: unfilled path `{path}`"));
+    }
+    Ok(Request {
+        method: op.method.clone(),
+        path,
+        query,
+        body,
+        form: op.form || !matches!(op.method.as_str(), "GET" | "DELETE"),
+    })
+}
+
+#[cfg(test)]
+pub fn call<T: serde::de::DeserializeOwned>(op: &str, endpoint: &str, args: Value) -> Result<T> {
+    request(op, args.clone())?;
+    plugin_toolkit::api::call(op, endpoint, args)
+}
+
+#[cfg(not(test))]
+pub fn call<T: serde::de::DeserializeOwned>(op: &str, endpoint: &str, args: Value) -> Result<T> {
+    let req = request(op, args)?;
+    let cfg = crate::endpoints::config(endpoint)?;
+    let http = cfg.build_reqwest_client()?;
+    let mut url = format!("{}{}", cfg.base_url, req.path);
+    if !req.query.is_empty() {
+        url = format!(
+            "{url}?{}",
+            plugin_toolkit::utils::url::query_string(&req.query)
+        );
+    }
+    let mut builder = match req.method.as_str() {
+        "GET" => http.get(&url),
+        "POST" => http.post(&url),
+        "PUT" => http.put(&url),
+        "DELETE" => http.delete(&url),
+        other => return Err(anyhow!("{op}: unsupported method {other}")),
+    };
+    if !req.body.is_empty() {
+        let mut pairs = Vec::new();
+        for (k, v) in &req.body {
+            push(&mut pairs, k, v);
+        }
+        builder = if req.form {
+            builder
+                .header(
+                    "content-type",
+                    plugin_toolkit::reqwest::header::HeaderValue::from_static(
+                        "application/x-www-form-urlencoded",
+                    ),
+                )
+                .body(plugin_toolkit::utils::url::query_string(&pairs))
+        } else {
+            builder
+                .header(
+                    "content-type",
+                    plugin_toolkit::reqwest::header::HeaderValue::from_static("application/json"),
+                )
+                .body(plugin_toolkit::serde_json::to_vec(&req.body)?)
+        };
+    }
+    let text = plugin_toolkit::reactor::block_on(async move {
+        let resp = builder.send().await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        anyhow::Ok((status, text))
+    })?;
+    let (status, text) = text;
+    if !(200..300).contains(&status) {
+        return Err(anyhow!("{op}: upstream HTTP {status}: {text}"));
+    }
+    let value: Value = if text.is_empty() {
+        Value::Null
+    } else {
+        plugin_toolkit::serde_json::from_str(&text)?
+    };
+    let data = match value {
+        Value::Object(mut m) if m.contains_key("data") => m.remove("data").unwrap_or(Value::Null),
+        other => other,
+    };
+    plugin_toolkit::serde_json::from_value(data).with_context(|| format!("{op}: decode reply"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_fill_the_path_and_split_query_from_form_body() {
+        let req = request(
+            "proxmox.post_vzdump_nodes_node_vzdump",
+            json!({"node": "thor", "body": {"vmid": "110", "remove": true}}),
+        )
+        .unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/nodes/thor/vzdump");
+        assert!(req.query.is_empty());
+        assert!(req.form);
+        assert_eq!(req.body["remove"], json!(true));
+        let get = request(
+            "proxmox.get_node_tasks_nodes_node_tasks",
+            json!({"node": "thor", "limit": 5}),
+        )
+        .unwrap();
+        assert_eq!(get.query, vec![("limit".to_string(), "5".to_string())]);
+        assert!(!get.form);
+        assert!(get.body.is_empty());
+    }
     use plugin_toolkit::serde_json::json;
 
     #[test]

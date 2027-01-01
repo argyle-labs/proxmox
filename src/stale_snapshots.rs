@@ -1,26 +1,15 @@
-//! Stale guest snapshots — a `diagnostics` provider surface.
-//!
-//! On LVM-thin a snapshot pins every block its volume has rewritten since, so
-//! an old one holds pool space that grows with the guest's churn and that no
-//! trim reclaims. Snapshots taken before an upgrade are routinely forgotten
-//! once the upgrade lands.
-//!
-//! No repair: deleting a snapshot discards a restore point, which is the
-//! operator's call.
+use plugin_toolkit::contract::diagnostics::FindingKind;
 
 use plugin_toolkit::contract::diagnostics::{Finding, Severity};
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::serde_json::Value;
 
 use crate::backup::{enc, raw_get_data};
+use crate::endpoints::for_each_enabled_endpoint;
 use crate::responses::{ResourceType, cluster_resources};
-use crate::tools::for_each_enabled_endpoint;
 
-/// Snapshots older than this are flagged.
 pub const STALE_SNAPSHOT_DAYS: u64 = 14;
 
-const PROVIDER: &str = "proxmox";
-/// PVE lists the live state as a pseudo-snapshot with this name.
 const CURRENT: &str = "current";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,8 +18,6 @@ pub struct Snapshot {
     pub snaptime: u64,
 }
 
-/// Snapshots in a `/nodes/{node}/{kind}/{vmid}/snapshot` listing taken more
-/// than `max_age_secs` before `now`.
 pub fn stale_snapshots(listing: &Value, now: u64, max_age_secs: u64) -> Vec<Snapshot> {
     listing
         .as_array()
@@ -63,10 +50,11 @@ pub fn finding_stale_snapshot(
 ) -> Finding {
     let days = now.saturating_sub(snap.snaptime) / 86_400;
     Finding {
-        id: format!("stale-snapshot::{scope}::{node}::{vmid}::{}", snap.name),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("stale-snapshot::{scope}::{node}::{vmid}::{}", snap.name),
         severity: Severity::Warn,
-        title: format!(
+        cause: format!(
             "Snapshot '{}' of '{guest}' ({kind} {vmid}) is {days} days old",
             snap.name
         ),
@@ -76,7 +64,7 @@ pub fn finding_stale_snapshot(
              them. Delete it if it is no longer a restore point you need.",
             snap.name
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
@@ -127,8 +115,6 @@ async fn diagnose_endpoint(cfg: &crate::Config, endpoint: &str) -> Result<Vec<Fi
     Ok(findings)
 }
 
-/// Stale snapshots on every enabled endpoint, deduplicated across endpoints of
-/// one cluster.
 pub async fn diagnose_stale_snapshots() -> Vec<Finding> {
     let mut findings =
         for_each_enabled_endpoint("diagnostics.stale_snapshots", |cfg, ep| async move {
@@ -136,7 +122,7 @@ pub async fn diagnose_stale_snapshots() -> Vec<Finding> {
         })
         .await;
     let mut seen = std::collections::HashSet::new();
-    findings.retain(|f| seen.insert(f.id.clone()));
+    findings.retain(|f| seen.insert(f.subject.clone()));
     findings
 }
 
@@ -179,8 +165,8 @@ mod tests {
             snaptime: now - 60 * DAY,
         };
         let f = finding_stale_snapshot("lab", "frigg", "lxc", 117, "gitea", &snap, now);
-        assert_eq!(f.id, "stale-snapshot::lab::frigg::117::preupg1270");
-        assert!(f.title.contains("60 days old"), "{}", f.title);
-        assert!(f.repair.is_none());
+        assert_eq!(f.subject, "stale-snapshot::lab::frigg::117::preupg1270");
+        assert!(f.cause.contains("60 days old"), "{}", f.cause);
+        assert!(f.remediation.is_empty());
     }
 }

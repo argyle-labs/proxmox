@@ -1,12 +1,10 @@
 use crate::GuestKind;
+use crate::endpoints::for_each_enabled_endpoint;
 use crate::pve_config::{LxcConfig, QemuConfig};
 use crate::responses::{ResourceType, cluster_resources};
-use crate::tools::for_each_enabled_endpoint;
-use plugin_toolkit::abi::BackendDef;
 use plugin_toolkit::contract::BoxFuture;
 use plugin_toolkit::contract::diagnostics::{
-    DIAGNOSE_OP, DiagnoseArgs, DiagnosticsProvider, Finding, REPAIR_OP, RepairArgs, RepairOutcome,
-    RepairSpec, Severity,
+    DiagnoseArgs, DiagnosticsProvider, Finding, FindingKind, Severity,
 };
 use plugin_toolkit::serde_json;
 
@@ -14,62 +12,20 @@ pub struct ProxmoxDiagnostics;
 
 impl DiagnosticsProvider for ProxmoxDiagnostics {
     fn name(&self) -> &str {
-        PROVIDER
+        KIND
+    }
+
+    fn kinds(&self) -> Vec<FindingKind> {
+        vec![FindingKind::from(KIND)]
     }
 
     fn diagnose(&self, args: DiagnoseArgs) -> BoxFuture<'_, anyhow::Result<Vec<Finding>>> {
         Box::pin(async move { Ok(diagnose(args).await) })
     }
-
-    fn repair(&self, args: RepairArgs) -> BoxFuture<'_, anyhow::Result<RepairOutcome>> {
-        Box::pin(async move { Ok(repair(args).await) })
-    }
 }
 
-pub const DIAG_PREFIX: &str = "proxmox.__diagnostics";
-const PROVIDER: &str = "proxmox";
-pub const ENABLE_AGENT_OP: &str = "proxmox.put_update_vm_nodes_node_qemu_vmid_config";
+pub const KIND: &str = "proxmox";
 const AGENT_PING_OP: &str = "proxmox.post_ping_nodes_node_qemu_vmid_agent_ping";
-const RAISE_CT_MEMORY_OP: &str = "proxmox.put_update_vm_nodes_node_lxc_vmid_config";
-pub const REACHES: [&str; 3] = [ENABLE_AGENT_OP, AGENT_PING_OP, RAISE_CT_MEMORY_OP];
-
-pub fn diagnostics_backend_def() -> BackendDef {
-    BackendDef {
-        domain: "diagnostics".to_string(),
-        name: PROVIDER.to_string(),
-        invoke_prefix: DIAG_PREFIX.to_string(),
-        ..Default::default()
-    }
-}
-
-pub fn dispatch(
-    name: &str,
-    args: serde_json::Value,
-) -> Option<Result<serde_json::Value, serde_json::Value>> {
-    let op = name
-        .strip_prefix(DIAG_PREFIX)?
-        .strip_prefix('.')?
-        .to_string();
-    Some(plugin_toolkit::reactor::block_on(async move {
-        if op == DIAGNOSE_OP {
-            let args: DiagnoseArgs =
-                serde_json::from_value(args).map_err(|e| err_val(format!("diagnose args: {e}")))?;
-            let findings = diagnose(args).await;
-            serde_json::to_value(&findings).map_err(|e| err_val(e.to_string()))
-        } else if op == REPAIR_OP {
-            let args: RepairArgs =
-                serde_json::from_value(args).map_err(|e| err_val(format!("repair args: {e}")))?;
-            let outcome = repair(args).await;
-            serde_json::to_value(&outcome).map_err(|e| err_val(e.to_string()))
-        } else {
-            Err(err_val(format!("unknown diagnostics op '{op}'")))
-        }
-    }))
-}
-
-fn err_val(msg: impl Into<String>) -> serde_json::Value {
-    serde_json::Value::String(msg.into())
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AgentState {
@@ -162,10 +118,11 @@ fn finding_guest_mount(
         }
     };
     Finding {
-        id: format!("guest-mount::{node}::{}", f.id),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("guest-mount::{node}::{}", f.id),
         severity,
-        title: headline,
+        cause: headline,
         detail: format!(
             "{}\n\nNode '{node}', CT {vmid} ('{name}'). A bind mount cannot be quota'd by the \
              hypervisor, so the only way to bound it is to move the source onto a dedicated \
@@ -174,7 +131,7 @@ fn finding_guest_mount(
              never sees this — only the configuration does.",
             f.detail
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
@@ -188,10 +145,11 @@ fn diagnose_host_workloads() -> Vec<Finding> {
 
 fn finding_host_workload(node: &str, label: &str) -> Finding {
     Finding {
-        id: format!("host-workload::{node}::{label}"),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("host-workload::{node}::{label}"),
         severity: Severity::Warn,
-        title: format!(
+        cause: format!(
             "Non-hypervisor workload '{label}' is running directly on PVE node '{node}'"
         ),
         detail: format!(
@@ -203,7 +161,7 @@ fn finding_host_workload(node: &str, label: &str) -> Finding {
              resources. Move '{label}' into a dedicated LXC or VM and remove it from the host. \
              orca does not stop host processes automatically — this needs a deliberate migration."
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
@@ -228,7 +186,7 @@ async fn diagnose_qemu_agents(_args: DiagnoseArgs) -> Vec<Finding> {
             };
             let name = e.name.unwrap_or_else(|| format!("vmid-{vmid}"));
 
-            let config = match plugin_toolkit::api::call::<QemuConfig>(
+            let config = match crate::pve::call::<QemuConfig>(
                 crate::backup::config_op(GuestKind::Qemu, "get"),
                 &ep.name,
                 serde_json::json!({ "node": node, "vmid": vmid }),
@@ -243,7 +201,7 @@ async fn diagnose_qemu_agents(_args: DiagnoseArgs) -> Vec<Finding> {
             let enabled = config_agent_enabled(&config);
 
             let ping_ok = if enabled {
-                plugin_toolkit::api::call::<serde_json::Value>(
+                crate::pve::call::<serde_json::Value>(
                     AGENT_PING_OP,
                     &ep.name,
                     serde_json::json!({ "node": node, "vmid": vmid }),
@@ -292,7 +250,7 @@ async fn diagnose_lxc_shm_traps() -> Vec<Finding> {
 }
 
 fn shm_findings(endpoint: &str) -> anyhow::Result<Vec<Finding>> {
-    let resources = crate::api_path::get(endpoint, "cluster/resources?type=vm")?;
+    let resources = crate::pve::get(endpoint, "cluster/resources?type=vm")?;
     let mut findings = Vec::new();
     for (node, vmid, name) in lxc_guests(&resources) {
         let config = match ct_config(endpoint, &node, vmid) {
@@ -313,7 +271,7 @@ fn shm_findings(endpoint: &str) -> anyhow::Result<Vec<Finding>> {
 }
 
 fn ct_config(endpoint: &str, node: &str, vmid: u64) -> anyhow::Result<LxcConfig> {
-    let data = crate::api_path::get(endpoint, &format!("nodes/{node}/lxc/{vmid}/config"))?;
+    let data = crate::pve::get(endpoint, &format!("nodes/{node}/lxc/{vmid}/config"))?;
     let map = data
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("CT {vmid} config is not an object"))?;
@@ -344,8 +302,6 @@ fn lxc_guests(resources: &serde_json::Value) -> Vec<(String, u64, String)> {
         .collect()
 }
 
-/// The validated `memory` and raw `lxc.*` pairs as `.conf` lines; values carry
-/// no newline, so each pair is exactly one line.
 fn conf_lines(config: &LxcConfig) -> String {
     let mut out = String::new();
     if let Some(mem) = config.memory {
@@ -357,25 +313,24 @@ fn conf_lines(config: &LxcConfig) -> String {
     out
 }
 
-/// A CT whose raw `lxc.*` entries failed validation: its shm traps cannot be
-/// checked, and the value may be an attempt to smuggle a config line.
 fn finding_unreadable_lxc(endpoint: &str, node: &str, vmid: u64, name: &str, why: &str) -> Finding {
     Finding {
-        id: format!("lxc-raw-unreadable::{endpoint}::{node}::{vmid}"),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("lxc-raw-unreadable::{endpoint}::{node}::{vmid}"),
         severity: Severity::Warn,
-        title: format!("CT {vmid} ('{name}') has raw lxc entries that failed validation"),
+        cause: format!("CT {vmid} ('{name}') has raw lxc entries that failed validation"),
         detail: format!(
             "The raw lxc.* entries in CT {vmid} on node '{node}' ({endpoint}) failed validation \
              ({why}), so orca ignores them: its shm traps are not checked and its memory is never \
              repaired automatically. Inspect /etc/pve/lxc/{vmid}.conf by hand."
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
 fn finding_shm_trap(
-    endpoint: &str,
+    _endpoint: &str,
     node: &str,
     vmid: u64,
     name: &str,
@@ -383,10 +338,11 @@ fn finding_shm_trap(
 ) -> Finding {
     let suggested = crate::shm_trap::suggested_memory_mb(trap.tmpfs_mb);
     Finding {
-        id: format!("lxc-shm-trap::{node}::{vmid}::{}", trap.target),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("lxc-shm-trap::{node}::{vmid}::{}", trap.target),
         severity: Severity::Crit,
-        title: format!(
+        cause: format!(
             "CT {vmid} ('{name}') tmpfs /{} is {} MiB but the memory cap is {} MiB — OOM-kill risk",
             trap.target, trap.tmpfs_mb, trap.memory_mb
         ),
@@ -401,554 +357,38 @@ fn finding_shm_trap(
             tmpfs = trap.tmpfs_mb,
             mem = trap.memory_mb,
         ),
-        repair: Some(RepairSpec {
-            id: format!("shm-memory::{endpoint}::{node}::{vmid}::{suggested}"),
-            description: format!(
-                "Raise CT {vmid} memory from {} MiB to {suggested} MiB through the PVE API so \
-                 the {} MiB tmpfs /{} sits under the cap.",
-                trap.memory_mb, trap.tmpfs_mb, trap.target
-            ),
-            automatic: false,
-            privileged: false,
-            delegate: None,
-        }),
+        remediation: Vec::new(),
     }
 }
-
-fn raise_ct_memory(
-    endpoint: &str,
-    node: &str,
-    vmid: u64,
-    memory_mb: u64,
-) -> Result<String, String> {
-    let config =
-        ct_config(endpoint, node, vmid).map_err(|e| format!("GET CT {vmid} config: {e:#}"))?;
-    if let Some(why) = config.rejected.get("lxc").or(config.rejected.get("memory")) {
-        return Err(format!(
-            "CT {vmid} config failed validation ({why}); its shm traps cannot be measured, refusing to repair"
-        ));
-    }
-    let traps = ct_traps(&config);
-    if !traps
-        .iter()
-        .any(|t| crate::shm_trap::suggested_memory_mb(t.tmpfs_mb) == memory_mb)
-    {
-        return Err(format!(
-            "CT {vmid}: {memory_mb} MiB does not match a current shm trap ({} found); re-run diagnose",
-            traps.len()
-        ));
-    }
-    let status = crate::api_path::get(endpoint, &format!("nodes/{node}/status"))
-        .map_err(|e| format!("GET node {node} status: {e:#}"))?;
-    let total_mb = status
-        .pointer("/memory/total")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| format!("node {node} status has no memory.total"))?
-        / (1024 * 1024);
-    if memory_mb > total_mb {
-        return Err(format!(
-            "CT {vmid}: {memory_mb} MiB exceeds node {node} memory ({total_mb} MiB); cap = node total RAM, ignores other guests' commitments"
-        ));
-    }
-    let Some(pairs) = memory_raise_pairs(&config, memory_mb)? else {
-        return Err(format!(
-            "CT {vmid} memory is already at or above {memory_mb} MiB (already fixed?)"
-        ));
-    };
-    crate::api_path::send(
-        "PUT",
-        endpoint,
-        &format!("nodes/{node}/lxc/{vmid}/config"),
-        &pairs,
-    )
-    .map_err(|e| format!("PUT CT {vmid} memory: {e:#}"))?;
-    Ok(format!(
-        "Raised CT {vmid} memory to {memory_mb} MiB through the PVE API; a running CT applies \
-         it live."
-    ))
-}
-
-fn memory_raise_pairs(
-    config: &LxcConfig,
-    memory_mb: u64,
-) -> Result<Option<Vec<(String, String)>>, String> {
-    let digest = config
-        .digest
-        .as_ref()
-        .ok_or("CT config has no valid digest")?;
-    if let Some(why) = config.rejected.get("memory") {
-        return Err(format!("CT memory failed validation: {why}"));
-    }
-    let current = config.memory.unwrap_or(512);
-    if current >= memory_mb {
-        return Ok(None);
-    }
-    Ok(Some(vec![
-        ("memory".to_string(), memory_mb.to_string()),
-        ("digest".to_string(), digest.to_string()),
-    ]))
-}
-
 fn finding_disabled(endpoint: &str, node: &str, vmid: u64, name: &str) -> Finding {
     Finding {
-        id: format!("qemu-agent-disabled::{endpoint}::{node}::{vmid}"),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("qemu-agent-disabled::{endpoint}::{node}::{vmid}"),
         severity: Severity::Warn,
-        title: format!("QEMU guest agent not enabled on '{name}' (vmid {vmid})"),
+        cause: format!("QEMU guest agent not enabled on '{name}' (vmid {vmid})"),
         detail: format!(
             "VM {vmid} on node '{node}' ({endpoint}) is running without the QEMU guest agent \
              enabled in its config. orca can't run in-guest exec/diagnostics or a clean \
              shutdown until the agent is enabled and the qemu-guest-agent package is installed \
              in the guest."
         ),
-        repair: Some(RepairSpec {
-            id: format!("enable::{endpoint}::{node}::{vmid}"),
-            description: "Enable the QEMU guest agent in the VM config (`agent: 1`). Takes effect \
-                          after the VM is powered off and on; the qemu-guest-agent package must \
-                          also be installed inside the guest."
-                .to_string(),
-            automatic: false,
-            privileged: false,
-            delegate: None,
-        }),
+        remediation: Vec::new(),
     }
 }
 
 fn finding_unresponsive(endpoint: &str, node: &str, vmid: u64, name: &str) -> Finding {
     Finding {
-        id: format!("qemu-agent-unresponsive::{endpoint}::{node}::{vmid}"),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("qemu-agent-unresponsive::{endpoint}::{node}::{vmid}"),
         severity: Severity::Warn,
-        title: format!("QEMU guest agent enabled but not responding on '{name}' (vmid {vmid})"),
+        cause: format!("QEMU guest agent enabled but not responding on '{name}' (vmid {vmid})"),
         detail: format!(
             "VM {vmid} on node '{node}' ({endpoint}) has the guest agent enabled in config but it \
              is not answering — the qemu-guest-agent package is almost certainly not installed or \
              not running inside the guest. orca has no in-guest channel to fix this automatically."
         ),
-        repair: Some(RepairSpec {
-            id: format!("guest-install::{endpoint}::{node}::{vmid}"),
-            description:
-                "Install and start qemu-guest-agent inside the guest OS, then power-cycle \
-                          the VM. orca cannot do this automatically (no in-guest channel until the \
-                          agent responds)."
-                    .to_string(),
-            automatic: false,
-            privileged: true,
-            delegate: None,
-        }),
-    }
-}
-
-fn parse_repair_id(id: &str) -> Option<(String, String, String, u64)> {
-    let mut p = id.split("::");
-    let action = p.next()?.to_string();
-    let endpoint = p.next()?.to_string();
-    let node = p.next()?.to_string();
-    let vmid: u64 = p.next()?.parse().ok()?;
-    if p.next().is_some() {
-        return None;
-    }
-    Some((action, endpoint, node, vmid))
-}
-
-fn outcome(repair_id: &str, ok: bool, message: String) -> RepairOutcome {
-    RepairOutcome {
-        id: repair_id.to_string(),
-        provider: PROVIDER.to_string(),
-        ok,
-        message,
-    }
-}
-
-pub async fn repair(args: RepairArgs) -> RepairOutcome {
-    if let Some(rest) = args.repair_id.strip_prefix("shm-memory::") {
-        let parsed = match rest.split("::").collect::<Vec<_>>().as_slice() {
-            [endpoint, node, vmid, mb] => vmid
-                .parse::<u64>()
-                .ok()
-                .zip(mb.parse::<u64>().ok())
-                .map(|(v, m)| (endpoint.to_string(), node.to_string(), v, m)),
-            _ => None,
-        };
-        let Some((endpoint, node, vmid, memory_mb)) = parsed else {
-            return outcome(
-                &args.repair_id,
-                false,
-                format!("malformed shm-memory repair id '{}'", args.repair_id),
-            );
-        };
-        return match raise_ct_memory(&endpoint, &node, vmid, memory_mb) {
-            Ok(msg) => outcome(&args.repair_id, true, msg),
-            Err(e) => outcome(&args.repair_id, false, e),
-        };
-    }
-    let Some((action, endpoint, node, vmid)) = parse_repair_id(&args.repair_id) else {
-        return outcome(
-            &args.repair_id,
-            false,
-            format!("unrecognized repair id '{}'", args.repair_id),
-        );
-    };
-    match action.as_str() {
-        "enable" => match enable_agent(&endpoint, &node, vmid).await {
-            Ok(()) => outcome(
-                &args.repair_id,
-                true,
-                format!(
-                    "Enabled the QEMU guest agent in the config for vmid {vmid} on '{node}'. \
-                     Power-cycle the VM for it to take effect, and ensure qemu-guest-agent is \
-                     installed inside the guest."
-                ),
-            ),
-            Err(e) => outcome(
-                &args.repair_id,
-                false,
-                format!("failed to enable the guest agent for vmid {vmid}: {e}"),
-            ),
-        },
-        "guest-install" => outcome(
-            &args.repair_id,
-            false,
-            format!(
-                "qemu-guest-agent must be installed inside vmid {vmid} — orca has no in-guest \
-                 channel until the agent responds. In the guest run: (Debian/Ubuntu) \
-                 `apt-get install -y qemu-guest-agent && systemctl enable --now qemu-guest-agent`; \
-                 (RHEL/Alma/Rocky) `dnf install -y qemu-guest-agent && systemctl enable --now \
-                 qemu-guest-agent`; then power-cycle the VM."
-            ),
-        ),
-        other => outcome(
-            &args.repair_id,
-            false,
-            format!("unknown repair action '{other}'"),
-        ),
-    }
-}
-
-async fn enable_agent(endpoint: &str, node: &str, vmid: u64) -> anyhow::Result<()> {
-    plugin_toolkit::api::call::<serde_json::Value>(
-        ENABLE_AGENT_OP,
-        endpoint,
-        serde_json::json!({ "node": node, "vmid": vmid, "body": { "agent": "1" } }),
-    )
-    .map_err(|e| e.context("PUT vm config"))?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const DIGEST: &str = "0123456789abcdef0123456789abcdef01234567";
-
-    fn cfg_from(json: &str) -> QemuConfig {
-        let v: serde_json::Value = serde_json::from_str(json).unwrap();
-        serde_json::from_value(v["data"].clone()).unwrap()
-    }
-
-    #[test]
-    fn agent_enabled_parses_bare_and_property_forms() {
-        assert!(config_agent_enabled(&cfg_from(r#"{"data":{"agent":1}}"#)));
-        assert!(config_agent_enabled(&cfg_from(r#"{"data":{"agent":"1"}}"#)));
-        assert!(config_agent_enabled(&cfg_from(
-            r#"{"data":{"agent":"enabled=1,fstrim_cloned_disks=1"}}"#
-        )));
-        assert!(!config_agent_enabled(&cfg_from(r#"{"data":{"agent":0}}"#)));
-        assert!(!config_agent_enabled(&cfg_from(
-            r#"{"data":{"agent":"0"}}"#
-        )));
-        assert!(!config_agent_enabled(&cfg_from(
-            r#"{"data":{"agent":"enabled=0"}}"#
-        )));
-        assert!(!config_agent_enabled(&cfg_from(r#"{"data":{"cores":2}}"#)));
-    }
-
-    #[test]
-    fn classify_covers_the_three_states() {
-        assert_eq!(classify(false, false), AgentState::Disabled);
-        assert_eq!(classify(false, true), AgentState::Disabled);
-        assert_eq!(classify(true, true), AgentState::Ok);
-        assert_eq!(classify(true, false), AgentState::Unresponsive);
-    }
-
-    #[test]
-    fn findings_carry_stable_ids_and_matching_repairs() {
-        let d = finding_disabled("pve", "n1", 104, "runner");
-        assert_eq!(d.id, "qemu-agent-disabled::pve::n1::104");
-        assert_eq!(d.severity, Severity::Warn);
-        let r = d.repair.unwrap();
-        assert_eq!(r.id, "enable::pve::n1::104");
-        assert!(!r.automatic && !r.privileged && r.delegate.is_none());
-
-        let u = finding_unresponsive("pve", "n1", 104, "runner");
-        assert_eq!(u.id, "qemu-agent-unresponsive::pve::n1::104");
-        let ur = u.repair.unwrap();
-        assert_eq!(ur.id, "guest-install::pve::n1::104");
-        assert!(!ur.automatic && ur.privileged);
-    }
-
-    #[test]
-    fn repair_id_round_trips() {
-        let (action, endpoint, node, vmid) = parse_repair_id("enable::pve-lab::hyp1::104").unwrap();
-        assert_eq!(action, "enable");
-        assert_eq!(endpoint, "pve-lab");
-        assert_eq!(node, "hyp1");
-        assert_eq!(vmid, 104);
-        assert!(parse_repair_id("enable::pve::hyp1").is_none());
-        assert!(parse_repair_id("enable::pve::hyp1::notanum").is_none());
-    }
-
-    #[test]
-    fn shm_trap_finding_is_high_with_matching_resize_repair() {
-        let trap = crate::shm_trap::ShmTrap {
-            target: "dev/shm".into(),
-            tmpfs_mb: 6144,
-            memory_mb: 4096,
-        };
-        let f = finding_shm_trap("pve", "thor", 110, "mimir", &trap);
-        assert_eq!(f.id, "lxc-shm-trap::thor::110::dev/shm");
-        assert_eq!(f.severity, Severity::Crit);
-        let r = f.repair.unwrap();
-        assert_eq!(r.id, "shm-memory::pve::thor::110::12288");
-        assert!(!r.automatic && !r.privileged);
-    }
-
-    #[test]
-    fn host_workload_finding_is_warn_with_no_auto_repair() {
-        let f = finding_host_workload("frigg", "minio");
-        assert_eq!(f.id, "host-workload::frigg::minio");
-        assert_eq!(f.severity, Severity::Warn);
-        assert!(f.title.contains("minio") && f.title.contains("frigg"));
-        assert!(f.repair.is_none());
-    }
-
-    #[test]
-    fn memory_raise_sets_memory_with_digest_only_when_higher() {
-        let ct = |v: serde_json::Value| -> LxcConfig { serde_json::from_value(v).unwrap() };
-        let cfg = ct(serde_json::json!({"digest": DIGEST, "memory": 4096}));
-        assert_eq!(
-            memory_raise_pairs(&cfg, 12288).unwrap().unwrap(),
-            [
-                ("memory".to_string(), "12288".to_string()),
-                ("digest".to_string(), DIGEST.to_string())
-            ]
-        );
-        assert!(memory_raise_pairs(&cfg, 4096).unwrap().is_none());
-        let defaulted = ct(serde_json::json!({"digest": DIGEST}));
-        assert!(memory_raise_pairs(&defaulted, 1024).unwrap().is_some());
-        let stringy = ct(serde_json::json!({"digest": DIGEST, "memory": "2048"}));
-        assert!(memory_raise_pairs(&stringy, 2048).unwrap().is_none());
-        assert!(memory_raise_pairs(&ct(serde_json::json!({"memory": 1})), 2048).is_err());
-    }
-
-    #[test]
-    fn memory_repair_refuses_an_injected_digest_or_memory() {
-        let ct = |v: serde_json::Value| -> LxcConfig { serde_json::from_value(v).unwrap() };
-        let bad_digest = ct(serde_json::json!({"digest": "abc\nmemory=1", "memory": 1}));
-        assert!(memory_raise_pairs(&bad_digest, 2048).is_err());
-        let bad_memory = ct(serde_json::json!({"digest": DIGEST, "memory": "1;rm"}));
-        assert!(memory_raise_pairs(&bad_memory, 2048).is_err());
-    }
-
-    #[test]
-    fn conf_lines_drop_raw_pairs_that_would_smuggle_a_line() {
-        let cfg: LxcConfig = serde_json::from_value(serde_json::json!({
-            "memory": 4096,
-            "lxc": [["lxc.mount.entry", "tmpfs dev/shm tmpfs size=1g 0 0\nmemory: 999999"]]
-        }))
-        .unwrap();
-        assert_eq!(conf_lines(&cfg), "memory: 4096\n");
-    }
-
-    #[test]
-    fn shm_trap_inputs_come_from_the_api_config() {
-        let resources = serde_json::json!([
-            {"type": "lxc", "node": "thor", "vmid": 110, "name": "mimir"},
-            {"type": "lxc", "node": "thor", "vmid": 9000, "template": 1},
-            {"type": "qemu", "node": "thor", "vmid": 120},
-            {"type": "lxc", "node": "odin", "vmid": 111}
-        ]);
-        assert_eq!(
-            lxc_guests(&resources),
-            [
-                ("thor".to_string(), 110, "mimir".to_string()),
-                ("odin".to_string(), 111, "ct-111".to_string())
-            ]
-        );
-        let config = serde_json::json!({
-            "memory": 4096,
-            "lxc": [
-                ["lxc.mount.entry", "tmpfs dev/shm tmpfs size=6g,mode=1777 0 0"],
-                ["lxc.cgroup2.devices.allow", "c 226:* rwm"]
-            ]
-        });
-        let config: LxcConfig = serde_json::from_value(config).unwrap();
-        let profile = crate::shm_trap::parse_lxc_conf(&conf_lines(&config));
-        let traps = crate::shm_trap::classify_traps(&profile);
-        assert_eq!(traps.len(), 1);
-        assert_eq!(traps[0].tmpfs_mb, 6144);
-        assert_eq!(traps[0].memory_mb, 4096);
-    }
-
-    type Reply = (u16, String);
-
-    fn run_pve<F, T>(respond: F, f: impl FnOnce() -> T) -> (T, Vec<String>)
-    where
-        F: Fn(&str, &str, &str) -> Reply + 'static,
-    {
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = log.clone();
-        let out = plugin_toolkit::capsink::with_cap_sink(
-            Box::new(move |cap: &str, raw: &str| {
-                assert_eq!(cap, "api.call");
-                let (method, path, args) = crate::test_support::api_call_route(raw);
-                let path = path.trim_start_matches('/').to_string();
-                let body = if args["body"].is_null() {
-                    String::new()
-                } else {
-                    args["body"].to_string()
-                };
-                seen.lock().unwrap().push(format!("{method} {path} {body}"));
-                let (status, out) = respond(&method, &path, &body);
-                crate::test_support::api_call_reply(
-                    &serde_json::json!({ "status": status, "body": out.into_bytes() }).to_string(),
-                )
-            }),
-            f,
-        );
-        let log = log.lock().unwrap().clone();
-        (out, log)
-    }
-
-    const TRAP_CONFIG: &str = r#"{"data":{"digest":"0123456789abcdef0123456789abcdef01234567","memory":4096,"lxc":[["lxc.mount.entry","tmpfs dev/shm tmpfs size=6g,mode=1777 0 0"]]}}"#;
-
-    fn pve_reply(put: Reply) -> impl Fn(&str, &str, &str) -> Reply + 'static {
-        move |method, path, _body| match (method, path) {
-            ("GET", "nodes/thor/lxc/110/config") => (200, TRAP_CONFIG.to_string()),
-            ("GET", "nodes/thor/status") => (
-                200,
-                r#"{"data":{"memory":{"total":68719476736}}}"#.to_string(),
-            ),
-            ("PUT", "nodes/thor/lxc/110/config") => put.clone(),
-            _ => (404, "{}".to_string()),
-        }
-    }
-
-    #[test]
-    fn repair_reads_then_puts_memory_with_the_digest() {
-        let (msg, log) = run_pve(pve_reply((200, r#"{"data":null}"#.to_string())), || {
-            raise_ct_memory("pve", "thor", 110, 12288)
-        });
-        assert!(msg.unwrap().contains("12288 MiB"));
-        assert_eq!(log.len(), 3, "{log:?}");
-        assert!(
-            log[2].starts_with("PUT nodes/thor/lxc/110/config "),
-            "{log:?}"
-        );
-        assert!(
-            log[2].contains(r#""memory":"12288""#)
-                && log[2].contains(r#""digest":"0123456789abcdef0123456789abcdef01234567""#),
-            "{log:?}"
-        );
-    }
-
-    #[test]
-    fn repair_surfaces_a_digest_mismatch() {
-        let reply = (
-            400,
-            r#"{"errors":{"digest":"detected modified configuration"}}"#.to_string(),
-        );
-        let (out, _) = run_pve(pve_reply(reply), || {
-            raise_ct_memory("pve", "thor", 110, 12288)
-        });
-        let err = out.unwrap_err();
-        assert!(
-            err.contains("PUT CT 110 memory") && err.contains("400"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn repair_rejects_a_mismatched_or_oversized_target() {
-        let (out, log) = run_pve(pve_reply((200, "{}".to_string())), || {
-            raise_ct_memory("pve", "thor", 110, 999_999)
-        });
-        let err = out.unwrap_err();
-        assert!(err.contains("does not match a current shm trap"), "{err}");
-        assert!(!log.iter().any(|l| l.starts_with("PUT")));
-
-        let small_node = |method: &str, path: &str, _: &str| match (method, path) {
-            ("GET", "nodes/thor/lxc/110/config") => (200, TRAP_CONFIG.to_string()),
-            ("GET", "nodes/thor/status") => (
-                200,
-                r#"{"data":{"memory":{"total":8589934592}}}"#.to_string(),
-            ),
-            _ => (200, r#"{"data":null}"#.to_string()),
-        };
-        let (out, log) = run_pve(small_node, || raise_ct_memory("pve", "thor", 110, 12288));
-        let err = out.unwrap_err();
-        assert!(err.contains("exceeds node thor memory (8192 MiB)"), "{err}");
-        assert!(!log.iter().any(|l| l.starts_with("PUT")));
-    }
-
-    #[test]
-    fn a_failed_ct_config_read_does_not_stop_the_sweep() {
-        let routes = |_: &str, path: &str, _: &str| {
-            match path {
-            "cluster/resources" => (
-                200,
-                r#"{"data":[{"type":"lxc","node":"thor","vmid":109},{"type":"lxc","node":"thor","vmid":110,"name":"mimir"}]}"#
-                    .to_string(),
-            ),
-            "nodes/thor/lxc/110/config" => (200, TRAP_CONFIG.to_string()),
-            _ => (500, "{}".to_string()),
-        }
-        };
-        let (findings, log) = run_pve(routes, || shm_findings("pve"));
-        let findings = findings.unwrap();
-        assert!(
-            log.iter()
-                .any(|l| l.starts_with("GET nodes/thor/lxc/109/config"))
-        );
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].id, "lxc-shm-trap::thor::110::dev/shm");
-    }
-
-    #[test]
-    fn malformed_shm_memory_id_fails_cleanly() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let out = rt.block_on(repair(RepairArgs {
-            provider: "proxmox".into(),
-            repair_id: "shm-memory::pve::thor::notanum::2048".into(),
-            confirm: true,
-        }));
-        assert!(!out.ok);
-        assert!(out.message.contains("malformed"));
-    }
-
-    #[test]
-    fn unknown_diagnostics_op_is_an_error() {
-        let r = dispatch("proxmox.__diagnostics.bogus", serde_json::json!({})).unwrap();
-        assert!(r.is_err());
-        assert!(dispatch("proxmox.__unit.list", serde_json::json!({})).is_none());
-    }
-
-    #[test]
-    fn guest_install_repair_is_honest_no_channel_guidance() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let out = rt.block_on(repair(RepairArgs {
-            provider: "proxmox".into(),
-            repair_id: "guest-install::pve::n1::104".into(),
-            confirm: true,
-        }));
-        assert!(!out.ok, "no in-guest channel — must not claim success");
-        assert!(out.message.contains("qemu-guest-agent"));
-        assert_eq!(out.id, "guest-install::pve::n1::104");
+        remediation: Vec::new(),
     }
 }

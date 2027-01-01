@@ -1,14 +1,9 @@
-use plugin_toolkit::prelude::orca_struct;
+use plugin_toolkit::prelude::orca;
 
 #[derive(Debug, Clone)]
 pub struct ClusterStatus {
-    /// Cluster name. `None` when the endpoint is standalone (no
-    /// corosync cluster configured).
     pub name: Option<String>,
-    /// Quorate flag from the cluster envelope. `None` on standalone.
     pub quorate: Option<bool>,
-    /// All node entries reported by `/cluster/status`. For standalone
-    /// this is the single responding node.
     pub nodes: Vec<ClusterNode>,
 }
 
@@ -17,32 +12,28 @@ pub struct ClusterNode {
     pub name: String,
     pub ip: Option<String>,
     pub online: Option<bool>,
-    pub node_id: Option<i64>,
-    pub local: Option<bool>,
 }
 
-#[orca_struct(deserialize_only, no_schema, rename_all = "lowercase")]
+#[orca::object(deserialize_only, no_schema, rename_all = "lowercase")]
 enum StatusItemType {
     Cluster,
     Node,
-    #[serde(other)]
+    #[orca(other)]
     Other,
 }
 
-#[orca_struct(deserialize_only, no_schema, verbatim)]
+#[orca::object(deserialize_only, no_schema, verbatim)]
 struct StatusItem {
-    #[serde(rename = "type")]
+    #[orca(rename = "type")]
     type_: StatusItemType,
     name: String,
     ip: Option<String>,
     online: Option<bool>,
-    nodeid: Option<i64>,
-    local: Option<bool>,
     quorate: Option<bool>,
 }
 
 pub fn fetch_cluster_status(endpoint: &str) -> anyhow::Result<ClusterStatus> {
-    let items: Vec<StatusItem> = plugin_toolkit::api::call(
+    let items: Vec<StatusItem> = crate::pve::call(
         "proxmox.get_get_status_cluster_status",
         endpoint,
         serde_json::json!({}),
@@ -64,8 +55,6 @@ pub fn fetch_cluster_status(endpoint: &str) -> anyhow::Result<ClusterStatus> {
                     name: item.name,
                     ip: item.ip,
                     online: item.online,
-                    node_id: item.nodeid,
-                    local: item.local,
                 });
             }
             StatusItemType::Other => {}
@@ -112,9 +101,6 @@ mod tests {
             let c = status.nodes.iter().find(|n| n.name == "c").unwrap();
             assert_eq!(c.ip.as_deref(), Some("192.0.2.3"));
             assert_eq!(c.online, Some(false));
-            assert_eq!(c.node_id, Some(3));
-            let a = status.nodes.iter().find(|n| n.name == "a").unwrap();
-            assert_eq!(a.local, Some(true));
         })
         .unwrap();
     }

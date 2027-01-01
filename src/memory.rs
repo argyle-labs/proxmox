@@ -1,16 +1,4 @@
-//! Node memory: three independent rules over the PVE API.
-//!
-//! * **Over-allocation** — configured memory of every guest that is running or
-//!   starts on boot, plus a host reserve, against physical RAM. A VM with a
-//!   balloon target counts at that floor. [`check_allocation`] is the guard a
-//!   guest create runs first.
-//! * **Under-use** — each guest's RRD memory average and peak over a window
-//!   against its allocation. Informational only; nothing is resized.
-//! * **Live pressure** — the node's current used RAM and swap.
-//!
-//! A QEMU VM's RRD `mem` is the host's view of the guest; without a guest agent
-//! reporting through the balloon driver it overstates real use, so VM usage is
-//! marked as an estimate.
+use plugin_toolkit::contract::diagnostics::FindingKind;
 
 use std::collections::BTreeMap;
 
@@ -22,16 +10,12 @@ use plugin_toolkit::serde_json::Value;
 use crate::Config;
 use crate::GuestKind;
 use crate::backup::{enc, raw_get_data};
+use crate::endpoints::{for_each_enabled_endpoint, resolve_config};
 use crate::pve_config::GuestConfig;
-use crate::tools::{for_each_enabled_endpoint, resolve_config};
 
-const PROVIDER: &str = "proxmox";
 const MIB: f64 = 1024.0 * 1024.0;
-/// PVE's memory default when a create omits `memory`.
 pub const PVE_DEFAULT_MEMORY_MIB: u64 = 512;
-const TIMEFRAMES: [&str; 5] = ["hour", "day", "week", "month", "year"];
-
-#[orca_struct(partial_eq, verbatim)]
+#[orca::object(partial_eq, verbatim)]
 pub struct MemoryThresholds {
     #[orca(description = "RAM held back for the host itself.")]
     pub reserve_mib: u64,
@@ -60,15 +44,12 @@ impl Default for MemoryThresholds {
     }
 }
 
-// ── rule 1: over-allocation ────────────────────────────────────────────────
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuestMem {
     pub vmid: u64,
     pub name: String,
     pub kind: GuestKind,
     pub memory_mib: u64,
-    /// QEMU balloon target; 0 means ballooning is off.
     pub balloon_mib: Option<u64>,
     pub running: bool,
     pub onboot: bool,
@@ -87,7 +68,7 @@ impl GuestMem {
     }
 }
 
-#[orca_struct(partial_eq, verbatim)]
+#[orca::object(partial_eq, verbatim)]
 pub struct GuestAllocRow {
     pub vmid: u64,
     pub name: String,
@@ -97,7 +78,7 @@ pub struct GuestAllocRow {
     pub onboot: bool,
 }
 
-#[orca_struct(partial_eq, verbatim)]
+#[orca::object(partial_eq, verbatim)]
 pub struct AllocationReport {
     pub node: String,
     pub physical_mib: u64,
@@ -141,8 +122,6 @@ pub fn allocation(
     }
 }
 
-/// Refuse setting guest `vmid` (or a new guest when `None`) to `new_mib` when
-/// the node would then be over-allocated. The guest is assumed to run.
 pub fn check_allocation(
     r: &AllocationReport,
     vmid: Option<u64>,
@@ -168,10 +147,11 @@ pub fn check_allocation(
 
 fn finding_over_allocated(scope: &str, r: &AllocationReport) -> Finding {
     Finding {
-        id: format!("memory-overallocated::{scope}::{}", r.node),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("memory-overallocated::{scope}::{}", r.node),
         severity: Severity::Warn,
-        title: format!(
+        cause: format!(
             "PVE node '{}' is over-allocated: {} MiB to guests + {} MiB reserve > {} MiB physical",
             r.node, r.allocated_mib, r.reserve_mib, r.physical_mib
         ),
@@ -190,13 +170,10 @@ fn finding_over_allocated(scope: &str, r: &AllocationReport) -> Finding {
             r.stopped.len(),
             r.stopped.iter().map(|g| g.allocated_mib).sum::<u64>(),
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
-// ── rule 2: under-use ──────────────────────────────────────────────────────
-
-/// One RRD series as `(time, mem bytes)`; buckets with no value are dropped.
 pub fn rrd_mem_series(rrd: &Value) -> Series {
     rrd.as_array()
         .into_iter()
@@ -205,7 +182,7 @@ pub fn rrd_mem_series(rrd: &Value) -> Series {
         .collect()
 }
 
-#[orca_struct(partial_eq, verbatim)]
+#[orca::object(partial_eq, verbatim)]
 pub struct GuestUsage {
     pub vmid: u64,
     pub name: String,
@@ -226,7 +203,7 @@ pub struct GuestUsage {
     pub estimate: bool,
 }
 
-#[orca_struct(partial_eq, verbatim)]
+#[orca::object(partial_eq, verbatim)]
 pub struct UsageReport {
     pub node: String,
     pub timeframe: String,
@@ -250,7 +227,6 @@ fn peak(s: &[(i64, f64)]) -> f64 {
     s.iter().map(|(_, v)| *v).fold(0.0, f64::max)
 }
 
-/// `None` when the guest has no samples in the window.
 pub fn guest_usage(
     g: &GuestMem,
     avg: &[(i64, f64)],
@@ -290,10 +266,8 @@ pub fn guest_usage(
     })
 }
 
-/// `(time, mem bytes)` RRD samples.
 pub type Series = Vec<(i64, f64)>;
 
-/// Node totals from per-guest series: `(guest, avg series, max series)`.
 pub fn node_usage(
     node: &str,
     t: &MemoryThresholds,
@@ -327,10 +301,11 @@ pub fn node_usage(
 
 fn finding_under_used(scope: &str, node: &str, timeframe: &str, u: &GuestUsage) -> Finding {
     Finding {
-        id: format!("memory-underused::{scope}::{node}::{}", u.vmid),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("memory-underused::{scope}::{node}::{}", u.vmid),
         severity: Severity::Info,
-        title: format!(
+        cause: format!(
             "{} {} ('{}') averages {:.0}% of its {} MiB",
             u.kind, u.vmid, u.name, u.avg_pct, u.allocated_mib
         ),
@@ -350,13 +325,11 @@ fn finding_under_used(scope: &str, node: &str, timeframe: &str, u: &GuestUsage) 
                 ""
             }
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
 
-// ── rule 3: live pressure ──────────────────────────────────────────────────
-
-#[orca_struct(partial_eq, verbatim)]
+#[orca::object(partial_eq, verbatim)]
 pub struct PressureReport {
     pub node: String,
     pub mem_used_mib: u64,
@@ -401,10 +374,11 @@ pub fn pressure(node: &str, status: &Value, t: &MemoryThresholds) -> PressureRep
 
 fn finding_pressure(scope: &str, p: &PressureReport) -> Finding {
     Finding {
-        id: format!("memory-pressure::{scope}::{}", p.node),
-        provider: PROVIDER.to_string(),
+        source: String::new(),
+        kind: FindingKind::from(crate::diagnostics::KIND),
+        subject: format!("memory-pressure::{scope}::{}", p.node),
         severity: Severity::Warn,
-        title: format!(
+        cause: format!(
             "PVE node '{}' is under memory pressure: RAM {:.0}%, swap {:.0}%",
             p.node, p.mem_used_pct, p.swap_used_pct
         ),
@@ -413,11 +387,9 @@ fn finding_pressure(scope: &str, p: &PressureReport) -> Finding {
              are at risk of slowdowns from swapping or of an OOM kill.",
             p.node, p.mem_used_mib, p.mem_total_mib, p.swap_used_mib, p.swap_total_mib
         ),
-        repair: None,
+        remediation: Vec::new(),
     }
 }
-
-// ── fetch ──────────────────────────────────────────────────────────────────
 
 fn as_flag(v: Option<&Value>) -> bool {
     match v {
@@ -428,7 +400,6 @@ fn as_flag(v: Option<&Value>) -> bool {
     }
 }
 
-/// Physical RAM in MiB and the non-template guests on `node`.
 async fn node_guests(
     http: &reqwest::Client,
     base: &str,
@@ -509,7 +480,7 @@ async fn rrd(
     }
 }
 
-#[orca_struct(partial_eq, verbatim)]
+#[orca::object(partial_eq, verbatim)]
 pub struct NodeMemoryReport {
     pub endpoint: String,
     pub allocation: AllocationReport,
@@ -551,7 +522,6 @@ async fn node_names(cfg: &Config) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The over-allocation guard for a create of `new_mib` on `node`.
 pub(crate) async fn guard_create(
     endpoint: &str,
     node: &str,
@@ -602,13 +572,11 @@ pub async fn diagnose_memory() -> Vec<Finding> {
     })
     .await;
     let mut seen = std::collections::HashSet::new();
-    findings.retain(|f| seen.insert(f.id.clone()));
+    findings.retain(|f| seen.insert(f.subject.clone()));
     findings
 }
 
-// ── read verb ──────────────────────────────────────────────────────────────
-
-#[orca_struct(args, no_default, verbatim)]
+#[orca::object(args, no_default, verbatim)]
 pub struct ProxmoxMemoryArgs {
     #[arg(long)]
     pub endpoint: String,
@@ -628,38 +596,6 @@ pub struct ProxmoxMemoryArgs {
     pub mem_pressure_pct: f64,
     #[arg(long, default_value_t = 25.0)]
     pub swap_pressure_pct: f64,
-}
-
-#[orca_tool(
-    id = "01a26423-00ff-7b0a-911e-18a03705bcca",
-    description = "Per-node memory: allocation vs physical (with host reserve), per-guest usage over an RRD window, and live RAM/swap pressure.",
-    domain = "proxmox",
-    verb = "memory",
-    core_planned = false,
-    role = "read"
-)]
-async fn proxmox_memory(args: ProxmoxMemoryArgs, _ctx: &ToolCtx) -> Result<Vec<NodeMemoryReport>> {
-    if !TIMEFRAMES.contains(&args.timeframe.as_str()) {
-        bail!("timeframe must be one of {}", TIMEFRAMES.join(", "));
-    }
-    let t = MemoryThresholds {
-        reserve_mib: args.reserve_mib,
-        timeframe: args.timeframe,
-        idle_pct: args.idle_pct,
-        headroom_pct: args.headroom_pct,
-        mem_pressure_pct: args.mem_pressure_pct,
-        swap_pressure_pct: args.swap_pressure_pct,
-    };
-    let cfg = resolve_config(&args.endpoint).await?;
-    let nodes = match args.node {
-        Some(n) => vec![n],
-        None => node_names(&cfg).await?,
-    };
-    let mut out = Vec::new();
-    for node in nodes {
-        out.push(node_report(&cfg, &args.endpoint, &node, &t).await?);
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -687,7 +623,6 @@ mod tests {
         }
     }
 
-    /// 64101 MiB node, guests totalling 54272 MiB, one CT 20480 → 43008.
     fn real_node() -> AllocationReport {
         allocation(
             "n",
@@ -761,7 +696,7 @@ mod tests {
         assert_eq!(r.headroom_mib, -1328);
         let f = finding_over_allocated("c", &r);
         assert_eq!(f.severity, Severity::Warn);
-        assert_eq!(f.id, "memory-overallocated::c::n");
+        assert_eq!(f.subject, "memory-overallocated::c::n");
     }
 
     #[test]
@@ -795,7 +730,6 @@ mod tests {
         assert_eq!(u.avg_mib, 1024);
         assert_eq!(u.peak_mib, 3000);
         assert!(u.under_used);
-        // 3000 * 1.2 = 3600 → 3840 (256 MiB steps)
         assert_eq!(u.suggested_mib, 3840);
         assert_eq!(u.reclaimable_mib, 8192 - 3840);
         assert!(!u.estimate);
@@ -857,7 +791,7 @@ mod tests {
         let none = pressure("n", &status(0, 0, 0, 0), &t);
         assert!(!none.under_pressure);
         assert_eq!(
-            finding_pressure("c", &pressure("n", &status(95, 100, 0, 0), &t)).id,
+            finding_pressure("c", &pressure("n", &status(95, 100, 0, 0), &t)).subject,
             "memory-pressure::c::n"
         );
     }

@@ -1,14 +1,11 @@
+use crate::endpoints::for_each_enabled_endpoint;
 use crate::responses::{ResourceType, cluster_resources};
-use crate::tools::for_each_enabled_endpoint;
 use crate::{GuestKind, fetch_guest_config};
 use plugin_toolkit::contract::TopologyClaim;
 use plugin_toolkit::contract::topology::{Route, TopologyCollector};
 use plugin_toolkit::reqwest;
 use std::net::IpAddr;
 
-/// Typed `topology` facet for the `Plugin` builder. Wraps the module's
-/// [`collect_claims`] free fn so the builder drives it over the wire via
-/// `contract::topology::dispatch_op` — no hand-written op routing.
 pub struct ProxmoxTopology;
 
 #[plugin_toolkit::async_trait::async_trait]
@@ -22,8 +19,6 @@ impl TopologyCollector for ProxmoxTopology {
     }
 }
 
-/// Walk every registered + enabled Proxmox endpoint and return the union
-/// of TopologyClaims. Endpoints that fail are logged and skipped.
 pub async fn collect_claims() -> anyhow::Result<Vec<TopologyClaim>> {
     Ok(for_each_enabled_endpoint("topology", |cfg, ep| async move {
         let http = cfg.build_reqwest_client()?;
@@ -63,9 +58,6 @@ async fn collect_for_endpoint(
         })
         .collect();
 
-    // Fan out config fetches. Each guest is one round-trip; sequential
-    // would be O(N × RTT). At small fleet sizes (≤200 guests) `join_all`
-    // is fine — switch to a bounded semaphore if it ever exceeds that.
     let futs = guests.into_iter().map(|g| async move {
         let cfg = match fetch_guest_config(http, base_url, &g.node, g.kind, g.vmid).await {
             Ok(c) => c,
@@ -83,9 +75,6 @@ async fn collect_for_endpoint(
         if macs.is_empty() {
             return None;
         }
-        // Best-effort live IPs. A guest with no agent (QEMU) or no running
-        // interfaces reports nothing — that's an expected gap, not an error,
-        // so failures are swallowed and `routes` is simply left empty.
         let routes = fetch_guest_routes(provider_instance, g.kind, &g.node, g.vmid);
         let state = normalize_state(g.status.as_deref());
         Some(TopologyClaim {
@@ -97,15 +86,9 @@ async fn collect_for_endpoint(
             macs,
             provider: "proxmox".to_string(),
             provider_instance: provider_instance.to_string(),
-            // The node this guest actually runs on — lets the inventory layer
-            // parent it correctly despite cluster-shared pmxcfs config making
-            // every cluster peer report every guest.
             runs_on: Some(g.node),
             routes: routes.into(),
             state,
-            // PVE config exposes no listening ports; endpoints/image stay
-            // empty. In-guest port + service-role discovery arrives via the
-            // runtime service-identity registration path, not the claim.
             ..Default::default()
         })
     });
@@ -124,10 +107,6 @@ fn kind_to_claim_kind(k: GuestKind) -> &'static str {
     }
 }
 
-/// Map a PVE `cluster/resources` status onto orca's normalized run-state
-/// vocabulary. PVE reports `running`/`stopped` for guests plus `paused`/
-/// `suspended` transients; anything else (or absent) yields `None` (Unknown,
-/// not assumed down).
 fn normalize_state(status: Option<&str>) -> Option<String> {
     match status.map(str::trim).map(str::to_lowercase).as_deref() {
         Some("running") => Some("running".to_string()),
@@ -137,10 +116,6 @@ fn normalize_state(status: Option<&str>) -> Option<String> {
     }
 }
 
-/// Fetch a guest's live IPs and map them to `Route`s. Never fails:
-/// any transport/agent error (e.g. QEMU guest-agent not installed, LXC not
-/// running) is logged at debug and yields an empty vec — a noted gap, not a
-/// hard error, so one guest can't break the whole collect.
 fn fetch_guest_routes(endpoint: &str, kind: GuestKind, node: &str, vmid: u64) -> Vec<Route> {
     let op = match kind {
         GuestKind::Lxc => "proxmox.get_ip_nodes_node_lxc_vmid_interfaces",
@@ -148,7 +123,7 @@ fn fetch_guest_routes(endpoint: &str, kind: GuestKind, node: &str, vmid: u64) ->
             "proxmox.get_network_get_interfaces_nodes_node_qemu_vmid_agent_network_get_interfaces"
         }
     };
-    let resp = plugin_toolkit::api::call::<plugin_toolkit::serde_json::Value>(
+    let resp = crate::pve::call::<plugin_toolkit::serde_json::Value>(
         op,
         endpoint,
         plugin_toolkit::serde_json::json!({ "node": node, "vmid": vmid }),
@@ -186,9 +161,6 @@ fn routes_from_lxc_interfaces(resp: &plugin_toolkit::serde_json::Value) -> Vec<R
     routes_from_ips(ips)
 }
 
-/// Parse the QEMU guest-agent `network-get-interfaces` payload (an untyped
-/// JSON map: `{ "result": [ { "ip-addresses": [ { "ip-address": .. } ] } ] }`)
-/// into `Route`s.
 fn routes_from_qemu_agent(
     map: &plugin_toolkit::serde_json::Map<String, plugin_toolkit::serde_json::Value>,
 ) -> Vec<Route> {
@@ -207,17 +179,12 @@ fn routes_from_qemu_agent(
     routes_from_ips(ips)
 }
 
-/// Turn raw IP strings (bare or CIDR, v4 or v6) into deduped, routable
-/// `Route`s — dropping loopback, link-local and unspecified.
 fn routes_from_ips<I: IntoIterator<Item = String>>(ips: I) -> Vec<Route> {
     let mut out: Vec<Route> = Vec::new();
     for raw in ips {
         if let Some((kind, value)) = classify_ip(&raw)
             && !out.iter().any(|a| a.value == value)
         {
-            // Live-discovered guest IP: a schemeless, enabled mesh route tagged
-            // with where it was learned. No `last_seen_at` — these are fetched
-            // fresh each collect, not read back from an addressing DB row.
             out.push(Route {
                 source: Some("proxmox".to_string()),
                 ..Route::mesh(kind, value, None)
@@ -227,8 +194,6 @@ fn routes_from_ips<I: IntoIterator<Item = String>>(ips: I) -> Vec<Route> {
     out
 }
 
-/// Classify one IP literal (accepts a trailing `/prefix`) into its address
-/// kind, or `None` if it's loopback / link-local / unspecified / unparseable.
 fn classify_ip(raw: &str) -> Option<(&'static str, String)> {
     let bare = raw.split('/').next().unwrap_or(raw).trim();
     let ip: IpAddr = bare.parse().ok()?;
@@ -240,7 +205,6 @@ fn classify_ip(raw: &str) -> Option<(&'static str, String)> {
             Some(("lan_v4", v4.to_string()))
         }
         IpAddr::V6(v6) => {
-            // fe80::/10 link-local (is_unicast_link_local is unstable on stable).
             let link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
             if v6.is_loopback() || v6.is_unspecified() || link_local {
                 return None;
@@ -328,6 +292,5 @@ struct GuestRef {
     vmid: u64,
     kind: GuestKind,
     name: Option<String>,
-    /// Raw PVE run-status from `cluster/resources` (`running`/`stopped`/…).
     status: Option<String>,
 }
